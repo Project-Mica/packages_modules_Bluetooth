@@ -16,6 +16,7 @@
 
 #include <base/functional/bind.h>
 #include <base/threading/thread.h>
+#include <bluetooth/types/address.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -24,11 +25,11 @@
 
 #include "avrcp_packet.h"
 #include "avrcp_test_helper.h"
+#include "btif/include/btif_av.h"
 #include "device.h"
 #include "internal_include/stack_config.h"
 #include "tests/avrcp/avrcp_test_packets.h"
 #include "tests/packet_test_helper.h"
-#include "types/raw_address.h"
 
 bool btif_av_src_sink_coexist_enabled(void) { return true; }
 
@@ -49,7 +50,7 @@ using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::SaveArg;
 
-bool get_pts_avrcp_test(void) { return false; }
+static bool get_pts_avrcp_test(void) { return false; }
 
 const stack_config_t interface = {get_pts_avrcp_test,
                                   nullptr,
@@ -520,7 +521,7 @@ TEST_F(AvrcpDeviceTest, addressPlayerChangedBeforeInterim) {
   // we don't try to reject notifications that aren't registered.
   auto rejected_response = RejectBuilder::MakeBuilder(CommandPdu::REGISTER_NOTIFICATION,
                                                       Status::ADDRESSED_PLAYER_CHANGED);
-  EXPECT_CALL(response_cb, Call(_, false, matchPacket(std::move(rejected_response)))).Times(4);
+  EXPECT_CALL(response_cb, Call(_, false, matchPacket(std::move(rejected_response)))).Times(5);
 
   // Send the registration packet
   auto request =
@@ -741,7 +742,7 @@ TEST_F(AvrcpDeviceTest, getTotalNumberOfItemsVFSTest) {
   EXPECT_CALL(interface, GetFolderItems(_, "", _)).Times(1).WillOnce(InvokeCb<2>(vfs_list));
 
   auto expected_response =
-          GetTotalNumberOfItemsResponseBuilder::MakeBuilder(Status::NO_ERROR, 0, vfs_list.size());
+          GetTotalNumberOfItemsResponseBuilder::MakeBuilder(Status::NO_AVAILABLE_PLAYERS, 0, 0);
   EXPECT_CALL(response_cb, Call(1, true, matchPacket(std::move(expected_response)))).Times(1);
 
   SendBrowseMessage(1, TestBrowsePacket::Make(get_total_number_of_items_request_vfs));
@@ -760,8 +761,8 @@ TEST_F(AvrcpDeviceTest, getTotalNumberOfItemsNowPlayingTest) {
   EXPECT_CALL(interface, GetNowPlayingList(_))
           .WillRepeatedly(InvokeCb<0>("test_id1", now_playing_list));
 
-  auto expected_response = GetTotalNumberOfItemsResponseBuilder::MakeBuilder(
-          Status::NO_ERROR, 0, now_playing_list.size());
+  auto expected_response =
+          GetTotalNumberOfItemsResponseBuilder::MakeBuilder(Status::NO_AVAILABLE_PLAYERS, 0, 0);
   EXPECT_CALL(response_cb, Call(1, true, matchPacket(std::move(expected_response)))).Times(1);
 
   SendBrowseMessage(1, TestBrowsePacket::Make(get_total_number_of_items_request_now_playing));
@@ -780,7 +781,7 @@ TEST_F(AvrcpDeviceTest, getMediaPlayerListTest) {
 
   auto expected_response =
           GetFolderItemsResponseBuilder::MakePlayerListBuilder(Status::NO_ERROR, 0x0000, 0xFFFF);
-  expected_response->AddMediaPlayer(MediaPlayerItem(0, "Test Player", true));
+  expected_response->AddMediaPlayer(MediaPlayerItem(0, "Test Player", true, PlayState::PAUSED));
   EXPECT_CALL(response_cb, Call(1, true, matchPacket(std::move(expected_response)))).Times(1);
 
   auto request = TestBrowsePacket::Make(get_folder_items_request);
@@ -1127,11 +1128,11 @@ TEST_F(AvrcpDeviceTest, setBrowsedPlayerTest) {
 
   test_device->RegisterInterfaces(&interface, &a2dp_interface, nullptr, nullptr);
 
-  EXPECT_CALL(interface, SetBrowsedPlayer(_, _))
+  EXPECT_CALL(interface, SetBrowsedPlayer(_, "", _))
           .Times(3)
-          .WillOnce(InvokeCb<1>(true, "", 0))
-          .WillOnce(InvokeCb<1>(false, "", 0))
-          .WillOnce(InvokeCb<1>(true, "", 2));
+          .WillOnce(InvokeCb<2>(true, "", 0))
+          .WillOnce(InvokeCb<2>(false, "", 0))
+          .WillOnce(InvokeCb<2>(true, "", 2));
 
   auto not_browsable_rsp = SetBrowsedPlayerResponseBuilder::MakeBuilder(
           Status::PLAYER_NOT_BROWSABLE, 0x0000, 0, 0, "");
@@ -1278,7 +1279,7 @@ TEST_F(AvrcpDeviceTest, playPushedActiveDeviceTest) {
   PlayStatus status = {0x1234, 0x5678, PlayState::PLAYING};
   EXPECT_CALL(interface, GetPlayStatus(_)).Times(1).WillOnce(InvokeCb<0>(status));
 
-  EXPECT_CALL(interface, SendKeyEvent(0x44, KeyState::PUSHED)).Times(1);
+  EXPECT_CALL(interface, SendKeyEvent(RawAddress::kAny, 0x44, KeyState::PUSHED)).Times(1);
 
   auto play_pushed_pkt = TestAvrcpPacket::Make();
   play_pushed->Serialize(play_pushed_pkt);
@@ -1306,7 +1307,7 @@ TEST_F(AvrcpDeviceTest, playPushedInactiveDeviceTest) {
   // No play command should be sent since the music is already playing
   PlayStatus status = {0x1234, 0x5678, PlayState::PLAYING};
   EXPECT_CALL(interface, GetPlayStatus(_)).Times(1).WillOnce(InvokeCb<0>(status));
-  EXPECT_CALL(interface, SendKeyEvent(0x44, KeyState::PUSHED)).Times(0);
+  EXPECT_CALL(interface, SendKeyEvent(RawAddress::kAny, 0x44, KeyState::PUSHED)).Times(0);
 
   auto play_pushed_pkt = TestAvrcpPacket::Make();
   play_pushed->Serialize(play_pushed_pkt);
@@ -1330,7 +1331,7 @@ TEST_F(AvrcpDeviceTest, mediaKeyActiveDeviceTest) {
 
   EXPECT_CALL(interface, GetPlayStatus(_)).Times(0);
 
-  EXPECT_CALL(interface, SendKeyEvent(0x44, KeyState::RELEASED)).Times(1);
+  EXPECT_CALL(interface, SendKeyEvent(RawAddress::kAny, 0x44, KeyState::RELEASED)).Times(1);
 
   auto play_released_pkt = TestAvrcpPacket::Make();
   play_released->Serialize(play_released_pkt);
@@ -1355,7 +1356,7 @@ TEST_F(AvrcpDeviceTest, mediaKeyInactiveDeviceTest) {
   EXPECT_CALL(interface, GetPlayStatus(_)).Times(0);
 
   // Expect that the key event wont be sent to the media interface
-  EXPECT_CALL(interface, SendKeyEvent(0x44, KeyState::RELEASED)).Times(0);
+  EXPECT_CALL(interface, SendKeyEvent(RawAddress::kAny, 0x44, KeyState::RELEASED)).Times(0);
 
   auto play_released_pkt = TestAvrcpPacket::Make();
   play_released->Serialize(play_released_pkt);

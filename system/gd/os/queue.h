@@ -1,5 +1,5 @@
 /*
- * Copyright 2019 The Android Open Source Project
+ * Copyright (C) 2019 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -27,7 +27,6 @@
 #include "common/callback.h"
 #include "os/handler.h"
 #include "os/linux_generic/reactive_semaphore.h"
-#include "os/log.h"
 
 namespace bluetooth {
 namespace os {
@@ -53,6 +52,20 @@ public:
   virtual std::unique_ptr<T> TryDequeue() = 0;
 };
 
+//
+// An interface facilitating flow-controlled and non-blocking queue operations.
+//
+// This Queue uses separate semaphores and callbacks for enqueue end (producer)
+// and dequeue end (consumer) to manage data flow efficiently:
+//
+// Enqueue end (producer):
+// - Registers an EnqueueCallback when producer has data to send.
+// - Unregisters the EnqueueCallback when no data is available.
+//
+// Dequeue end (consumer):
+// - Registers a DequeueCallback when consumer is ready to process data.
+// - Unregisters the DequeueCallback when no longer ready.
+//
 template <typename T>
 class Queue : public IQueueEnqueue<T>, public IQueueDequeue<T> {
 public:
@@ -201,7 +214,10 @@ void Queue<T>::UnregisterEnqueue() {
   }
   reactor->Unregister(to_unregister);
   if (wait_for_unregister) {
-    reactor->WaitForUnregisteredReactable(std::chrono::milliseconds(1000));
+    if (!reactor->WaitForUnregisteredReactable(kReactableUnregistrationTimeout)) {
+      log::warn("reactor->WaitForUnregisteredReactable {}ms failed",
+                kReactableUnregistrationTimeout.count());
+    }
   }
 }
 
@@ -232,7 +248,10 @@ void Queue<T>::UnregisterDequeue() {
   }
   reactor->Unregister(to_unregister);
   if (wait_for_unregister) {
-    reactor->WaitForUnregisteredReactable(std::chrono::milliseconds(1000));
+    if (!reactor->WaitForUnregisteredReactable(kReactableUnregistrationTimeout)) {
+      log::warn("reactor->WaitForUnregisteredReactable {}ms failed",
+                kReactableUnregistrationTimeout.count());
+    }
   }
 }
 

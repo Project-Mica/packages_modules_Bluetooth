@@ -24,13 +24,16 @@
 #define LOG_TAG "smp"
 
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/bluetooth_event.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 #include <cstring>
 
 #include "crypto_toolbox/crypto_toolbox.h"
-#include "hci/controller_interface.h"
+#include "hci/controller.h"
 #include "internal_include/bt_target.h"
 #include "internal_include/stack_config.h"
 #include "main/shim/entry.h"
@@ -47,11 +50,9 @@
 #include "stack/include/btm_ble_api.h"
 #include "stack/include/btm_ble_sec_api.h"
 #include "stack/include/btm_log_history.h"
-#include "stack/include/l2c_api.h"
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/l2cdefs.h"
 #include "stack/include/smp_status.h"
-#include "stack/include/stack_metrics_logging.h"
-#include "types/raw_address.h"
 
 #define SMP_PAIRING_REQ_SIZE 7
 #define SMP_CONFIRM_CMD_SIZE (OCTET16_LEN + 1)
@@ -319,6 +320,7 @@ void smp_log_metrics(const RawAddress& bd_addr, bool is_outgoing, const uint8_t*
   uint8_t failure_reason = 0;
   if (raw_cmd == SMP_OPCODE_PAIRING_FAILED && buf_len >= 1) {
     STREAM_TO_UINT8(failure_reason, p_buf);
+    bluetooth::metrics::LogLePairingFail(bd_addr, failure_reason, is_outgoing);
   }
   if (smp_cb.is_pair_cancel) {
     failure_reason = SMP_USER_CANCELLED;  // Tracking pairing cancellations
@@ -328,7 +330,8 @@ void smp_log_metrics(const RawAddress& bd_addr, bool is_outgoing, const uint8_t*
   android::bluetooth::DirectionEnum direction =
           is_outgoing ? android::bluetooth::DirectionEnum::DIRECTION_OUTGOING
                       : android::bluetooth::DirectionEnum::DIRECTION_INCOMING;
-  log_smp_pairing_event(bd_addr, metric_cmd, direction, static_cast<uint16_t>(failure_reason));
+  bluetooth::metrics::LogMetricSmpPairingEvent(bd_addr, metric_cmd, direction,
+                                               static_cast<uint16_t>(failure_reason));
 }
 
 /*******************************************************************************
@@ -338,7 +341,7 @@ void smp_log_metrics(const RawAddress& bd_addr, bool is_outgoing, const uint8_t*
  * Description      Send message to L2CAP.
  *
  ******************************************************************************/
-bool smp_send_msg_to_L2CAP(const RawAddress& rem_bda, BT_HDR* p_toL2CAP) {
+static bool smp_send_msg_to_L2CAP(const RawAddress& rem_bda, BT_HDR* p_toL2CAP) {
   tL2CAP_DW_RESULT l2cap_ret;
   uint16_t fixed_cid = L2CAP_SMP_CID;
 
@@ -351,38 +354,15 @@ bool smp_send_msg_to_L2CAP(const RawAddress& rem_bda, BT_HDR* p_toL2CAP) {
   smp_log_metrics(rem_bda, true /* outgoing */, p_toL2CAP->data + p_toL2CAP->offset, p_toL2CAP->len,
                   smp_cb.smp_over_br /* is_over_br */);
 
-  if (com::android::bluetooth::flags::l2cap_tx_complete_cb_info()) {
-    /* Unacked needs to be incremented before calling SendFixedChnlData */
-    smp_cb.total_tx_unacked++;
-    l2cap_ret = L2CA_SendFixedChnlData(fixed_cid, rem_bda, p_toL2CAP);
-    if (l2cap_ret == tL2CAP_DW_RESULT::FAILED) {
-      smp_cb.total_tx_unacked--;
-      log::error("SMP failed to pass msg to L2CAP");
-      return false;
-    }
-    log::verbose("l2cap_tx_complete_cb_info is enabled");
-    return true;
-  }
-
-  l2cap_ret = L2CA_SendFixedChnlData(fixed_cid, rem_bda, p_toL2CAP);
+  /* Unacked needs to be incremented before calling SendFixedChnlData */
+  smp_cb.total_tx_unacked++;
+  l2cap_ret = stack::l2cap::get_interface().L2CA_SendFixedChnlData(fixed_cid, rem_bda, p_toL2CAP);
   if (l2cap_ret == tL2CAP_DW_RESULT::FAILED) {
+    smp_cb.total_tx_unacked--;
     log::error("SMP failed to pass msg to L2CAP");
     return false;
-  } else {
-    tSMP_CB* p_cb = &smp_cb;
-
-    log::verbose("l2cap_tx_complete_cb_info is disabled");
-    if (p_cb->wait_for_authorization_complete) {
-      tSMP_INT_DATA smp_int_data;
-      smp_int_data.status = SMP_SUCCESS;
-      if (fixed_cid == L2CAP_SMP_CID) {
-        smp_sm_event(p_cb, SMP_AUTH_CMPL_EVT, &smp_int_data);
-      } else {
-        smp_br_state_machine_event(p_cb, SMP_BR_AUTH_CMPL_EVT, &smp_int_data);
-      }
-    }
-    return true;
   }
+  return true;
 }
 
 /*******************************************************************************
@@ -455,6 +435,7 @@ void smp_rsp_timeout(void* /* data */) {
  * Returns          void
  *
  ******************************************************************************/
+/* TODO(b/436319185): Remove when the flag conclude_le_pairing_immediately is shipped */
 void smp_delayed_auth_complete_timeout(void* /* data */) {
   /*
    * Waited for potential pair failure. Send SMP_AUTH_CMPL_EVT if
@@ -900,6 +881,13 @@ void tSMP_CB::reset() {
   this->init_security_mode = init_security_mode;
   this->smp_rsp_timer_ent = smp_rsp_timer_ent;
   this->delayed_auth_timer_ent = delayed_auth_timer_ent;
+
+  /* Initialize failure case for certification */
+  smp_cb.cert_failure =
+          static_cast<tSMP_STATUS>(stack_config_get_interface()->get_pts_smp_failure_case());
+  if (smp_cb.cert_failure) {
+    log::error("PTS FAILURE MODE IN EFFECT (CASE {})", smp_cb.cert_failure);
+  }
 }
 
 /*******************************************************************************
@@ -915,12 +903,12 @@ void smp_remove_fixed_channel(tSMP_CB* p_cb) {
   log::verbose("addr:{}", p_cb->pairing_bda);
 
   if (p_cb->smp_over_br) {
-    if (!L2CA_RemoveFixedChnl(L2CAP_SMP_BR_CID, p_cb->pairing_bda)) {
+    if (!stack::l2cap::get_interface().L2CA_RemoveFixedChnl(L2CAP_SMP_BR_CID, p_cb->pairing_bda)) {
       log::error("Unable to remove L2CAP fixed channel peer:{} cid:{}", p_cb->pairing_bda,
                  L2CAP_SMP_BR_CID);
     }
   } else {
-    if (!L2CA_RemoveFixedChnl(L2CAP_SMP_CID, p_cb->pairing_bda)) {
+    if (!stack::l2cap::get_interface().L2CA_RemoveFixedChnl(L2CAP_SMP_CID, p_cb->pairing_bda)) {
       log::error("Unable to remove L2CAP fixed channel peer:{} cid:{}", p_cb->pairing_bda,
                  L2CAP_SMP_CID);
     }
@@ -947,7 +935,8 @@ void smp_reset_control_value(tSMP_CB* p_cb) {
      usually service discovery will follow authentication complete, to avoid
      racing condition for a link down/up, set link idle timer to be
      SMP_LINK_TOUT_MIN to guarantee SMP key exchange */
-  if (!L2CA_SetIdleTimeoutByBdAddr(p_cb->pairing_bda, SMP_LINK_TOUT_MIN, BT_TRANSPORT_LE)) {
+  if (!stack::l2cap::get_interface().L2CA_SetIdleTimeoutByBdAddr(
+              p_cb->pairing_bda, SMP_LINK_TOUT_MIN, BT_TRANSPORT_LE)) {
     log::warn("Unable to set L2CAP idle timeout peer:{} transport:{} timeout:{}", p_cb->pairing_bda,
               BT_TRANSPORT_LE, SMP_LINK_TOUT_MIN);
   }
@@ -971,7 +960,7 @@ void smp_proc_pairing_cmpl(tSMP_CB* p_cb) {
   tSMP_CALLBACK* p_callback = p_cb->p_callback;
   const RawAddress pairing_bda = p_cb->pairing_bda;
 
-  const tSMP_EVT_DATA evt_data = {
+  tSMP_EVT_DATA evt_data = {
           .cmplt =
                   {
                           .reason = p_cb->status,
@@ -994,7 +983,7 @@ void smp_proc_pairing_cmpl(tSMP_CB* p_cb) {
             "sec_level:0x{:0x}",
             p_cb->pairing_bda, smp_status_text(evt_data.cmplt.reason), evt_data.cmplt.sec_level);
     BTM_LogHistory(kBtmLogTag, pairing_bda, "Pairing failed",
-                   base::StringPrintf("reason:%s", smp_status_text(evt_data.cmplt.reason).c_str()));
+                   std::format("reason:{}", smp_status_text(evt_data.cmplt.reason)));
   }
 
   // Log pairing complete event
@@ -1008,7 +997,8 @@ void smp_proc_pairing_cmpl(tSMP_CB* p_cb) {
     if (metric_status > SMP_MAX_FAIL_RSN_PER_SPEC) {
       metric_status |= SMP_METRIC_STATUS_INTERNAL_FLAG;
     }
-    log_smp_pairing_event(p_cb->pairing_bda, metric_cmd, direction, metric_status);
+    bluetooth::metrics::LogMetricSmpPairingEvent(p_cb->pairing_bda, metric_cmd, direction,
+                                                 metric_status);
   }
 
   if (p_cb->status == SMP_SUCCESS && p_cb->smp_over_br) {
@@ -1228,7 +1218,7 @@ void smp_reject_unexpected_pairing_command(const RawAddress& bd_addr) {
 
   p = (uint8_t*)(p_buf + 1) + L2CAP_MIN_OFFSET;
   UINT8_TO_STREAM(p, SMP_OPCODE_PAIRING_FAILED);
-  UINT8_TO_STREAM(p, SMP_PAIR_NOT_SUPPORT);
+  UINT8_TO_STREAM(p, SMP_BUSY);
 
   p_buf->offset = L2CAP_MIN_OFFSET;
   p_buf->len = SMP_PAIR_FAIL_SIZE;
@@ -1423,9 +1413,9 @@ void smp_collect_local_ble_address(uint8_t* le_addr, tSMP_CB* p_cb) {
   RawAddress bda;
   uint8_t* p = le_addr;
 
-  log::verbose("addr:{}", p_cb->pairing_bda);
-
   BTM_ReadConnectionAddr(p_cb->pairing_bda, bda, &addr_type, true);
+  log::debug("pairing_addr:{}, bda:{}, addr_type:{}", p_cb->pairing_bda, bda, addr_type);
+
   BDADDR_TO_STREAM(p, bda);
   UINT8_TO_STREAM(p, addr_type);
 }
@@ -1445,12 +1435,11 @@ void smp_collect_peer_ble_address(uint8_t* le_addr, tSMP_CB* p_cb) {
   RawAddress bda;
   uint8_t* p = le_addr;
 
-  log::verbose("addr:{}", p_cb->pairing_bda);
-
   if (!BTM_ReadRemoteConnectionAddr(p_cb->pairing_bda, bda, &addr_type, true)) {
-    log::error("can not collect peer le addr information for unknown device");
+    log::error("can not collect peer le addr information for unknown device {}", p_cb->pairing_bda);
     return;
   }
+  log::verbose("p_cb->pairing_bda:{}, bda:{}, addr_type:{}", p_cb->pairing_bda, bda, addr_type);
 
   BDADDR_TO_STREAM(p, bda);
   UINT8_TO_STREAM(p, addr_type);

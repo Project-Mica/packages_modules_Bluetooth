@@ -18,15 +18,14 @@
 #define LOG_TAG "sec_interf"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/bt_transport.h>
 
-#include "os/log.h"
 #include "stack/btm/btm_dev.h"
 #include "stack/btm/btm_sec.h"
 #include "stack/btm/btm_sec_cb.h"
 #include "stack/include/btm_ble_sec_api.h"
 #include "stack/include/btm_sec_api.h"
 #include "stack/include/security_client_callbacks.h"
-#include "types/bt_transport.h"
 
 using namespace bluetooth;
 
@@ -55,8 +54,8 @@ static SecurityClientInterface security = {
         .BTM_SecClearSecurityFlags = BTM_SecClearSecurityFlags,
         .BTM_SetEncryption = BTM_SetEncryption,
         .BTM_IsEncrypted = BTM_IsEncrypted,
-        .BTM_SecIsSecurityPending = BTM_SecIsSecurityPending,
-        .BTM_IsLinkKeyKnown = BTM_IsLinkKeyKnown,
+        .BTM_SecIsLeSecurityPending = BTM_SecIsLeSecurityPending,
+        .BTM_IsBonded = BTM_IsBonded,
 
         .BTM_SetSecurityLevel = BTM_SetSecurityLevel,
         .BTM_SecClrService = BTM_SecClrService,
@@ -73,8 +72,8 @@ static SecurityClientInterface security = {
         .BTM_GetSecurityMode = BTM_GetSecurityMode,
 
         .BTM_SecReadDevName = BTM_SecReadDevName,
-        .BTM_SecAddRmtNameNotifyCallback = BTM_SecAddRmtNameNotifyCallback,
-        .BTM_SecDeleteRmtNameNotifyCallback = BTM_SecDeleteRmtNameNotifyCallback,
+        .BTM_SecReadDevClass = BTM_SecReadDevClass,
+        .BTM_SecReportBondLoss = BTM_SecReportBondLoss,
 };
 
 const SecurityClientInterface& get_security_client_interface() { return security; }

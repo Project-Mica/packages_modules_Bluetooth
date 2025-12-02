@@ -84,7 +84,7 @@ static const uint8_t kMaxNumOfPresets = 255;
 class GattServiceDevice {
 public:
   RawAddress addr;
-  uint16_t conn_id = GATT_INVALID_CONN_ID;
+  tCONN_ID conn_id = GATT_INVALID_CONN_ID;
   uint16_t service_handle = GAP_INVALID_HANDLE;
   bool is_connecting_actively = false;
 
@@ -109,15 +109,15 @@ public:
 
   class MatchConnId {
   private:
-    uint16_t conn_id;
+    tCONN_ID conn_id;
 
   public:
-    MatchConnId(uint16_t conn_id) : conn_id(conn_id) {}
+    MatchConnId(tCONN_ID conn_id) : conn_id(conn_id) {}
     bool operator()(const GattServiceDevice& other) const { return conn_id == other.conn_id; }
   };
 
   void Dump(std::ostream& os) const {
-    os << "\"addr\": \"" << addr << "\"";
+    os << "\"addr\": \"" << addr.ToRedactedStringForLogging() << "\"";
     os << ", \"conn_id\": " << conn_id;
     os << ", \"is_gatt_service_valid\": "
        << (gatt_svc_validation_steps == 0 ? "\"True\"" : "\"False\"") << "("
@@ -127,9 +127,9 @@ public:
 };
 
 /* Build on top of the base GattServiceDevice extends the base device context
- * with service specific informations such as the currently active preset,
+ * with service specific information such as the currently active preset,
  * all available presets, and supported optional operations. It also stores
- * HAS service specific GATT informations such as characteristic handles.
+ * HAS service specific GATT information such as characteristic handles.
  */
 class HasDevice : public GattServiceDevice {
   uint8_t features = 0x00;
@@ -402,7 +402,7 @@ private:
 }  // namespace has
 }  // namespace bluetooth::le_audio
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<bluetooth::le_audio::has::HasDevice> : ostream_formatter {};
-}  // namespace fmt
+}  // namespace std

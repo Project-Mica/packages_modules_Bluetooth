@@ -25,6 +25,7 @@
 #define AVRC_API_H
 
 #include <base/functional/callback.h>
+#include <bluetooth/types/address.h>
 
 #include <cstdint>
 
@@ -33,7 +34,6 @@
 #include "stack/include/bt_hdr.h"
 #include "stack/include/sdp_status.h"
 #include "stack/sdp/sdp_discovery_db.h"
-#include "types/raw_address.h"
 
 /*****************************************************************************
  *  constants
@@ -64,12 +64,6 @@
 #define AVRC_CT_CONTROL 2
 /* If conflict, allow the other side to succeed  */
 #define AVRC_CT_PASSIVE 4
-
-/* Connection role */
-/* initiator */
-#define AVRC_CONN_INT AVCT_INT
-/* Acceptor  */
-#define AVRC_CONN_ACP AVCT_ACP
 
 /* AVRC CTRL events */
 /* AVRC_OPEN_IND_EVT event is sent when the connection is successfully opened.
@@ -139,10 +133,6 @@
 #define AVRC_1_3_STRING "avrcp13"
 #endif
 
-#ifndef AVRC_DEFAULT_VERSION
-#define AVRC_DEFAULT_VERSION AVRC_1_5_STRING
-#endif
-
 /* Configurable dynamic avrcp version enable key*/
 #ifndef AVRC_DYNAMIC_AVRCP_ENABLE_PROPERTY
 #define AVRC_DYNAMIC_AVRCP_ENABLE_PROPERTY "persist.bluetooth.dynamic_avrcp.enable"
@@ -183,6 +173,7 @@
 #define AVRCP_BROWSE_SUPPORT_BITMASK 0x40
 #define AVRCP_MULTI_PLAYER_SUPPORT_BITMASK 0x80
 #define AVRCP_CA_SUPPORT_BITMASK 0x01
+#define AVRCP_APP_SETTINGS_BITMASK 0x10
 
 #define AVRCP_FEAT_CA_BIT 0x0180
 #define AVRCP_FEAT_BRW_BIT 0x0040
@@ -201,7 +192,7 @@ typedef struct {
                             * attribute filter
                             * to be ATTR_ID_SERVICE_CLASS_ID_LIST,
                             * ATTR_ID_BT_PROFILE_DESC_LIST,
-                            * ATTR_ID_SUPPORTED_FEATURES, ATTR_ID_SERVICE_NAME and
+                            * ATTR_ID_SUPPORTED_FEATURES, ATTR_ID_SERVICE_NAME,
                             * ATTR_ID_PROVIDER_NAME.
                             * If not NULL, the input is taken as the filter. */
 } tAVRC_SDP_DB_PARAMS;
@@ -229,7 +220,7 @@ typedef struct {
   tAVRC_CTRL_CBACK ctrl_cback; /* application control callback */
   tAVRC_MSG_CBACK msg_cback;   /* application message callback */
   uint32_t company_id;         /* the company ID  */
-  uint8_t conn;                /* Connection role (Initiator/acceptor) */
+  tAVCT_ROLE conn;             /* Connection role (Initiator/acceptor) */
   uint8_t control;             /* Control role (Control/Target) */
 } tAVRC_CONN_CB;
 
@@ -460,7 +451,7 @@ uint16_t AVRC_Close(uint8_t handle);
  *                  the connection.
  *
  *****************************************************************************/
-uint16_t AVRC_OpenBrowse(uint8_t handle, uint8_t conn_role);
+uint16_t AVRC_OpenBrowse(uint8_t handle, tAVCT_ROLE conn_role);
 
 /******************************************************************************
  *
@@ -797,4 +788,5 @@ bool AVRC_IsValidPlayerAttr(uint8_t attr);
 
 void AVRC_UpdateCcb(RawAddress* addr, uint32_t company_id);
 
+void AVRC_ResetServiceUuid();
 #endif /* AVRC_API_H */

@@ -22,12 +22,16 @@
 
 #include <base/functional/callback.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+#include <com_android_bluetooth_flags.h>
 #include <hardware/bluetooth.h>
 #include <hardware/bt_sock.h>
 
 #include <atomic>
 
 #include "bta/include/bta_api.h"
+#include "btif_sock_hal.h"
 #include "btif_sock_l2cap.h"
 #include "btif_sock_logging.h"
 #include "btif_sock_rfc.h"
@@ -36,16 +40,18 @@
 #include "btif_uid.h"
 #include "osi/include/osi.h"  // INVALID_FD
 #include "osi/include/thread.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 using bluetooth::Uuid;
 using namespace bluetooth;
 
 static bt_status_t btsock_listen(btsock_type_t type, const char* service_name, const Uuid* uuid,
-                                 int channel, int* sock_fd, int flags, int app_uid);
+                                 int channel, int* sock_fd, int flags, int app_uid,
+                                 btsock_data_path_t data_path, const char* socket_name,
+                                 uint64_t hub_id, uint64_t endpoint_id, int max_rx_packet_size);
 static bt_status_t btsock_connect(const RawAddress* bd_addr, btsock_type_t type, const Uuid* uuid,
-                                  int channel, int* sock_fd, int flags, int app_uid);
+                                  int channel, int* sock_fd, int flags, int app_uid,
+                                  btsock_data_path_t data_path, const char* socket_name,
+                                  uint64_t hub_id, uint64_t endpoint_id, int max_rx_packet_size);
 static void btsock_request_max_tx_data_length(const RawAddress& bd_addr);
 static bt_status_t btsock_control_req(uint8_t dlci, const RawAddress& bd_addr, uint8_t modem_signal,
                                       uint8_t break_signal, uint8_t discard_buffers,
@@ -112,9 +118,14 @@ bt_status_t btif_sock_init(uid_set_t* uid_set) {
     goto error;
   }
 
+  status = btsock_hal_init();
+  if (status != BT_STATUS_SUCCESS) {
+    log::warn("error initializing socket hal: {}", status);
+  }
+
   return BT_STATUS_SUCCESS;
 
-error:;
+error:
   thread_free(thread);
   thread = NULL;
   if (thread_handle != -1) {
@@ -148,7 +159,8 @@ static bt_status_t btsock_control_req(uint8_t dlci, const RawAddress& bd_addr, u
 
 static bt_status_t btsock_listen(btsock_type_t type, const char* service_name,
                                  const Uuid* service_uuid, int channel, int* sock_fd, int flags,
-                                 int app_uid) {
+                                 int app_uid, btsock_data_path_t data_path, const char* socket_name,
+                                 uint64_t hub_id, uint64_t endpoint_id, int max_rx_packet_size) {
   if ((flags & BTSOCK_FLAG_NO_SDP) == 0) {
     log::assert_that(sock_fd != NULL, "assert failed: sock_fd != NULL");
   }
@@ -158,20 +170,26 @@ static bt_status_t btsock_listen(btsock_type_t type, const char* service_name,
 
   log::info(
           "Attempting listen for socket connections for device: {}, type: {}, "
-          "channel: {}, app_uid: {}",
-          RawAddress::kEmpty, type, channel, app_uid);
+          "channel: {}, app_uid: {}, data_path: {}, hub_id: {}, endpoint_id: {}, "
+          "max_rx_packet_size: {}",
+          RawAddress::kEmpty, type, channel, app_uid, data_path, hub_id, endpoint_id,
+          max_rx_packet_size);
   btif_sock_connection_logger(RawAddress::kEmpty, 0, type, SOCKET_CONNECTION_STATE_LISTENING,
-                              SOCKET_ROLE_LISTEN, app_uid, channel, 0, 0, service_name);
+                              SOCKET_ROLE_LISTEN, app_uid, channel, 0, 0, service_name, 0,
+                              BTSOCK_ERROR_NONE, data_path);
   switch (type) {
     case BTSOCK_RFCOMM:
-      status = btsock_rfc_listen(service_name, service_uuid, channel, sock_fd, flags, app_uid);
+      status = btsock_rfc_listen(service_name, service_uuid, channel, sock_fd, flags, app_uid,
+                                 data_path, socket_name, hub_id, endpoint_id, max_rx_packet_size);
       break;
     case BTSOCK_L2CAP:
-      status = btsock_l2cap_listen(service_name, channel, sock_fd, flags, app_uid);
+      status = btsock_l2cap_listen(service_name, channel, sock_fd, flags, app_uid, data_path,
+                                   socket_name, hub_id, endpoint_id, max_rx_packet_size);
       break;
     case BTSOCK_L2CAP_LE:
       status = btsock_l2cap_listen(service_name, channel, sock_fd, flags | BTSOCK_FLAG_LE_COC,
-                                   app_uid);
+                                   app_uid, data_path, socket_name, hub_id, endpoint_id,
+                                   max_rx_packet_size);
       break;
     case BTSOCK_SCO:
       status = btsock_sco_listen(sock_fd, flags);
@@ -188,38 +206,44 @@ static bt_status_t btsock_listen(btsock_type_t type, const char* service_name,
             "channel: {}, app_uid: {}",
             RawAddress::kEmpty, type, channel, app_uid);
     btif_sock_connection_logger(RawAddress::kEmpty, 0, type, SOCKET_CONNECTION_STATE_DISCONNECTED,
-                                SOCKET_ROLE_LISTEN, app_uid, channel, 0, 0, service_name);
+                                SOCKET_ROLE_LISTEN, app_uid, channel, 0, 0, service_name, 0,
+                                BTSOCK_ERROR_LISTEN_FAILURE, data_path);
   }
   return status;
 }
 
 static bt_status_t btsock_connect(const RawAddress* bd_addr, btsock_type_t type, const Uuid* uuid,
-                                  int channel, int* sock_fd, int flags, int app_uid) {
+                                  int channel, int* sock_fd, int flags, int app_uid,
+                                  btsock_data_path_t data_path, const char* socket_name,
+                                  uint64_t hub_id, uint64_t endpoint_id, int max_rx_packet_size) {
   log::assert_that(bd_addr != NULL, "assert failed: bd_addr != NULL");
   log::assert_that(sock_fd != NULL, "assert failed: sock_fd != NULL");
 
   log::info(
           "Attempting socket connection for device: {}, type: {}, channel: {}, "
-          "app_uid: {}",
-          *bd_addr, type, channel, app_uid);
+          "app_uid: {}, data_path: {}, hub_id: {}, endpoint_id: {}, max_rx_packet_size: {}",
+          *bd_addr, type, channel, app_uid, data_path, hub_id, endpoint_id, max_rx_packet_size);
 
   *sock_fd = INVALID_FD;
   bt_status_t status = BT_STATUS_SOCKET_ERROR;
 
-  btif_sock_connection_logger(*bd_addr, 0, type, SOCKET_CONNECTION_STATE_CONNECTING,
-                              SOCKET_ROLE_CONNECTION, app_uid, channel, 0, 0,
-                              uuid ? uuid->ToString().c_str() : "");
+  btif_sock_connection_logger(
+          *bd_addr, 0, type, SOCKET_CONNECTION_STATE_CONNECTING, SOCKET_ROLE_CONNECTION, app_uid,
+          channel, 0, 0, uuid ? uuid->ToString().c_str() : "", 0, BTSOCK_ERROR_NONE, data_path);
   switch (type) {
     case BTSOCK_RFCOMM:
-      status = btsock_rfc_connect(bd_addr, uuid, channel, sock_fd, flags, app_uid);
+      status = btsock_rfc_connect(bd_addr, uuid, channel, sock_fd, flags, app_uid, data_path,
+                                  socket_name, hub_id, endpoint_id, max_rx_packet_size);
       break;
 
     case BTSOCK_L2CAP:
-      status = btsock_l2cap_connect(bd_addr, channel, sock_fd, flags, app_uid);
+      status = btsock_l2cap_connect(bd_addr, channel, sock_fd, flags, app_uid, data_path,
+                                    socket_name, hub_id, endpoint_id, max_rx_packet_size);
       break;
     case BTSOCK_L2CAP_LE:
-      status = btsock_l2cap_connect(bd_addr, channel, sock_fd, (flags | BTSOCK_FLAG_LE_COC),
-                                    app_uid);
+      status =
+              btsock_l2cap_connect(bd_addr, channel, sock_fd, (flags | BTSOCK_FLAG_LE_COC), app_uid,
+                                   data_path, socket_name, hub_id, endpoint_id, max_rx_packet_size);
       break;
     case BTSOCK_SCO:
       status = btsock_sco_connect(bd_addr, sock_fd, flags);
@@ -237,7 +261,8 @@ static bt_status_t btsock_connect(const RawAddress* bd_addr, btsock_type_t type,
             *bd_addr, type, channel, app_uid);
     btif_sock_connection_logger(*bd_addr, 0, type, SOCKET_CONNECTION_STATE_DISCONNECTED,
                                 SOCKET_ROLE_CONNECTION, app_uid, channel, 0, 0,
-                                uuid ? uuid->ToString().c_str() : "");
+                                uuid ? uuid->ToString().c_str() : "", 0,
+                                BTSOCK_ERROR_CONNECTION_FAILURE, data_path);
   }
   return status;
 }

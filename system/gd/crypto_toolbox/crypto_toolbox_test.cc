@@ -1,6 +1,6 @@
 /******************************************************************************
  *
- *  Copyright 2018 The Android Open Source Project
+ *  Copyright (C) 2018 The Android Open Source Project
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
  *  you may not use this file except in compliance with the License.
@@ -46,7 +46,7 @@ TEST(CryptoToolboxTest, bt_spec_test_d_1_test) {
   aes_set_key(k, sizeof(k), &ctx);
   aes_encrypt(m, output, &ctx); /* outputs in byte 48 to byte 63 */
 
-  EXPECT_TRUE(memcmp(output, aes_cmac_k_m, kOctet16Length) == 0);
+  EXPECT_EQ(0, memcmp(output, aes_cmac_k_m, kOctet16Length));
 
   // useful for debugging
   // log::info("k {}", base::HexEncode(k, OCTET16_LEN));

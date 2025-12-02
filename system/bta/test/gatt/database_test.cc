@@ -20,11 +20,11 @@
 
 #include <base/strings/string_number_conversions.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/uuid.h>
 #include <gtest/gtest.h>
 
 #include "gatt/database_builder.h"
 #include "stack/include/gattdefs.h"
-#include "types/bluetooth/uuid.h"
 
 using bluetooth::Uuid;
 using namespace bluetooth;
@@ -539,5 +539,4 @@ TEST(GattDatabaseTest, serialized_hash_test) {
 
   EXPECT_EQ(db_from_disk.Hash(), db_from_serialized.Hash());
 }
-
 }  // namespace gatt

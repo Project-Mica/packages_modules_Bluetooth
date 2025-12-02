@@ -15,6 +15,9 @@
  */
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/hci_role.h>
 #include <fcntl.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -30,21 +33,22 @@
 
 #include "btif/include/btif_hh.h"
 #include "hal/hci_hal.h"
-#include "hci/acl_manager.h"
+#include "hci/acl_manager/acl_manager_classic_mock.h"
+#include "hci/acl_manager/acl_manager_le_mock.h"
 #include "hci/acl_manager/classic_acl_connection.h"
 #include "hci/acl_manager/connection_management_callbacks.h"
 #include "hci/acl_manager/le_acl_connection.h"
 #include "hci/acl_manager/le_connection_management_callbacks.h"
-#include "hci/acl_manager_mock.h"
 #include "hci/address.h"
 #include "hci/address_with_type.h"
-#include "hci/controller_interface_mock.h"
+#include "hci/controller_mock.h"
 #include "hci/distance_measurement_manager_mock.h"
+#include "hci/include/packet_fragmenter.h"
 #include "hci/le_advertising_manager_mock.h"
 #include "hci/le_scanning_manager_mock.h"
 #include "include/hardware/ble_scanner.h"
 #include "main/shim/acl.h"
-#include "main/shim/acl_legacy_interface.h"
+#include "main/shim/acl_interface.h"
 #include "main/shim/ble_scanner_interface_impl.h"
 #include "main/shim/dumpsys.h"
 #include "main/shim/helpers.h"
@@ -57,17 +61,15 @@
 #include "packet/packet_view.h"
 #include "stack/btm/btm_int_types.h"
 #include "stack/btm/btm_sec_cb.h"
+#include "stack/btm/internal/btm_api.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/hci_error_code.h"
+#include "stack/include/main_thread.h"
 #include "stack/l2cap/l2c_int.h"
 #include "test/common/jni_thread.h"
-#include "test/common/main_handler.h"
 #include "test/common/mock_functions.h"
 #include "test/mock/mock_main_shim_entry.h"
-#include "types/ble_address_with_type.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
 
 using ::testing::_;
 
@@ -77,15 +79,10 @@ using HciHandle = uint16_t;
 
 namespace test = bluetooth::hci::testing;
 
-const uint8_t kMaxLeAcceptlistSize = 16;
-const uint8_t kMaxAddressResolutionSize = kMaxLeAcceptlistSize;
-
 tL2C_CB l2cb;
 tBTM_CB btm_cb;
 tBTM_SEC_CB btm_sec_cb;
 btif_hh_cb_t btif_hh_cb;
-
-struct bluetooth::hci::LeScanningManager::impl : public bluetooth::hci::LeAddressManagerCallback {};
 
 namespace {
 const hci::Address kAddress = {{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}};
@@ -118,40 +115,42 @@ private:
 
 bluetooth::common::TimestamperInMilliseconds timestamper_in_milliseconds;
 
-void mock_on_send_data_upwards(BT_HDR*) {}
+static void mock_on_send_data_upwards(BT_HDR*) {}
 
-void mock_on_packets_completed(uint16_t handle, uint16_t num_packets) {}
+static void mock_on_packets_completed(uint16_t /*handle*/, uint16_t /*num_packets*/) {}
 
-void mock_connection_classic_on_connected(const RawAddress& bda, uint16_t handle, uint8_t enc_mode,
-                                          bool locally_initiated) {}
+static void mock_connection_classic_on_connected(const RawAddress& /*bda*/, uint16_t /*handle*/,
+                                                 uint8_t /*enc_mode*/, bool /*locally_initiated*/) {
+}
 
-void mock_connection_classic_on_failed(const RawAddress& bda, tHCI_STATUS status,
-                                       bool locally_initiated) {}
+static void mock_connection_classic_on_failed(const RawAddress& /*bda*/, tHCI_STATUS /*status*/,
+                                              bool /*locally_initiated*/) {}
 
-void mock_connection_classic_on_disconnected(tHCI_STATUS status, uint16_t handle,
-                                             tHCI_STATUS reason) {
+static void mock_connection_classic_on_disconnected(tHCI_STATUS /*status*/, uint16_t handle,
+                                                    tHCI_STATUS /*reason*/) {
   ASSERT_TRUE(mock_function_handle_promise_map.find(__func__) !=
               mock_function_handle_promise_map.end());
   mock_function_handle_promise_map[__func__].set_value(handle);
 }
-void mock_connection_le_on_connected(const tBLE_BD_ADDR& address_with_type, uint16_t handle,
-                                     tHCI_ROLE role, uint16_t conn_interval, uint16_t conn_latency,
-                                     uint16_t conn_timeout, const RawAddress& local_rpa,
-                                     const RawAddress& peer_rpa, tBLE_ADDR_TYPE peer_addr_type,
-                                     bool can_read_discoverable_characteristics) {}
-void mock_connection_le_on_failed(const tBLE_BD_ADDR& address_with_type, uint16_t handle,
-                                  bool enhanced, tHCI_STATUS status) {}
+static void mock_connection_le_on_connected(
+        const tBLE_BD_ADDR& /*address_with_type*/, uint16_t /*handle*/, tHCI_ROLE /*role*/,
+        uint16_t /*conn_interval*/, uint16_t /*conn_latency*/, uint16_t /*conn_timeout*/,
+        const RawAddress& /*local_rpa*/, const RawAddress& /*peer_rpa*/,
+        tBLE_ADDR_TYPE /*peer_addr_type*/, bool /*can_read_discoverable_characteristics*/) {}
+static void mock_connection_le_on_failed(const tBLE_BD_ADDR& /*address_with_type*/,
+                                         uint16_t /*handle*/, bool /*enhanced*/,
+                                         tHCI_STATUS /*status*/) {}
 static std::promise<uint16_t> mock_connection_le_on_disconnected_promise;
-void mock_connection_le_on_disconnected(tHCI_STATUS status, uint16_t handle, tHCI_STATUS reason) {
+static void mock_connection_le_on_disconnected(tHCI_STATUS /*status*/, uint16_t handle,
+                                               tHCI_STATUS /*reason*/) {
   mock_connection_le_on_disconnected_promise.set_value(handle);
 }
 
-void mock_link_classic_on_read_remote_extended_features_complete(uint16_t handle,
-                                                                 uint8_t current_page_number,
-                                                                 uint8_t max_page_number,
-                                                                 uint64_t features) {}
+static void mock_link_classic_on_read_remote_extended_features_complete(
+        uint16_t /*handle*/, uint8_t /*current_page_number*/, uint8_t /*max_page_number*/,
+        uint64_t /*features*/) {}
 
-shim::legacy::acl_interface_t acl_interface{
+shim::acl_interface_t acl_interface{
         .on_send_data_upwards = mock_on_send_data_upwards,
         .on_packets_completed = mock_on_packets_completed,
 
@@ -178,7 +177,6 @@ shim::legacy::acl_interface_t acl_interface{
         .link.classic.on_sniff_subrating = nullptr,
         .link.classic.on_read_clock_complete = nullptr,
         .link.classic.on_read_clock_offset_complete = nullptr,
-        .link.classic.on_read_failed_contact_counter_complete = nullptr,
         .link.classic.on_read_link_policy_settings_complete = nullptr,
         .link.classic.on_read_link_quality_complete = nullptr,
         .link.classic.on_read_link_supervision_timeout_complete = nullptr,
@@ -196,19 +194,14 @@ shim::legacy::acl_interface_t acl_interface{
         .link.le.on_read_remote_version_information_complete = nullptr,
 };
 
-const shim::legacy::acl_interface_t& GetMockAclInterface() { return acl_interface; }
-
-struct hci_packet_parser_t;
-const hci_packet_parser_t* hci_packet_parser_get_interface() { return nullptr; }
-struct hci_t;
-struct packet_fragmenter_t;
+static const shim::acl_interface_t& GetMockAclInterface() { return acl_interface; }
 const packet_fragmenter_t* packet_fragmenter_get_interface() { return nullptr; }
 
 template <typename T>
 class MockEnQueue : public os::IQueueEnqueue<T> {
   using EnqueueCallback = base::Callback<std::unique_ptr<T>()>;
 
-  void RegisterEnqueue(os::Handler* handler, EnqueueCallback callback) override {}
+  void RegisterEnqueue(os::Handler* /*handler*/, EnqueueCallback /*callback*/) override {}
   void UnregisterEnqueue() override {}
 };
 
@@ -216,7 +209,7 @@ template <typename T>
 class MockDeQueue : public os::IQueueDequeue<T> {
   using DequeueCallback = base::Callback<void()>;
 
-  void RegisterDequeue(os::Handler* handler, DequeueCallback callback) override {}
+  void RegisterDequeue(os::Handler* /*handler*/, DequeueCallback /*callback*/) override {}
   void UnregisterDequeue() override {}
   std::unique_ptr<T> TryDequeue() override { return nullptr; }
 };
@@ -255,7 +248,7 @@ public:
     return true;
   }
 
-  bool Disconnect(hci::DisconnectReason reason) override {
+  bool Disconnect(hci::DisconnectReason /*reason*/) override {
     disconnect_cnt_++;
     disconnect_promise_.set_value(handle_);
     return true;
@@ -296,7 +289,7 @@ public:
   bool ReadRemoteVersionInformation() override { return true; }
   bool LeReadRemoteFeatures() override { return true; }
 
-  void Disconnect(hci::DisconnectReason reason) override {
+  void Disconnect(hci::DisconnectReason /*reason*/) override {
     disconnect_cnt_++;
     disconnect_promise_.set_value(handle_);
   }
@@ -319,14 +312,9 @@ extern os::Handler* mock_handler_;
 }  // namespace testing
 }  // namespace shim
 
-namespace hal {
-const ModuleFactory HciHal::Factory = ModuleFactory([]() { return nullptr; });
-}  // namespace hal
-
 }  // namespace bluetooth
 
 class MainShimTest : public testing::Test {
-public:
 protected:
   void SetUp() override {
     main_thread_start_up();
@@ -335,8 +323,12 @@ protected:
     thread_ = new os::Thread("acl_thread", os::Thread::Priority::NORMAL);
     handler_ = new os::Handler(thread_);
 
-    /* extern */ test::mock_controller_ = new bluetooth::hci::testing::MockControllerInterface();
-    /* extern */ test::mock_acl_manager_ = new bluetooth::hci::testing::MockAclManager();
+    /* extern */ test::mock_controller_ =
+            std::make_unique<bluetooth::hci::testing::MockController>();
+    /* extern */ test::mock_acl_manager_classic_ =
+            std::make_unique<bluetooth::hci::acl_manager::testing::MockAclManagerClassic>();
+    /* extern */ test::mock_acl_manager_ =
+            std::make_unique<bluetooth::hci::testing::MockAclManager>();
     /* extern */ test::mock_le_scanning_manager_ =
             new bluetooth::hci::testing::MockLeScanningManager();
     /* extern */ test::mock_le_advertising_manager_ =
@@ -345,10 +337,9 @@ protected:
             new bluetooth::hci::testing::MockDistanceMeasurementManager();
   }
   void TearDown() override {
-    delete test::mock_controller_;
-    test::mock_controller_ = nullptr;
-    delete test::mock_acl_manager_;
-    test::mock_acl_manager_ = nullptr;
+    test::mock_acl_manager_.release();
+    test::mock_acl_manager_classic_.release();
+    test::mock_controller_.reset();
     delete test::mock_le_advertising_manager_;
     test::mock_le_advertising_manager_ = nullptr;
     delete test::mock_le_scanning_manager_;
@@ -368,13 +359,12 @@ protected:
   os::Handler* handler_{nullptr};
 
   // Convenience method to create ACL objects
-  std::unique_ptr<shim::legacy::Acl> MakeAcl() {
-    EXPECT_CALL(*test::mock_acl_manager_, RegisterCallbacks(_, _)).Times(1);
+  std::unique_ptr<shim::Acl> MakeAcl() {
+    EXPECT_CALL(*test::mock_acl_manager_classic_, RegisterCallbacks(_, _)).Times(1);
     EXPECT_CALL(*test::mock_acl_manager_, RegisterLeCallbacks(_, _)).Times(1);
     EXPECT_CALL(*test::mock_controller_, RegisterCompletedMonitorAclPacketsCallback(_)).Times(1);
     EXPECT_CALL(*test::mock_controller_, UnregisterCompletedMonitorAclPacketsCallback).Times(1);
-    return std::make_unique<shim::legacy::Acl>(handler_, GetMockAclInterface(),
-                                               kMaxLeAcceptlistSize, kMaxAddressResolutionSize);
+    return std::make_unique<shim::Acl>(handler_, GetMockAclInterface());
   }
 };
 
@@ -387,7 +377,7 @@ protected:
     acl_ = MakeAcl();
 
     // Create connection
-    EXPECT_CALL(*test::mock_acl_manager_, CreateConnection(_)).Times(1);
+    EXPECT_CALL(*test::mock_acl_manager_classic_, CreateConnection(_)).Times(1);
     acl_->CreateClassicConnection(address);
 
     // Respond with a mock connection created
@@ -430,7 +420,7 @@ protected:
 
     MainShimTest::TearDown();
   }
-  std::unique_ptr<shim::legacy::Acl> acl_;
+  std::unique_ptr<shim::Acl> acl_;
   MockClassicAclConnection* raw_connection_{nullptr};
 };
 
@@ -458,7 +448,7 @@ TEST_F(MainShimTest, connect_and_disconnect) {
   auto acl = MakeAcl();
 
   // Create connection
-  EXPECT_CALL(*test::mock_acl_manager_, CreateConnection(_)).Times(1);
+  EXPECT_CALL(*test::mock_acl_manager_classic_, CreateConnection(_)).Times(1);
   acl->CreateClassicConnection(address);
 
   // Respond with a mock connection created
@@ -543,24 +533,27 @@ TEST_F(MainShimTest, BleScannerInterfaceImpl_nop) {
 class TestScanningCallbacks : public ::ScanningCallbacks {
 public:
   ~TestScanningCallbacks() {}
-  void OnScannerRegistered(const bluetooth::Uuid app_uuid, uint8_t scannerId,
-                           uint8_t status) override {}
-  void OnSetScannerParameterComplete(uint8_t scannerId, uint8_t status) override {}
-  void OnScanResult(uint16_t event_type, uint8_t addr_type, RawAddress bda, uint8_t primary_phy,
-                    uint8_t secondary_phy, uint8_t advertising_sid, int8_t tx_power, int8_t rssi,
-                    uint16_t periodic_adv_int, std::vector<uint8_t> adv_data) override {}
-  void OnTrackAdvFoundLost(AdvertisingTrackInfo advertising_track_info) override {}
-  void OnBatchScanReports(int client_if, int status, int report_format, int num_records,
-                          std::vector<uint8_t> data) override {}
-  void OnBatchScanThresholdCrossed(int client_if) override {}
-  void OnPeriodicSyncStarted(int reg_id, uint8_t status, uint16_t sync_handle,
-                             uint8_t advertising_sid, uint8_t address_type, RawAddress address,
-                             uint8_t phy, uint16_t interval) override {}
-  void OnPeriodicSyncReport(uint16_t sync_handle, int8_t tx_power, int8_t rssi, uint8_t status,
-                            std::vector<uint8_t> data) override {}
-  void OnPeriodicSyncLost(uint16_t sync_handle) override {}
-  void OnPeriodicSyncTransferred(int pa_source, uint8_t status, RawAddress address) override {}
-  void OnBigInfoReport(uint16_t sync_handle, bool encrypted) override {}
+  void OnScannerRegistered(const bluetooth::Uuid /*app_uuid*/, uint8_t /*scannerId*/,
+                           uint8_t /*status*/) override {}
+  void OnSetScannerParameterComplete(uint8_t /*scannerId*/, uint8_t /*status*/) override {}
+  void OnScanResult(uint16_t /*event_type*/, uint8_t /*addr_type*/, RawAddress /*bda*/,
+                    uint8_t /*primary_phy*/, uint8_t /*secondary_phy*/, uint8_t /*advertising_sid*/,
+                    int8_t /*tx_power*/, int8_t /*rssi*/, uint16_t /*periodic_adv_int*/,
+                    std::vector<uint8_t> /*adv_data*/) override {}
+  void OnTrackAdvFoundLost(AdvertisingTrackInfo /*advertising_track_info*/) override {}
+  void OnBatchScanReports(int /*client_if*/, int /*status*/, int /*report_format*/,
+                          int /*num_records*/, std::vector<uint8_t> /*data*/) override {}
+  void OnBatchScanThresholdCrossed(int /*client_if*/) override {}
+  void OnPeriodicSyncStarted(int /*reg_id*/, uint8_t /*status*/, uint16_t /*sync_handle*/,
+                             uint8_t /*advertising_sid*/, uint8_t /*address_type*/,
+                             RawAddress /*address*/, uint8_t /*phy*/,
+                             uint16_t /*interval*/) override {}
+  void OnPeriodicSyncReport(uint16_t /*sync_handle*/, int8_t /*tx_power*/, int8_t /*rssi*/,
+                            uint8_t /*status*/, std::vector<uint8_t> /*data*/) override {}
+  void OnPeriodicSyncLost(uint16_t /*sync_handle*/) override {}
+  void OnPeriodicSyncTransferred(int /*pa_source*/, uint8_t /*status*/,
+                                 RawAddress /*address*/) override {}
+  void OnBigInfoReport(uint16_t /*sync_handle*/, bool /*encrypted*/) override {}
 };
 
 TEST_F(MainShimTest, DISABLED_BleScannerInterfaceImpl_OnScanResult) {
@@ -568,7 +561,6 @@ TEST_F(MainShimTest, DISABLED_BleScannerInterfaceImpl_OnScanResult) {
           bluetooth::shim::get_ble_scanner_instance());
 
   EXPECT_CALL(*hci::testing::mock_le_scanning_manager_, RegisterScanningCallback(_)).Times(1);
-  ;
   bluetooth::shim::init_scanning_manager();
 
   TestScanningCallbacks cb;
@@ -600,18 +592,12 @@ TEST_F(MainShimTest, DISABLED_BleScannerInterfaceImpl_OnScanResult) {
 
 TEST_F(MainShimTest, DISABLED_LeShimAclConnection_local_disconnect) {
   auto acl = MakeAcl();
-  EXPECT_CALL(*test::mock_acl_manager_, CreateLeConnection(_, _)).Times(1);
+  EXPECT_CALL(*test::mock_acl_manager_, CreateLeConnection(_, _, _)).Times(1);
 
   hci::AddressWithType local_address(hci::Address{{0x01, 0x02, 0x03, 0x04, 0x05, 0x6}},
                                      hci::AddressType::RANDOM_DEVICE_ADDRESS);
   hci::AddressWithType remote_address(hci::Address{{0x01, 0x02, 0x03, 0x04, 0x05, 0x6}},
                                       hci::AddressType::RANDOM_DEVICE_ADDRESS);
-
-  // Allow LE connections to be accepted
-  std::promise<bool> promise;
-  auto future = promise.get_future();
-  acl->AcceptLeConnectionFrom(remote_address, true, std::move(promise));
-  ASSERT_TRUE(future.get());
 
   // Simulate LE connection successful
   uint16_t handle = 0x1234;
@@ -643,7 +629,7 @@ TEST_F(MainShimTestWithClassicConnection, nop) {}
 TEST_F(MainShimTestWithClassicConnection, read_extended_feature) {
   int read_remote_extended_feature_call_count = 0;
   raw_connection_->read_remote_extended_features_function_ =
-          [&read_remote_extended_feature_call_count](uint8_t page_number) {
+          [&read_remote_extended_feature_call_count](uint8_t /*page_number*/) {
             read_remote_extended_feature_call_count++;
           };
 
@@ -708,7 +694,6 @@ TEST_F(MainShimTest, OnConnectRequest) {
   acl->OnConnectRequest(kAddress, kCod);
 }
 
-void DumpsysNeighbor(int fd);
 TEST_F(MainShimTest, DumpsysNeighbor) {
   btm_cb.neighbor = {};
 
@@ -717,7 +702,7 @@ TEST_F(MainShimTest, DumpsysNeighbor) {
           .hci_status = HCI_SUCCESS,
           .num_resp = 45,
           .resp_type = {20, 30, 40},
-          .start_time_ms = 0,
+          .start_time_ms = 1,
   });
 
   btm_cb.neighbor.inquiry_history_->Push({
@@ -725,7 +710,7 @@ TEST_F(MainShimTest, DumpsysNeighbor) {
           .hci_status = HCI_SUCCESS,
           .num_resp = 123,
           .resp_type = {50, 60, 70},
-          .start_time_ms = -1,
+          .start_time_ms = 0,
   });
 
   DumpsysNeighbor(STDOUT_FILENO);

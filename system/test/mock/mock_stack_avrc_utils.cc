@@ -24,6 +24,8 @@
 
 #include <cstdint>
 
+#include "stack/avrc/avrc_int.h"
+#include "stack/include/avrc_api.h"
 #include "test/common/mock_functions.h"
 
 // Original usings

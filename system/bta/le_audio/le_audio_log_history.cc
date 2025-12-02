@@ -17,43 +17,26 @@
 #include "le_audio_log_history.h"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
-#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <ctime>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/circular_buffer.h"
 #include "common/strings.h"
 #include "main/shim/dumpsys.h"
-#include "os/log.h"
-#include "osi/include/osi.h"
-#include "osi/include/properties.h"
 
 using namespace bluetooth;
+using TimestampedStringCircularBuffer = common::TimestampedStringCircularBuffer;
 
-constexpr size_t kMaxLogSize = 255;
 constexpr size_t kLeAudioLogHistoryBufferSize = 200;
 
-class TimestampedStringCircularBuffer
-    : public bluetooth::common::TimestampedCircularBuffer<std::string> {
-public:
-  explicit TimestampedStringCircularBuffer(size_t size)
-      : bluetooth::common::TimestampedCircularBuffer<std::string>(size) {}
-
-  void Push(const std::string& s) {
-    bluetooth::common::TimestampedCircularBuffer<std::string>::Push(s.substr(0, kMaxLogSize));
-  }
-
-  template <typename... Args>
-  void Push(Args... args) {
-    char buf[kMaxLogSize];
-    std::snprintf(buf, sizeof(buf), args...);
-    bluetooth::common::TimestampedCircularBuffer<std::string>::Push(std::string(buf));
-  }
-};
-
 class LeAudioLogHistoryImpl;
-LeAudioLogHistoryImpl* instance;
+static LeAudioLogHistoryImpl* instance;
 
 constexpr size_t kMaxLogHistoryTagLength = 14;
 constexpr size_t kMaxLogHistoryMsgLength = 44;
@@ -111,7 +94,7 @@ private:
     history_->Push("%-*s GID %-3d  %-*s: %-22s %s", kMaxLogHistoryTagLength,
                    tag.substr(0, kMaxLogHistoryTagLength).c_str(), group_id,
                    kMaxLogHistoryMsgLength, msg.substr(0, kMaxLogHistoryMsgLength).c_str(),
-                   ADDRESS_TO_LOGGABLE_CSTR(addr), extra.c_str());
+                   addr.ToRedactedStringForLogging().c_str(), extra.c_str());
   }
 
   std::shared_ptr<TimestampedStringCircularBuffer> history_{nullptr};

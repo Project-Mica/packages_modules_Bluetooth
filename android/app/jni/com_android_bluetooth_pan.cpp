@@ -16,9 +16,15 @@
 
 #define LOG_TAG "BluetoothPanServiceJni"
 
-#include <string.h>
+#include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <jni.h>
+#include <nativehelper/scoped_local_ref.h>
+
+#include <cstring>
 
 #include "com_android_bluetooth.h"
+#include "hardware/bluetooth.h"
 #include "hardware/bt_pan.h"
 
 namespace android {

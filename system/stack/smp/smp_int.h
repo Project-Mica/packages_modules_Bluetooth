@@ -25,6 +25,8 @@
 #define SMP_INT_H
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/hci_role.h>
 
 #include <cstdint>
 
@@ -33,8 +35,6 @@
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_octets.h"
 #include "stack/include/smp_api_types.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
 
 typedef enum : uint16_t {
   SMP_METRIC_COMMAND_LE_FLAG = 0x0000,
@@ -63,6 +63,8 @@ typedef enum : uint8_t {
 } tSMP_ASSO_MODEL;
 
 #define SMP_WAIT_FOR_RSP_TIMEOUT_MS (30 * 1000)
+
+/* TODO(b/436319185): Remove when the flag conclude_le_pairing_immediately is shipped */
 #define SMP_DELAYED_AUTH_TIMEOUT_MS 500
 
 /* SMP command code */
@@ -105,7 +107,7 @@ inline std::string smp_opcode_text(const tSMP_OPCODE opcode) {
     CASE_RETURN_TEXT(SMP_OPCODE_PAIR_KEYPR_NOTIF);
     CASE_RETURN_TEXT(SMP_OPCODE_PAIR_COMMITM);
     default:
-      return base::StringPrintf("UNKNOWN[%hhu]", opcode);
+      return std::format("UNKNOWN[{}]", static_cast<uint8_t>(opcode));
   }
 }
 
@@ -250,6 +252,7 @@ typedef union {
   tSMP_STATUS status;
   uint32_t passkey;
   tSMP_OOB_DATA_TYPE req_oob_type;
+  RawAddress p_bda;
 } tSMP_INT_DATA;
 
 /* internal status mask */
@@ -489,6 +492,10 @@ void smp_start_nonce_generation(tSMP_CB* p_cb);
 bool smp_calculate_link_key_from_long_term_key(tSMP_CB* p_cb);
 bool smp_calculate_long_term_key_from_link_key(tSMP_CB* p_cb);
 
+Octet16 smp_gen_p1_4_confirm(tSMP_CB* p_cb, tBLE_ADDR_TYPE remote_bd_addr_type);
+Octet16 smp_gen_p2_4_confirm(tSMP_CB* p_cb, const RawAddress& remote_bda);
+tSMP_STATUS smp_calculate_confirm(tSMP_CB* p_cb, const Octet16& rand, Octet16* output);
+
 void print128(const Octet16& x, const char* key_name);
 void smp_xor_128(Octet16* a, const Octet16& b);
 
@@ -498,13 +505,13 @@ void smp_save_local_oob_data(tSMP_CB* p_cb);
 void smp_clear_local_oob_data();
 bool smp_has_local_oob_data();
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<tSMP_EVENT> : enum_formatter<tSMP_EVENT> {};
 template <>
 struct formatter<tSMP_OPCODE> : enum_formatter<tSMP_OPCODE> {};
 template <>
 struct formatter<tSMP_ASSO_MODEL> : enum_formatter<tSMP_ASSO_MODEL> {};
-}  // namespace fmt
+}  // namespace std
 
 #endif /* SMP_INT_H */

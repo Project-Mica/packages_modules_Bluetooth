@@ -1,5 +1,5 @@
 /*
- * Copyright 2019 The Android Open Source Project
+ * Copyright (C) 2019 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,6 +31,9 @@
 
 namespace bluetooth {
 namespace os {
+
+constexpr std::chrono::milliseconds kReactableUnregistrationTimeout =
+        std::chrono::milliseconds(1000);
 
 // A simple implementation of reactor-style looper.
 // When a reactor is running, the main loop is polling and blocked until at least one registered
@@ -89,7 +92,7 @@ public:
     int Id() const;
     void Clear();
     void Close();
-    void Notify();
+    void Notify(uint64_t num_events_generated = 1);
 
   private:
     Event(const Event& handler) = default;

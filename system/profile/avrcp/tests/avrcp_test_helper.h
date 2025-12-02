@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 #include <gmock/gmock.h>
 
 #include <type_traits>
@@ -26,8 +28,6 @@
 #include "stack/include/a2dp_api.h"
 #include "stack/include/bt_hdr.h"
 #include "tests/packet_test_helper.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 namespace bluetooth {
 namespace avrcp {
@@ -38,14 +38,15 @@ using TestBrowsePacket = TestPacketType<BrowsePacket>;
 
 class MockMediaInterface : public MediaInterface {
 public:
-  MOCK_METHOD2(SendKeyEvent, void(uint8_t, KeyState));
+  MOCK_METHOD3(SendKeyEvent, void(const RawAddress&, uint8_t, KeyState));
   MOCK_METHOD1(GetSongInfo, void(MediaInterface::SongInfoCallback));
   MOCK_METHOD1(GetPlayStatus, void(MediaInterface::PlayStatusCallback));
   MOCK_METHOD1(GetNowPlayingList, void(MediaInterface::NowPlayingCallback));
   MOCK_METHOD1(GetMediaPlayerList, void(MediaInterface::MediaListCallback));
   MOCK_METHOD1(GetAddressedPlayer, void(MediaInterface::GetAddressedPlayerCallback));
   MOCK_METHOD3(GetFolderItems, void(uint16_t, std::string, MediaInterface::FolderItemsCallback));
-  MOCK_METHOD2(SetBrowsedPlayer, void(uint16_t, MediaInterface::SetBrowsedPlayerCallback));
+  MOCK_METHOD3(SetBrowsedPlayer,
+               void(uint16_t, std::string, MediaInterface::SetBrowsedPlayerCallback));
   MOCK_METHOD2(SetAddressedPlayer, void(uint16_t, MediaInterface::SetAddressedPlayerCallback));
   MOCK_METHOD3(PlayItem, void(uint16_t, bool, std::string));
   MOCK_METHOD1(SetActiveDevice, void(const RawAddress&));
@@ -80,13 +81,14 @@ public:
   MOCK_METHOD4(FindService,
                uint16_t(uint16_t, const RawAddress&, tAVRC_SDP_DB_PARAMS*, tAVRC_FIND_CBACK));
   MOCK_METHOD3(Open, uint16_t(uint8_t*, tAVRC_CONN_CB*, const RawAddress&));
-  MOCK_METHOD2(OpenBrowse, uint16_t(uint8_t, uint8_t));
+  MOCK_METHOD2(OpenBrowse, uint16_t(uint8_t, tAVCT_ROLE));
   MOCK_METHOD1(GetPeerMtu, uint16_t(uint8_t));
   MOCK_METHOD1(GetBrowseMtu, uint16_t(uint8_t));
   MOCK_METHOD1(Close, uint16_t(uint8_t));
   MOCK_METHOD1(CloseBrowse, uint16_t(uint8_t));
   MOCK_METHOD4(MsgReq, uint16_t(uint8_t, uint8_t, uint8_t, BT_HDR*));
   MOCK_METHOD2(SaveControllerVersion, void(const RawAddress&, uint16_t));
+  MOCK_METHOD0(ResetServiceUuid, void(void));
 };
 
 class MockA2dpInterface : public A2dpInterface {

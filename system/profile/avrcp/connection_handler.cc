@@ -20,6 +20,7 @@
 
 #include <base/functional/bind.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 
 #include <map>
@@ -36,7 +37,6 @@
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/sdp_status.h"
-#include "types/raw_address.h"
 
 extern bool btif_av_peer_is_connected_sink(const RawAddress& peer_address);
 extern bool btif_av_peer_is_connected_source(const RawAddress& peer_address);
@@ -52,7 +52,7 @@ ConnectionHandler* ConnectionHandler::instance_ = nullptr;
 // ConnectionHandler::CleanUp take the lock and calls
 // ConnectionHandler::AcceptorControlCB with AVRC_CLOSE_IND_EVT
 // which also takes the lock, so use a recursive_mutex.
-std::recursive_mutex device_map_lock;
+static std::recursive_mutex device_map_lock;
 
 ConnectionHandler* ConnectionHandler::Get() {
   log::assert_that(instance_ != nullptr, "assert failed: instance_ != nullptr");
@@ -60,7 +60,7 @@ ConnectionHandler* ConnectionHandler::Get() {
   return instance_;
 }
 
-bool IsAbsoluteVolumeEnabled(const RawAddress* bdaddr) {
+static bool IsAbsoluteVolumeEnabled(const RawAddress* bdaddr) {
   char volume_disabled[PROPERTY_VALUE_MAX] = {0};
   osi_property_get("persist.bluetooth.disableabsvol", volume_disabled, "false");
   if (strncmp(volume_disabled, "true", 4) == 0) {
@@ -112,6 +112,7 @@ bool ConnectionHandler::CleanUp() {
   instance_->feature_map_.clear();
 
   instance_->weak_ptr_factory_.InvalidateWeakPtrs();
+  instance_->avrc_->ResetServiceUuid();
 
   delete instance_;
   instance_ = nullptr;
@@ -135,19 +136,19 @@ bool ConnectionHandler::ConnectDevice(const RawAddress& bdaddr) {
   }
 
   auto connection_lambda = [](ConnectionHandler* instance_, const RawAddress& bdaddr,
-                              tSDP_STATUS status, uint16_t version, uint16_t features) {
+                              tSDP_STATUS status, uint16_t /*version*/, uint16_t features) {
     log::info("SDP Completed features=0x{:x}", features);
     if (status != tSDP_STATUS::SDP_SUCCESS || !(features & BTA_AV_FEAT_RCCT)) {
       log::error(
               "Failed to do SDP: status=0x{:x} features=0x{:x} supports "
               "controller: {}",
               status, features, features & BTA_AV_FEAT_RCCT);
-      instance_->connection_cb_.Run(std::shared_ptr<Device>());
+      return;
     }
 
     instance_->feature_map_[bdaddr] = features;
 
-    if (com::android::bluetooth::flags::abs_volume_sdp_conflict()) {
+    if (com_android_bluetooth_flags_abs_volume_sdp_conflict()) {
       // Peer may connect avrcp during SDP. Check the connection state when
       // SDP completed to resolve the conflict.
       for (const auto& pair : instance_->device_map_) {
@@ -166,7 +167,7 @@ bool ConnectionHandler::ConnectDevice(const RawAddress& bdaddr) {
     return;
   };
 
-  return SdpLookup(bdaddr, base::Bind(connection_lambda, this, bdaddr), false);
+  return SdpLookup(bdaddr, base::Bind(connection_lambda, this, bdaddr), false, false);
 }
 
 bool ConnectionHandler::DisconnectDevice(const RawAddress& bdaddr) {
@@ -198,7 +199,8 @@ std::vector<std::shared_ptr<Device>> ConnectionHandler::GetListOfDevices() const
   return list;
 }
 
-bool ConnectionHandler::SdpLookup(const RawAddress& bdaddr, SdpCallback cb, bool retry) {
+bool ConnectionHandler::SdpLookup(const RawAddress& bdaddr, SdpCallback cb, bool retry,
+                                  bool incoming_connection) {
   log::info("");
 
   tAVRC_SDP_DB_PARAMS db_params;
@@ -212,9 +214,25 @@ bool ConnectionHandler::SdpLookup(const RawAddress& bdaddr, SdpCallback cb, bool
   db_params.p_db = disc_db;
   db_params.p_attrs = attr_list;
 
+  if (incoming_connection) {
+    bool connected = false;
+    for (auto it = device_map_.begin(); it != device_map_.end(); it++) {
+      if (bdaddr == it->second->GetAddress()) {
+        connected = true;
+        break;
+      }
+    }
+    if (!connected) {
+      log::warn("skip sdp lookup");
+      osi_free(disc_db);
+      return false;
+    }
+  }
+
   return avrc_->FindService(UUID_SERVCLASS_AV_REMOTE_CONTROL, bdaddr, &db_params,
                             base::Bind(&ConnectionHandler::SdpCb, weak_ptr_factory_.GetWeakPtr(),
-                                       bdaddr, cb, disc_db, retry)) == AVRC_SUCCESS;
+                                       bdaddr, cb, disc_db, retry, incoming_connection)) ==
+         AVRC_SUCCESS;
 }
 
 bool ConnectionHandler::AvrcpConnect(bool initiator, const RawAddress& bdaddr) {
@@ -230,14 +248,14 @@ bool ConnectionHandler::AvrcpConnect(bool initiator, const RawAddress& bdaddr) {
   }
   open_cb.msg_cback = base::Bind(&ConnectionHandler::MessageCb, weak_ptr_factory_.GetWeakPtr());
   open_cb.company_id = AVRC_CO_GOOGLE;
-  open_cb.conn = initiator ? AVRC_CONN_INT : AVRC_CONN_ACP;  // 0 if initiator, 1 if acceptor
+  open_cb.conn = initiator ? AVCT_ROLE_INITIATOR : AVCT_ROLE_ACCEPTOR;
   // TODO (apanicke): We shouldn't need RCCT to do absolute volume. The current
   // AVRC_API requires it though.
   open_cb.control = BTA_AV_FEAT_RCTG | BTA_AV_FEAT_RCCT | BTA_AV_FEAT_METADATA | AVRC_CT_PASSIVE;
 
   uint8_t handle = 0;
   uint16_t status = avrc_->Open(&handle, &open_cb, bdaddr);
-  log::info("handle=0x{:x} status= 0x{:x}", handle, status);
+  log::info("handle=0x{:x} status=0x{:x}", handle, status);
   return status == AVRC_SUCCESS;
 }
 
@@ -246,7 +264,7 @@ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event, uint16
   DCHECK(!connection_cb_.is_null());
 
   log::info("handle=0x{:x} result=0x{:x} addr={}", handle, result,
-            peer_addr ? ADDRESS_TO_LOGGABLE_STR(*peer_addr) : "none");
+            peer_addr ? peer_addr->ToRedactedStringForLogging() : "none");
 
   switch (event) {
     case AVRC_OPEN_IND_EVT: {
@@ -263,7 +281,7 @@ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event, uint16
       bool supports_browsing = feature_iter->second & BTA_AV_FEAT_BROWSE;
 
       if (supports_browsing) {
-        avrc_->OpenBrowse(handle, AVCT_INT);
+        avrc_->OpenBrowse(handle, AVCT_ROLE_INITIATOR);
       }
 
       // TODO (apanicke): Implement a system to cache SDP entries. For most
@@ -292,18 +310,18 @@ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event, uint16
           instance_->vol_->DeviceConnected(newDevice->GetAddress());
         }
       }
-
     } break;
 
     case AVRC_CLOSE_IND_EVT: {
       log::info("Connection Closed Event");
+      std::lock_guard<std::recursive_mutex> lock(device_map_lock);
+      avrc_->Close(handle);
 
       if (device_map_.find(handle) == device_map_.end()) {
         log::warn("Connection Close received from device that doesn't exist");
         return;
       }
-      std::lock_guard<std::recursive_mutex> lock(device_map_lock);
-      avrc_->Close(handle);
+
       feature_map_.erase(device_map_[handle]->GetAddress());
       device_map_[handle]->DeviceDisconnected();
       device_map_.erase(handle);
@@ -337,7 +355,7 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
   DCHECK(!connection_cb_.is_null());
 
   log::info("handle=0x{:x} result=0x{:x} addr={}", handle, result,
-            peer_addr ? ADDRESS_TO_LOGGABLE_STR(*peer_addr) : "none");
+            peer_addr ? peer_addr->ToRedactedStringForLogging() : "none");
 
   switch (event) {
     case AVRC_OPEN_IND_EVT: {
@@ -368,8 +386,8 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
       connection_cb_.Run(newDevice);
 
       log::info("Performing SDP on connected device. address={}", *peer_addr);
-      auto sdp_lambda = [](ConnectionHandler* instance_, uint8_t handle, tSDP_STATUS status,
-                           uint16_t version, uint16_t features) {
+      auto sdp_lambda = [](ConnectionHandler* instance_, uint8_t handle, tSDP_STATUS /*status*/,
+                           uint16_t /*version*/, uint16_t features) {
         if (instance_->device_map_.find(handle) == instance_->device_map_.end()) {
           log::warn("No device found for handle: 0x{:x}", handle);
           return;
@@ -391,8 +409,8 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
         }
       };
 
-      if (SdpLookup(*peer_addr, base::Bind(sdp_lambda, this, handle), false)) {
-        avrc_->OpenBrowse(handle, AVCT_ACP);
+      if (SdpLookup(*peer_addr, base::Bind(sdp_lambda, this, handle), false, true)) {
+        avrc_->OpenBrowse(handle, AVCT_ROLE_ACCEPTOR);
       } else {
         // SDP search failed, this could be due to a collision between outgoing
         // and incoming connection. In any case, we need to reject the current
@@ -404,26 +422,24 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
       // as this one which will be closed when the device is disconnected.
       AvrcpConnect(false, RawAddress::kAny);
 
-      if (com::android::bluetooth::flags::avrcp_connect_a2dp_with_delay()) {
-        // Check peer audio role: src or sink and connect A2DP after 3 seconds
-        SdpLookupAudioRole(handle);
-      }
+      // Check peer audio role: src or sink and connect A2DP after 3 seconds
+      SdpLookupAudioRole(handle);
     } break;
 
     case AVRC_CLOSE_IND_EVT: {
       log::info("Connection Closed Event");
+      std::lock_guard<std::recursive_mutex> lock(device_map_lock);
+      avrc_->Close(handle);
 
       if (device_map_.find(handle) == device_map_.end()) {
         log::warn("Connection Close received from device that doesn't exist");
         return;
       }
       {
-        std::lock_guard<std::recursive_mutex> lock(device_map_lock);
         feature_map_.erase(device_map_[handle]->GetAddress());
         device_map_[handle]->DeviceDisconnected();
         device_map_.erase(handle);
       }
-      avrc_->Close(handle);
     } break;
 
     case AVRC_BROWSE_OPEN_IND_EVT: {
@@ -474,12 +490,12 @@ void ConnectionHandler::MessageCb(uint8_t handle, uint8_t label, uint8_t opcode,
 }
 
 void ConnectionHandler::SdpCb(RawAddress bdaddr, SdpCallback cb, tSDP_DISCOVERY_DB* disc_db,
-                              bool retry, tSDP_STATUS status) {
-  log::verbose("SDP lookup callback received");
+                              bool retry, bool incoming_connection, tSDP_STATUS status) {
+  log::info("SDP lookup callback received");
 
   if (status == tSDP_STATUS::SDP_CONN_FAILED && !retry) {
     log::warn("SDP Failure retry again");
-    SdpLookup(bdaddr, cb, true);
+    SdpLookup(bdaddr, cb, true, incoming_connection);
     return;
   } else if (status != tSDP_STATUS::SDP_SUCCESS) {
     log::error("SDP Failure: status = {}", (unsigned int)status);
@@ -635,7 +651,7 @@ void ConnectionHandler::RegisterVolChanged(const RawAddress& bdaddr) {
 
 bool ConnectionHandler::SdpLookupAudioRole(uint16_t handle) {
   if (device_map_.find(handle) == device_map_.end()) {
-    log::warn("No device found for handle: {}", loghex(handle));
+    log::warn("No device found for handle: 0x{:x}", handle);
     return false;
   }
   auto device = device_map_[handle];
@@ -643,22 +659,23 @@ bool ConnectionHandler::SdpLookupAudioRole(uint16_t handle) {
   log::info(
           "Performing SDP for AUDIO_SINK on connected device: address={}, "
           "handle={}",
-          ADDRESS_TO_LOGGABLE_STR(device->GetAddress()), handle);
+          device->GetAddress(), handle);
 
   return device->find_sink_service(base::Bind(&ConnectionHandler::SdpLookupAudioRoleCb,
                                               weak_ptr_factory_.GetWeakPtr(), handle));
 }
 
-void ConnectionHandler::SdpLookupAudioRoleCb(uint16_t handle, bool found, tA2DP_Service* p_service,
-                                             const RawAddress& peer_address) {
+void ConnectionHandler::SdpLookupAudioRoleCb(uint16_t handle, bool found,
+                                             tA2DP_Service* /*p_service*/,
+                                             const RawAddress& /*peer_address*/) {
   if (device_map_.find(handle) == device_map_.end()) {
-    log::warn("No device found for handle: {}", loghex(handle));
+    log::warn("No device found for handle: 0x{:x}", handle);
     return;
   }
   auto device = device_map_[handle];
 
-  log::debug("SDP callback for address={}, handle={}, AUDIO_SINK {}",
-             ADDRESS_TO_LOGGABLE_STR(device->GetAddress()), handle, found ? "found" : "not found");
+  log::debug("SDP callback for address={}, handle={}, AUDIO_SINK {}", device->GetAddress(), handle,
+             found ? "found" : "not found");
 
   if (found) {
     device->connect_a2dp_sink_delayed(handle);

@@ -20,22 +20,19 @@
 
 #include <base/functional/bind.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 
 #include "btm_ble_api.h"
 #include "osi/include/allocator.h"
 #include "stack/btm/btm_ble_int.h"
 #include "stack/btm/btm_int_types.h"
+#include "stack/btm/internal/btm_api.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/btu_hcif.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
-
-extern tBTM_CB btm_cb;
 
 using namespace bluetooth;
-using base::Bind;
-using bluetooth::Uuid;
 
 #define BTM_BLE_ADV_FILT_META_HDR_LENGTH 3
 #define BTM_BLE_ADV_FILT_FEAT_SELN_LEN 13
@@ -53,8 +50,8 @@ using bluetooth::Uuid;
 
 #define BTM_BLE_PF_BIT_TO_MASK(x) (uint16_t)(1 << (x))
 
-tBTM_BLE_ADV_FILTER_CB btm_ble_adv_filt_cb;
-tBTM_BLE_VSC_CB cmn_ble_vsc_cb;
+static tBTM_BLE_ADV_FILTER_CB btm_ble_adv_filt_cb;
+static tBTM_BLE_VSC_CB cmn_ble_vsc_cb;
 
 static uint8_t btm_ble_cs_update_pf_counter(tBTM_BLE_SCAN_COND_OP action, uint8_t cond_type,
                                             tBLE_BD_ADDR* p_bd_addr, uint8_t num_available);
@@ -285,10 +282,8 @@ static uint8_t btm_ble_cs_update_pf_counter(tBTM_BLE_SCAN_COND_OP action, uint8_
         (BTM_BLE_PF_ADDR_FILTER == cond_type &&
          (BTM_BLE_SCAN_COND_DELETE == action || BTM_BLE_SCAN_COND_CLEAR == action))) {
       btm_ble_dealloc_addr_filter_counter(p_bd_addr, cond_type);
-    }
-    /* if not feature selection, update new addition/reduction of the filter
-       counter */
-    else if (cond_type != BTM_BLE_PF_TYPE_ALL) {
+    } else if (cond_type != BTM_BLE_PF_TYPE_ALL) {
+      /* if not feature selection, update new addition/reduction of the filter counter */
       p_counter = p_addr_filter->pf_counter;
       if (num_available > 0) {
         p_counter[cond_type] += 1;
@@ -327,7 +322,7 @@ void BTM_BleAdvFilterParamSetup(tBTM_BLE_SCAN_COND_OP action, tBTM_BLE_PF_FILT_I
   uint8_t param[len], *p;
 
   if (!is_filtering_supported()) {
-    cb.Run(0, BTM_BLE_PF_ENABLE, tBTM_STATUS::BTM_MODE_UNSUPPORTED);
+    cb.Run(0, action, tBTM_STATUS::BTM_MODE_UNSUPPORTED);
     return;
   }
 
@@ -384,7 +379,7 @@ void BTM_BleAdvFilterParamSetup(tBTM_BLE_SCAN_COND_OP action, tBTM_BLE_PF_FILT_I
             BTM_BLE_ADV_FILT_TRACK_NUM;
     }
 
-    btu_hcif_send_cmd_with_cb(FROM_HERE, HCI_BLE_ADV_FILTER, param, len,
+    btu_hcif_send_cmd_with_cb(HCI_BLE_ADV_FILTER, param, len,
                               base::Bind(&btm_flt_update_cb, BTM_BLE_META_PF_FEAT_SEL, cb));
   } else if (BTM_BLE_SCAN_COND_DELETE == action) {
     /* select feature based on control block settings */
@@ -393,7 +388,7 @@ void BTM_BleAdvFilterParamSetup(tBTM_BLE_SCAN_COND_OP action, tBTM_BLE_PF_FILT_I
     /* Filter index */
     UINT8_TO_STREAM(p, filt_index);
 
-    btu_hcif_send_cmd_with_cb(FROM_HERE, HCI_BLE_ADV_FILTER, param,
+    btu_hcif_send_cmd_with_cb(HCI_BLE_ADV_FILTER, param,
                               (uint8_t)(BTM_BLE_ADV_FILT_META_HDR_LENGTH),
                               base::Bind(&btm_flt_update_cb, BTM_BLE_META_PF_FEAT_SEL, cb));
 
@@ -405,7 +400,7 @@ void BTM_BleAdvFilterParamSetup(tBTM_BLE_SCAN_COND_OP action, tBTM_BLE_PF_FILT_I
     UINT8_TO_STREAM(p, BTM_BLE_META_PF_FEAT_SEL);
     UINT8_TO_STREAM(p, BTM_BLE_SCAN_COND_CLEAR);
 
-    btu_hcif_send_cmd_with_cb(FROM_HERE, HCI_BLE_ADV_FILTER, param,
+    btu_hcif_send_cmd_with_cb(HCI_BLE_ADV_FILTER, param,
                               (uint8_t)(BTM_BLE_ADV_FILT_META_HDR_LENGTH - 1),
                               base::Bind(&btm_flt_update_cb, BTM_BLE_META_PF_FEAT_SEL, cb));
   }

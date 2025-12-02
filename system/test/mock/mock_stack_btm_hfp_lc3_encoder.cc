@@ -26,6 +26,7 @@
 
 #ifndef __clang_analyzer__
 
+#include "stack/include/hfp_lc3_encoder.h"
 #include "test/common/mock_functions.h"
 
 // Original usings

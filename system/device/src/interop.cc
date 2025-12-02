@@ -23,6 +23,7 @@
 
 #include <assert.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <ctype.h>
 #include <fcntl.h>
 #include <hardware/bluetooth.h>
@@ -40,20 +41,18 @@
 #include "btif/include/btif_storage.h"
 #include "device/include/interop_config.h"
 #include "device/include/interop_database.h"
-#include "os/log.h"
 #include "osi/include/allocator.h"
 #include "osi/include/compat.h"
 #include "osi/include/config.h"
 #include "osi/include/list.h"
 #include "osi/include/osi.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
 #ifdef __ANDROID__
 static const char* INTEROP_DYNAMIC_FILE_PATH = "/data/misc/bluedroid/interop_database_dynamic.conf";
 static const char* INTEROP_STATIC_FILE_PATH =
-        "/apex/com.android.btservices/etc/bluetooth/interop_database.conf";
+        "/apex/com.android.bt/etc/bluetooth/interop_database.conf";
 #elif TARGET_FLOSS
 #include <base/files/file_util.h>
 
@@ -85,9 +84,9 @@ static const char* INTEROP_STATIC_FILE_PATH = kStaticConfigFileConfigFile.c_str(
 
 static list_t* interop_list = NULL;
 
-bool interop_is_initialized = false;
+static bool interop_is_initialized = false;
 // protects operations on |interop_list|
-pthread_mutex_t interop_list_lock;
+static pthread_mutex_t interop_list_lock;
 
 // protects operations on |config|
 static pthread_mutex_t file_lock;
@@ -177,13 +176,12 @@ typedef struct {
     interop_lmp_version_t lmp_version_entry;
     interop_addr_range_entry_t addr_range_entry;
   } entry_type;
-
 } interop_db_entry_t;
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<interop_bl_type> : enum_formatter<interop_bl_type> {};
-}  // namespace fmt
+}  // namespace std
 
 static const char* interop_feature_string_(const interop_feature_t feature);
 static void interop_free_entry_(void* data);
@@ -263,7 +261,7 @@ void interop_database_add(const uint16_t feature, const RawAddress* addr, size_t
 
 void interop_database_clear() {
   log::debug("interop_is_initialized: {} interop_list: {}", interop_is_initialized,
-             fmt::ptr(interop_list));
+             std::format_ptr(interop_list));
 
   if (interop_is_initialized && interop_list) {
     for (int feature = BEGINNING_OF_INTEROP_LIST; feature != END_OF_INTEROP_LIST; feature++) {
@@ -326,6 +324,7 @@ static const char* interop_feature_string_(const interop_feature_t feature) {
     CASE_RETURN_STR(INTEROP_DISABLE_LE_SECURE_CONNECTIONS)
     CASE_RETURN_STR(INTEROP_AUTO_RETRY_PAIRING)
     CASE_RETURN_STR(INTEROP_DISABLE_ABSOLUTE_VOLUME)
+    CASE_RETURN_STR(INTEROP_DISABLE_SIRK_READ_BY_TYPE)
     CASE_RETURN_STR(INTEROP_DISABLE_AUTO_PAIRING)
     CASE_RETURN_STR(INTEROP_KEYBOARD_REQUIRES_FIXED_PIN)
     CASE_RETURN_STR(INTEROP_2MBPS_LINK_ONLY)
@@ -387,9 +386,18 @@ static const char* interop_feature_string_(const interop_feature_t feature) {
     CASE_RETURN_STR(INTEROP_SUSPEND_ATT_TRAFFIC_DURING_PAIRING);
     CASE_RETURN_STR(INTEROP_INSERT_CALL_WHEN_SCO_START);
     CASE_RETURN_STR(INTEROP_DELAY_AUTH);
+    CASE_RETURN_STR(INTEROP_A2DP_DELAY_DISCONNECT);
     CASE_RETURN_STR(INTEROP_MULTIPLE_HOGP_SERVICE_CHOOSE_THIRD);
     CASE_RETURN_STR(INTEROP_A2DP_SKIP_SDP_DURING_RECONNECTION);
     CASE_RETURN_STR(INTEROP_HID_PREF_CONN_ZERO_LATENCY);
+    CASE_RETURN_STR(INTEROP_HOGP_LONG_REPORT);
+    CASE_RETURN_STR(INTEROP_HOGP_FORCE_MTU_EXCHANGE);
+    CASE_RETURN_STR(INTEROP_DISABLE_HF_PROFILE);
+    CASE_RETURN_STR(INTEROP_DISABLE_READ_LE_APPEARANCE);
+    CASE_RETURN_STR(INTEROP_INBAND_RINGTONE_SET_TO_FALSE);
+    CASE_RETURN_STR(INTEROP_REMAIN_PERIPHERAL_ON_ACCEPT_CONNECTION_REQUEST);
+    CASE_RETURN_STR(INTEROP_DISABLE_OUTGOING_BR_SMP);
+    CASE_RETURN_STR(INTEROP_HFP_SEND_OK_FOR_CLCC_AFTER_VOIP_CALL_END);
   }
   return UNKNOWN_INTEROP_FEATURE;
 }
@@ -494,6 +502,12 @@ int interop_feature_name_to_feature_id(const char* feature_name) {
   return it->second;
 }
 
+static bool interop_addr_from_str(const std::string& str, RawAddress* out) {
+  auto addr = RawAddress::FromString(str);
+  *out = addr.value_or(RawAddress::kEmpty);
+  return addr.has_value();
+}
+
 static bool interop_config_add_or_remove(interop_db_entry_t* db_entry, bool add) {
   bool status = true;
   std::string key;
@@ -505,8 +519,7 @@ static bool interop_config_add_or_remove(interop_db_entry_t* db_entry, bool add)
     case INTEROP_BL_TYPE_ADDR: {
       interop_addr_entry_t addr_entry = db_entry->entry_type.addr_entry;
 
-      const std::string bdstr =
-              addr_entry.addr.ToColonSepHexString().substr(0, addr_entry.length * 3 - 1);
+      const std::string bdstr = addr_entry.addr.ToString().substr(0, addr_entry.length * 3 - 1);
 
       feature = db_entry->entry_type.addr_entry.feature;
       key.assign(bdstr);
@@ -548,7 +561,7 @@ static bool interop_config_add_or_remove(interop_db_entry_t* db_entry, bool add)
       interop_hid_ssr_max_lat_t ssr_entry = db_entry->entry_type.ssr_max_lat_entry;
       char m_ssr_max_lat[KEY_MAX_LENGTH] = {'\0'};
 
-      const std::string bdstr = ssr_entry.addr.ToColonSepHexString().substr(0, 3 * 3 - 1);
+      const std::string bdstr = ssr_entry.addr.ToString().substr(0, 3 * 3 - 1);
 
       snprintf(m_ssr_max_lat, sizeof(m_ssr_max_lat), "%s-0x%04x", bdstr.c_str(),
                db_entry->entry_type.ssr_max_lat_entry.max_lat);
@@ -572,7 +585,7 @@ static bool interop_config_add_or_remove(interop_db_entry_t* db_entry, bool add)
     case INTEROP_BL_TYPE_LMP_VERSION: {
       interop_lmp_version_t lmp_version_entry = db_entry->entry_type.lmp_version_entry;
       char m_lmp_version[KEY_MAX_LENGTH] = {'\0'};
-      const std::string bdstr = lmp_version_entry.addr.ToColonSepHexString().substr(0, 3 * 3 - 1);
+      const std::string bdstr = lmp_version_entry.addr.ToString().substr(0, 3 * 3 - 1);
 
       snprintf(m_lmp_version, sizeof(m_lmp_version), "%s-0x%02x-0x%04x", bdstr.c_str(),
                db_entry->entry_type.lmp_version_entry.lmp_ver,
@@ -787,7 +800,7 @@ static char* trim(char* str) {
   return str;
 }
 
-bool token_to_ul(char* token, uint16_t* ul) {
+static bool token_to_ul(char* token, uint16_t* ul) {
   char* e;
   bool ret_value = false;
 
@@ -822,7 +835,7 @@ static bool get_addr_maxlat(char* str, char* bdaddrstr, uint16_t* max_lat) {
 
   if ((token = strtok_r(str, VENDOR_VALUE_SEPARATOR, &saveptr)) != NULL) {
     trim(token);
-    strlcpy(bdaddrstr, token, KEY_MAX_LENGTH);
+    osi_strlcpy(bdaddrstr, token, KEY_MAX_LENGTH);
   } else {
     return false;
   }
@@ -842,8 +855,8 @@ static bool get_addr_range(char* str, RawAddress* addr_start, RawAddress* addr_e
 
   if ((token = strtok_r(str, VENDOR_VALUE_SEPARATOR, &saveptr)) != NULL) {
     trim(token);
-    strlcpy(addr_start_str, token, 18);
-    if (!RawAddress::FromString(addr_start_str, *addr_start)) {
+    osi_strlcpy(addr_start_str, token, 18);
+    if (!interop_addr_from_str(addr_start_str, addr_start)) {
       return false;
     }
   } else {
@@ -852,8 +865,8 @@ static bool get_addr_range(char* str, RawAddress* addr_start, RawAddress* addr_e
 
   if ((token = strtok_r(NULL, VENDOR_VALUE_SEPARATOR, &saveptr)) != NULL) {
     trim(token);
-    strlcpy(addr_end_str, token, 18);
-    if (RawAddress::FromString(addr_end_str, *addr_end)) {
+    osi_strlcpy(addr_end_str, token, 18);
+    if (interop_addr_from_str(addr_end_str, addr_end)) {
       ret_value = true;
     }
   }
@@ -867,7 +880,7 @@ static bool get_addr_lmp_ver(char* str, char* bdaddrstr, uint8_t* lmp_ver, uint1
 
   if ((token = strtok_r(str, VENDOR_VALUE_SEPARATOR, &saveptr)) != NULL) {
     trim(token);
-    strlcpy(bdaddrstr, token, KEY_MAX_LENGTH);
+    osi_strlcpy(bdaddrstr, token, KEY_MAX_LENGTH);
   } else {
     return false;
   }
@@ -907,7 +920,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
       bdstr.append(append_str);
     }
 
-    if (!RawAddress::FromString(bdstr, addr)) {
+    if (!interop_addr_from_str(bdstr, &addr)) {
       log::warn("key {} or Bluetooth Address {} is invalid, not added to interop list", key, addr);
       return false;
     }
@@ -928,7 +941,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
     interop_db_entry_t* entry = (interop_db_entry_t*)osi_calloc(sizeof(interop_db_entry_t));
     entry->bl_type = INTEROP_BL_TYPE_NAME;
     entry->bl_entry_type = entry_type;
-    strlcpy(entry->entry_type.name_entry.name, key, sizeof(entry->entry_type.name_entry.name));
+    osi_strlcpy(entry->entry_type.name_entry.name, key, sizeof(entry->entry_type.name_entry.name));
     entry->entry_type.name_entry.feature = (interop_feature_t)feature;
     entry->entry_type.name_entry.length = strlen(key);
     interop_database_add_(entry, false);
@@ -962,7 +975,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
       return false;
     }
 
-    strlcpy(tmp_key, key, VALID_VNDR_PRDT_LEN + 1);
+    osi_strlcpy(tmp_key, key, VALID_VNDR_PRDT_LEN + 1);
     if (!get_vendor_product_id(tmp_key, &vendor_id, &product_id)) {
       log::warn("Error in parsing vendor/product id {}", key);
       return false;
@@ -985,7 +998,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
       return false;
     }
 
-    strlcpy(tmp_key, key, KEY_MAX_LENGTH);
+    osi_strlcpy(tmp_key, key, KEY_MAX_LENGTH);
     if (!get_addr_maxlat(tmp_key, bdaddr_str, &max_lat)) {
       log::warn("Error in parsing address and max_lat {}", key);
       return false;
@@ -1005,7 +1018,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
 
     bdstr.append(append_str);
 
-    if (!RawAddress::FromString(bdstr, addr)) {
+    if (!interop_addr_from_str(bdstr, &addr)) {
       log::warn("key {} or Bluetooth Address {} is invalid, not added to interop list", key, addr);
       return false;
     }
@@ -1046,7 +1059,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
       return false;
     }
 
-    strlcpy(tmp_key, key, KEY_MAX_LENGTH);
+    osi_strlcpy(tmp_key, key, KEY_MAX_LENGTH);
     if (!get_addr_lmp_ver(tmp_key, bdaddr_str, &lmp_ver, &lmp_sub_ver)) {
       log::warn("Error in parsing address and lmp_ver {}", key);
       return false;
@@ -1066,7 +1079,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
 
     bdstr.append(append_str);
 
-    if (!RawAddress::FromString(bdstr, addr)) {
+    if (!interop_addr_from_str(bdstr, &addr)) {
       log::warn("key {} or Bluetooth Address {} is invalid, not added to interop list", key, addr);
       return false;
     }
@@ -1089,7 +1102,7 @@ static bool load_to_database(int feature, const char* key, const char* value,
       return false;
     }
 
-    strlcpy(tmp_key, key, VALID_ADDR_RANGE_LEN + 1);
+    osi_strlcpy(tmp_key, key, VALID_ADDR_RANGE_LEN + 1);
     if (!get_addr_range(tmp_key, &addr_start, &addr_end)) {
       log::warn("key: {} addr_start {} or addr end  {} is added to interop list", key, addr_start,
                 addr_end);
@@ -1175,7 +1188,7 @@ void interop_database_add_name(const uint16_t feature, const char* name) {
   interop_db_entry_t* entry = (interop_db_entry_t*)osi_calloc(sizeof(interop_db_entry_t));
   entry->bl_type = INTEROP_BL_TYPE_NAME;
   entry->bl_entry_type = INTEROP_ENTRY_TYPE_DYNAMIC;
-  strlcpy(entry->entry_type.name_entry.name, name, sizeof(entry->entry_type.name_entry.name));
+  osi_strlcpy(entry->entry_type.name_entry.name, name, sizeof(entry->entry_type.name_entry.name));
   entry->entry_type.name_entry.feature = (interop_feature_t)feature;
   entry->entry_type.name_entry.length = name_length;
   interop_database_add_(entry, true);
@@ -1259,11 +1272,11 @@ bool interop_database_match_name(const interop_feature_t feature, const char* na
   char trim_name[KEY_MAX_LENGTH] = {'\0'};
   log::assert_that(name != nullptr, "assert failed: name != nullptr");
 
-  strlcpy(trim_name, name, KEY_MAX_LENGTH);
+  osi_strlcpy(trim_name, name, KEY_MAX_LENGTH);
   interop_db_entry_t entry;
 
   entry.bl_type = INTEROP_BL_TYPE_NAME;
-  strlcpy(entry.entry_type.name_entry.name, trim(trim_name), KEY_MAX_LENGTH);
+  osi_strlcpy(entry.entry_type.name_entry.name, trim(trim_name), KEY_MAX_LENGTH);
   entry.entry_type.name_entry.feature = (interop_feature_t)feature;
   entry.entry_type.name_entry.length = strlen(entry.entry_type.name_entry.name);
 
@@ -1401,7 +1414,7 @@ bool interop_database_remove_name(const interop_feature_t feature, const char* n
 
   entry.bl_type = INTEROP_BL_TYPE_NAME;
   entry.bl_entry_type = INTEROP_ENTRY_TYPE_DYNAMIC;
-  strlcpy(entry.entry_type.name_entry.name, name, 20);
+  osi_strlcpy(entry.entry_type.name_entry.name, name, 20);
   entry.entry_type.name_entry.feature = (interop_feature_t)feature;
   entry.entry_type.name_entry.length = strlen(entry.entry_type.name_entry.name);
   if (interop_database_remove_(&entry)) {

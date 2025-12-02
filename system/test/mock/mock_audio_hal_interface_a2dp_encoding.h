@@ -34,7 +34,7 @@
 #include "audio_hal_interface/a2dp_encoding.h"
 
 // Original usings
-using bluetooth::audio::a2dp::BluetoothAudioStatus;
+using bluetooth::audio::a2dp::Status;
 using bluetooth::audio::a2dp::provider::a2dp_configuration;
 using bluetooth::audio::a2dp::provider::a2dp_remote_capabilities;
 
@@ -46,20 +46,20 @@ namespace audio_hal_interface_a2dp_encoding {
 
 // Shared state between mocked functions and tests
 // Name: ack_stream_started
-// Params: BluetoothAudioStatus
+// Params: Status
 // Return: void
 struct ack_stream_started {
-  std::function<void(BluetoothAudioStatus status)> body{[](BluetoothAudioStatus /* status */) {}};
-  void operator()(BluetoothAudioStatus status) { body(status); }
+  std::function<void(Status status)> body{[](Status /* status */) {}};
+  void operator()(Status status) { body(status); }
 };
 extern struct ack_stream_started ack_stream_started;
 
 // Name: ack_stream_suspended
-// Params: BluetoothAudioStatus
+// Params: Status
 // Return: void
 struct ack_stream_suspended {
-  std::function<void(BluetoothAudioStatus status)> body{[](BluetoothAudioStatus /* status */) {}};
-  void operator()(BluetoothAudioStatus status) { body(status); }
+  std::function<void(Status status)> body{[](Status /* status */) {}};
+  void operator()(Status status) { body(status); }
 };
 extern struct ack_stream_suspended ack_stream_suspended;
 
@@ -86,17 +86,17 @@ struct codec_index_str {
 extern struct codec_index_str codec_index_str;
 
 // Name: codec_info
-// Params: btav_a2dp_codec_index_t codec_index, uint64_t *codec_id, uint8_t*
+// Params: btav_a2dp_codec_index_t codec_index, CodecId *codec_id, uint8_t*
 // codec_info, btav_a2dp_codec_config_t* codec_config Return: bool
 struct codec_info {
   static bool return_value;
-  std::function<bool(btav_a2dp_codec_index_t codec_index, uint64_t* codec_id, uint8_t* codec_info,
-                     btav_a2dp_codec_config_t* codec_config)>
-          body{[](btav_a2dp_codec_index_t /* codec_index */, uint64_t* /* codec_id */,
-                  uint8_t* /* codec_info */,
+  std::function<bool(btav_a2dp_codec_index_t codec_index, bluetooth::a2dp::CodecId* codec_id,
+                     uint8_t* codec_info, btav_a2dp_codec_config_t* codec_config)>
+          body{[](btav_a2dp_codec_index_t /* codec_index */,
+                  bluetooth::a2dp::CodecId* /* codec_id */, uint8_t* /* codec_info */,
                   btav_a2dp_codec_config_t* /* codec_config */) { return return_value; }};
-  bool operator()(btav_a2dp_codec_index_t codec_index, uint64_t* codec_id, uint8_t* codec_info,
-                  btav_a2dp_codec_config_t* codec_config) {
+  bool operator()(btav_a2dp_codec_index_t codec_index, bluetooth::a2dp::CodecId* codec_id,
+                  uint8_t* codec_info, btav_a2dp_codec_config_t* codec_config) {
     return body(codec_index, codec_id, codec_info, codec_config);
   }
 };
@@ -119,14 +119,19 @@ struct get_a2dp_configuration {
   static std::optional<a2dp_configuration> return_value;
   std::function<std::optional<a2dp_configuration>(
           RawAddress peer_address, std::vector<a2dp_remote_capabilities> const& remote_seps,
-          btav_a2dp_codec_config_t const& user_preferences)>
+          btav_a2dp_codec_config_t const& user_preferences,
+          ::bluetooth::a2dp::CodecId user_preferred_codec_id)>
           body{[](RawAddress /* peer_address */,
                   std::vector<a2dp_remote_capabilities> const& /* remote_seps */,
-                  btav_a2dp_codec_config_t const& /* user_preferences */) { return return_value; }};
+                  btav_a2dp_codec_config_t const& /* user_preferences */,
+                  ::bluetooth::a2dp::CodecId /* user_preferred_codec_id */) {
+            return return_value;
+          }};
   std::optional<a2dp_configuration> operator()(
           RawAddress peer_address, std::vector<a2dp_remote_capabilities> const& remote_seps,
-          btav_a2dp_codec_config_t const& user_preferences) {
-    return body(peer_address, remote_seps, user_preferences);
+          btav_a2dp_codec_config_t const& user_preferences,
+          ::bluetooth::a2dp::CodecId user_preferred_codec_id) {
+    return body(peer_address, remote_seps, user_preferences, user_preferred_codec_id);
   }
 };
 extern struct get_a2dp_configuration get_a2dp_configuration;
@@ -136,9 +141,15 @@ extern struct get_a2dp_configuration get_a2dp_configuration;
 // Return: bool
 struct init {
   static bool return_value;
-  std::function<bool(bluetooth::common::MessageLoopThread* message_loop)> body{
-          [](bluetooth::common::MessageLoopThread* /* message_loop */) { return return_value; }};
-  bool operator()(bluetooth::common::MessageLoopThread* message_loop) { return body(message_loop); }
+  std::function<bool(bluetooth::common::MessageLoopThread* message_loop,
+                     bluetooth::audio::a2dp::StreamCallbacks const*, bool)>
+          body{[](bluetooth::common::MessageLoopThread* /* message_loop */,
+                  bluetooth::audio::a2dp::StreamCallbacks const* /* audio_port */,
+                  bool /* offload_enabled */) { return return_value; }};
+  bool operator()(bluetooth::common::MessageLoopThread* message_loop,
+                  bluetooth::audio::a2dp::StreamCallbacks const* audio_port, bool offload_enabled) {
+    return body(message_loop, audio_port, offload_enabled);
+  }
 };
 extern struct init init;
 
@@ -173,21 +184,21 @@ struct is_opus_supported {
 extern struct is_opus_supported is_opus_supported;
 
 // Name: parse_a2dp_configuration
-// Params: btav_a2dp_codec_index_t codec_index, const uint8_t* codec_info,
+// Params: ::bluetooth::a2dp::CodecId codec_id, const uint8_t* codec_info,
 // btav_a2dp_codec_config_t* codec_parameters, std::vector<uint8_t>*
 // vendor_specific_parameters Return: tA2DP_STATUS
 struct parse_a2dp_configuration {
   static tA2DP_STATUS return_value;
-  std::function<tA2DP_STATUS(btav_a2dp_codec_index_t codec_index, const uint8_t* codec_info,
+  std::function<tA2DP_STATUS(::bluetooth::a2dp::CodecId codec_id, const uint8_t* codec_info,
                              btav_a2dp_codec_config_t* codec_parameters,
                              std::vector<uint8_t>* vendor_specific_parameters)>
-          body{[](btav_a2dp_codec_index_t /* codec_index */, const uint8_t* /* codec_info */,
+          body{[](::bluetooth::a2dp::CodecId /* codec_id */, const uint8_t* /* codec_info */,
                   btav_a2dp_codec_config_t* /* codec_parameters */,
                   std::vector<uint8_t>* /* vendor_specific_parameters */) { return return_value; }};
-  tA2DP_STATUS operator()(btav_a2dp_codec_index_t codec_index, const uint8_t* codec_info,
+  tA2DP_STATUS operator()(::bluetooth::a2dp::CodecId codec_id, const uint8_t* codec_info,
                           btav_a2dp_codec_config_t* codec_parameters,
                           std::vector<uint8_t>* vendor_specific_parameters) {
-    return body(codec_index, codec_info, codec_parameters, vendor_specific_parameters);
+    return body(codec_id, codec_info, codec_parameters, vendor_specific_parameters);
   }
 };
 extern struct parse_a2dp_configuration parse_a2dp_configuration;
@@ -226,8 +237,13 @@ extern struct set_remote_delay set_remote_delay;
 // Return: bool
 struct setup_codec {
   static bool return_value;
-  std::function<bool()> body{[]() { return return_value; }};
-  bool operator()() { return body(); }
+  std::function<bool(const ::bluetooth::audio::a2dp::ahal_codec_configuration& config)> body{
+          [](const ::bluetooth::audio::a2dp::ahal_codec_configuration& /* config */) {
+            return return_value;
+          }};
+  bool operator()(const ::bluetooth::audio::a2dp::ahal_codec_configuration& config) {
+    return body(config);
+  }
 };
 extern struct setup_codec setup_codec;
 

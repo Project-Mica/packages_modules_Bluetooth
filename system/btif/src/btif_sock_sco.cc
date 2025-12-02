@@ -18,7 +18,10 @@
 
 #define LOG_TAG "bt_btif_sock_sco"
 
+#include "btif_sock_sco.h"
+
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -32,10 +35,8 @@
 #include "osi/include/osi.h"  // INVALID_FD
 #include "osi/include/socket.h"
 #include "osi/include/thread.h"
-#include "stack/include/btm_api.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/btm_status.h"
-#include "types/raw_address.h"
 
 // This module provides a socket abstraction for SCO connections to a higher
 // layer. It returns file descriptors representing two types of sockets:
@@ -173,7 +174,7 @@ static sco_socket_t* sco_socket_establish_locked(bool is_listening, const RawAdd
   socket_register(socket, thread_get_reactor(thread), sco_socket, socket_read_ready_cb, NULL);
   return sco_socket;
 
-error:;
+error:
   if (pair[0] != INVALID_FD) {
     close(pair[0]);
   }
@@ -280,7 +281,7 @@ static void connection_request_cb(tBTM_ESCO_EVT event, tBTM_ESCO_EVT_DATA* data)
 
   return;
 
-error:;
+error:
   if (client_fd != INVALID_FD) {
     close(client_fd);
   }

@@ -19,14 +19,19 @@ package android.bluetooth;
 
 import static android.Manifest.permission.BLUETOOTH_CONNECT;
 import static android.Manifest.permission.BLUETOOTH_PRIVILEGED;
+import static android.bluetooth.BluetoothProfile.CONNECTION_POLICY_ALLOWED;
+import static android.bluetooth.BluetoothProfile.CONNECTION_POLICY_FORBIDDEN;
+import static android.bluetooth.BluetoothProfile.STATE_DISCONNECTED;
+import static android.bluetooth.BluetoothUtils.callServiceIfEnabled;
+import static android.bluetooth.BluetoothUtils.isValidDevice;
 
 import static java.util.Objects.requireNonNull;
 
 import android.annotation.CallbackExecutor;
-import android.annotation.FlaggedApi;
 import android.annotation.IntDef;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
+import android.annotation.RequiresNoPermission;
 import android.annotation.RequiresPermission;
 import android.annotation.SdkConstant;
 import android.annotation.SuppressLint;
@@ -38,8 +43,6 @@ import android.os.IBinder;
 import android.os.RemoteException;
 import android.util.CloseGuard;
 import android.util.Log;
-
-import com.android.bluetooth.flags.Flags;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -60,7 +63,7 @@ import java.util.function.Consumer;
 public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable {
     private static final String TAG = BluetoothHapClient.class.getSimpleName();
 
-    private CloseGuard mCloseGuard;
+    private final CloseGuard mCloseGuard;
 
     /**
      * This class provides callbacks mechanism for the BluetoothHapClient profile.
@@ -133,6 +136,7 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
                     BluetoothStatusCodes.ERROR_REMOTE_OPERATION_NOT_SUPPORTED,
                     BluetoothStatusCodes.ERROR_HAP_INVALID_PRESET_INDEX,
                     BluetoothStatusCodes.ERROR_CSIP_INVALID_GROUP_ID,
+                    BluetoothStatusCodes.ERROR_TIMEOUT,
                 })
         @interface GroupPresetSelectionFailureReason {}
 
@@ -334,7 +338,6 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     public static final int PRESET_INDEX_UNAVAILABLE = IBluetoothHapClient.PRESET_INDEX_UNAVAILABLE;
 
     /**
@@ -396,8 +399,8 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      *
      * @hide
      */
-    public static final int FEATURE_SYNCHRONIZATED_PRESETS_MASK =
-            1 << IBluetoothHapClient.FEATURE_BIT_NUM_SYNCHRONIZATED_PRESETS;
+    public static final int FEATURE_SYNCHRONIZED_PRESETS_MASK =
+            1 << IBluetoothHapClient.FEATURE_BIT_NUM_SYNCHRONIZED_PRESETS;
 
     /**
      * Feature mask value.
@@ -429,7 +432,7 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
             flag = true,
             value = {
                 FEATURE_HEARING_AID_TYPE_MASK,
-                FEATURE_SYNCHRONIZATED_PRESETS_MASK,
+                FEATURE_SYNCHRONIZED_PRESETS_MASK,
                 FEATURE_INDEPENDENT_PRESETS_MASK,
                 FEATURE_DYNAMIC_PRESETS_MASK,
                 FEATURE_WRITABLE_PRESETS_MASK,
@@ -491,6 +494,7 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
 
     /** @hide */
     @Override
+    @RequiresNoPermission
     public void onServiceConnected(IBinder service) {
         mService = IBluetoothHapClient.Stub.asInterface(service);
         mCallbackWrapper.registerToNewService(mService);
@@ -498,6 +502,7 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
 
     /** @hide */
     @Override
+    @RequiresNoPermission
     public void onServiceDisconnected() {
         mService = null;
     }
@@ -508,6 +513,7 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
 
     /** @hide */
     @Override
+    @RequiresNoPermission
     public BluetoothAdapter getAdapter() {
         return mAdapter;
     }
@@ -517,8 +523,8 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      *
      * <p>Repeated registration of the same <var>callback</var> object after the first call to this
      * method will result with IllegalArgumentException being thrown, even when the
-     * <var>executor</var> is different. API caller would have to call {@link
-     * #unregisterCallback(Callback)} with the same callback object before registering it again.
+     * <var>executor</var> is different. API caller must call {@link #unregisterCallback(Callback)}
+     * with the same callback object before registering it again.
      *
      * @param executor an {@link Executor} to execute given callback
      * @param callback user implementation of the {@link Callback}
@@ -541,7 +547,7 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * <p>The same {@link Callback} object used when calling {@link #registerCallback(Executor,
      * Callback)} must be used.
      *
-     * <p>Callbacks are automatically unregistered when application process goes away
+     * <p>Callbacks are automatically unregistered when the application process goes away
      *
      * @param callback user implementation of the {@link Callback}
      * @throws NullPointerException when callback is null or IllegalArgumentException when no
@@ -560,8 +566,7 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * Set connection policy of the profile
      *
      * <p>The device should already be paired. Connection policy can be one of {@link
-     * #CONNECTION_POLICY_ALLOWED}, {@link #CONNECTION_POLICY_FORBIDDEN}, {@link
-     * #CONNECTION_POLICY_UNKNOWN}
+     * #CONNECTION_POLICY_ALLOWED}, {@link #CONNECTION_POLICY_FORBIDDEN}
      *
      * @param device Paired bluetooth device
      * @param connectionPolicy is the connection policy to set to for this profile
@@ -574,28 +579,21 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     public boolean setConnectionPolicy(
             @NonNull BluetoothDevice device, @ConnectionPolicy int connectionPolicy) {
         requireNonNull(device);
-
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "setConnectionPolicy: Proxy not attached to service");
-        } else if (mAdapter.isEnabled()
-                && isValidDevice(device)
-                && (connectionPolicy == BluetoothProfile.CONNECTION_POLICY_FORBIDDEN
-                        || connectionPolicy == BluetoothProfile.CONNECTION_POLICY_ALLOWED)) {
-            try {
-                return service.setConnectionPolicy(device, connectionPolicy, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        boolean defaultValue = false;
+        if (!isValidDevice(device)
+                || (connectionPolicy != CONNECTION_POLICY_FORBIDDEN
+                        && connectionPolicy != CONNECTION_POLICY_ALLOWED)) {
+            return defaultValue;
         }
-        return false;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.setConnectionPolicy(device, connectionPolicy, mAttributionSource),
+                defaultValue);
     }
 
     /**
      * Get the connection policy of the profile.
-     *
-     * <p>The connection policy can be any of: {@link #CONNECTION_POLICY_ALLOWED}, {@link
-     * #CONNECTION_POLICY_FORBIDDEN}, {@link #CONNECTION_POLICY_UNKNOWN}
      *
      * @param device Bluetooth device
      * @return connection policy of the device or {@link #CONNECTION_POLICY_FORBIDDEN} if device is
@@ -606,17 +604,15 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public @ConnectionPolicy int getConnectionPolicy(@Nullable BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getConnectionPolicy: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getConnectionPolicy(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        int defaultValue = CONNECTION_POLICY_FORBIDDEN;
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-        return BluetoothProfile.CONNECTION_POLICY_FORBIDDEN;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getConnectionPolicy(device, mAttributionSource),
+                defaultValue);
     }
 
     /**
@@ -629,18 +625,13 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     @Override
     public @NonNull List<BluetoothDevice> getConnectedDevices() {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getConnectedDevices: Proxy not attached to service");
-        } else if (mAdapter.isEnabled()) {
-            try {
-                return Attributable.setAttributionSource(
-                        service.getConnectedDevices(mAttributionSource), mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
-        }
-        return Collections.emptyList();
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s ->
+                        Attributable.setAttributionSource(
+                                s.getConnectedDevices(mAttributionSource), mAttributionSource),
+                Collections.emptyList());
     }
 
     /**
@@ -654,19 +645,14 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @Override
     @NonNull
     public List<BluetoothDevice> getDevicesMatchingConnectionStates(@NonNull int[] states) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getDevicesMatchingConnectionStates: Proxy not attached to service");
-        } else if (mAdapter.isEnabled()) {
-            try {
-                return Attributable.setAttributionSource(
-                        service.getDevicesMatchingConnectionStates(states, mAttributionSource),
-                        mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
-        }
-        return Collections.emptyList();
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s ->
+                        Attributable.setAttributionSource(
+                                s.getDevicesMatchingConnectionStates(states, mAttributionSource),
+                                mAttributionSource),
+                Collections.emptyList());
     }
 
     /**
@@ -680,17 +666,15 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @Override
     @BluetoothProfile.BtProfileState
     public int getConnectionState(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getConnectionState: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getConnectionState(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        int defaultValue = STATE_DISCONNECTED;
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-        return BluetoothProfile.STATE_DISCONNECTED;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getConnectionState(device, mAttributionSource),
+                defaultValue);
     }
 
     /**
@@ -708,25 +692,19 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     @RequiresBluetoothConnectPermission
-    @RequiresPermission(
-            allOf = {
-                BLUETOOTH_CONNECT,
-                BLUETOOTH_PRIVILEGED,
-            })
+    @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public int getHapGroup(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getHapGroup: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getHapGroup(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        int defaultValue = BluetoothCsipSetCoordinator.GROUP_ID_INVALID;
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-        return BluetoothCsipSetCoordinator.GROUP_ID_INVALID;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getHapGroup(device, mAttributionSource),
+                defaultValue);
     }
 
     /**
@@ -737,21 +715,19 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public int getActivePresetIndex(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getActivePresetIndex: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getActivePresetIndex(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        int defaultValue = PRESET_INDEX_UNAVAILABLE;
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-        return PRESET_INDEX_UNAVAILABLE;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getActivePresetIndex(device, mAttributionSource),
+                defaultValue);
     }
 
     /**
@@ -766,25 +742,23 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public @Nullable BluetoothHapPresetInfo getActivePresetInfo(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getActivePresetInfo: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getActivePresetInfo(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        BluetoothHapPresetInfo defaultValue = null;
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-
-        return null;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getActivePresetInfo(device, mAttributionSource),
+                defaultValue);
     }
 
     /**
      * Selects the currently active preset for a HA device
      *
      * <p>On success, {@link Callback#onPresetSelected(BluetoothDevice, int, int)} will be called
-     * with reason code {@link BluetoothStatusCodes#REASON_LOCAL_APP_REQUEST} On failure, {@link
+     * with reason code {@link BluetoothStatusCodes#REASON_LOCAL_APP_REQUEST}. On failure, {@link
      * Callback#onPresetSelectionFailed(BluetoothDevice, int)} will be called.
      *
      * @param device is the device for which we want to set the active preset
@@ -795,16 +769,14 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void selectPreset(@NonNull BluetoothDevice device, int presetIndex) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "selectPreset: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                service.selectPreset(device, presetIndex, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        if (!isValidDevice(device)) {
+            return;
         }
+        callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.selectPreset(device, presetIndex, mAttributionSource));
     }
 
     /**
@@ -815,8 +787,15 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      *
      * <p>On success, {@link Callback#onPresetSelected(BluetoothDevice, int, int)} will be called
      * for each device within the group with reason code {@link
-     * BluetoothStatusCodes#REASON_LOCAL_APP_REQUEST} On failure, {@link
+     * BluetoothStatusCodes#REASON_LOCAL_APP_REQUEST}. On failure, {@link
      * Callback#onPresetSelectionForGroupFailed(int, int)} will be called for the group.
+     *
+     * <p>When the group is not fully updated in time, {@link
+     * Callback#onPresetSelected(BluetoothDevice, int, int)} will be called for the devices that
+     * changed preset, followed by {@link Callback#onPresetSelectionForGroupFailed(int, int)} with
+     * reason {@link BluetoothStatusCodes#ERROR_TIMEOUT}. When this happens, the group may end up in
+     * a de-synchronize state (that may or may not recover on its own as this is implementation
+     * defined).
      *
      * @param groupId is the device group identifier for which want to set the active preset
      * @param presetIndex is an index of one of the available presets
@@ -826,16 +805,10 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void selectPresetForGroup(int groupId, int presetIndex) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "selectPresetForGroup: Proxy not attached to service");
-        } else if (mAdapter.isEnabled()) {
-            try {
-                service.selectPresetForGroup(groupId, presetIndex, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
-        }
+        callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.selectPresetForGroup(groupId, presetIndex, mAttributionSource));
     }
 
     /**
@@ -848,20 +821,15 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void switchToNextPreset(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "switchToNextPreset: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                service.switchToNextPreset(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        if (!isValidDevice(device)) {
+            return;
         }
+        callServiceIfEnabled(
+                mAdapter, this::getService, s -> s.switchToNextPreset(device, mAttributionSource));
     }
 
     /**
@@ -877,20 +845,13 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void switchToNextPresetForGroup(int groupId) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "switchToNextPresetForGroup: Proxy not attached to service");
-        } else if (mAdapter.isEnabled()) {
-            try {
-                service.switchToNextPresetForGroup(groupId, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
-        }
+        callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.switchToNextPresetForGroup(groupId, mAttributionSource));
     }
 
     /**
@@ -903,20 +864,17 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void switchToPreviousPreset(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "switchToPreviousPreset: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                service.switchToPreviousPreset(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        if (!isValidDevice(device)) {
+            return;
         }
+        callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.switchToPreviousPreset(device, mAttributionSource));
     }
 
     /**
@@ -932,47 +890,38 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void switchToPreviousPresetForGroup(int groupId) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "switchToPreviousPresetForGroup: Proxy not attached to service");
-        } else if (mAdapter.isEnabled()) {
-            try {
-                service.switchToPreviousPresetForGroup(groupId, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
-        }
+        callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.switchToPreviousPresetForGroup(groupId, mAttributionSource));
     }
 
     /**
      * Requests the preset info
      *
-     * @param device is the device for which we want to get the preset name
-     * @param presetIndex is an index of one of the available presets
+     * @param device is the device for which we want to get the preset
+     * @param presetIndex is an index of an available presets
      * @return preset info
      * @hide
      */
     @SystemApi
-    @FlaggedApi(Flags.FLAG_SETTINGS_CAN_CONTROL_HAP_PRESET)
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     @Nullable
     public BluetoothHapPresetInfo getPresetInfo(@NonNull BluetoothDevice device, int presetIndex) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getPresetInfo: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getPresetInfo(device, presetIndex, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        BluetoothHapPresetInfo defaultValue = null;
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-        return null;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getPresetInfo(device, presetIndex, mAttributionSource),
+                defaultValue);
     }
 
     /**
@@ -986,17 +935,16 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public @NonNull List<BluetoothHapPresetInfo> getAllPresetInfo(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getAllPresetInfo: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getAllPresetInfo(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        List<BluetoothHapPresetInfo> defaultValue = Collections.emptyList();
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-        return Collections.emptyList();
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getAllPresetInfo(device, mAttributionSource),
+                defaultValue);
     }
 
     /**
@@ -1009,17 +957,16 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public int getFeatures(@NonNull BluetoothDevice device) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "getFeatures: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                return service.getFeatures(device, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        int defaultValue = 0x00;
+        if (!isValidDevice(device)) {
+            return defaultValue;
         }
-        return 0x00;
+        return callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.getFeatures(device, mAttributionSource),
+                defaultValue);
     }
 
     /**
@@ -1048,8 +995,8 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public boolean supportsSynchronizedPresets(@NonNull BluetoothDevice device) {
-        return (getFeatures(device) & FEATURE_SYNCHRONIZATED_PRESETS_MASK)
-                == FEATURE_SYNCHRONIZATED_PRESETS_MASK;
+        return (getFeatures(device) & FEATURE_SYNCHRONIZED_PRESETS_MASK)
+                == FEATURE_SYNCHRONIZED_PRESETS_MASK;
     }
 
     /**
@@ -1115,16 +1062,14 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void setPresetName(
             @NonNull BluetoothDevice device, int presetIndex, @NonNull String name) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "setPresetName: Proxy not attached to service");
-        } else if (mAdapter.isEnabled() && isValidDevice(device)) {
-            try {
-                service.setPresetName(device, presetIndex, name, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
+        requireNonNull(device);
+        if (!isValidDevice(device)) {
+            return;
         }
+        callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.setPresetName(device, presetIndex, name, mAttributionSource));
     }
 
     /**
@@ -1146,22 +1091,9 @@ public final class BluetoothHapClient implements BluetoothProfile, AutoCloseable
     @RequiresBluetoothConnectPermission
     @RequiresPermission(allOf = {BLUETOOTH_CONNECT, BLUETOOTH_PRIVILEGED})
     public void setPresetNameForGroup(int groupId, int presetIndex, @NonNull String name) {
-        final IBluetoothHapClient service = getService();
-        if (service == null) {
-            Log.d(TAG, "setPresetNameForGroup: Proxy not attached to service");
-        } else if (mAdapter.isEnabled()) {
-            try {
-                service.setPresetNameForGroup(groupId, presetIndex, name, mAttributionSource);
-            } catch (RemoteException e) {
-                throw e.rethrowAsRuntimeException();
-            }
-        }
-    }
-
-    private boolean isValidDevice(BluetoothDevice device) {
-        if (device == null) return false;
-
-        if (BluetoothAdapter.checkBluetoothAddress(device.getAddress())) return true;
-        return false;
+        callServiceIfEnabled(
+                mAdapter,
+                this::getService,
+                s -> s.setPresetNameForGroup(groupId, presetIndex, name, mAttributionSource));
     }
 }

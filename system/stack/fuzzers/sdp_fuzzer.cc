@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <bluetooth/types/uuid.h>
 #include <fuzzer/FuzzedDataProvider.h>
 
 #include <cstdint>
@@ -29,7 +30,10 @@
 #include "test/fake/fake_osi.h"
 #include "test/mock/mock_btif_config.h"
 #include "test/mock/mock_stack_l2cap_api.h"
-#include "types/bluetooth/uuid.h"
+#include "test/mock/mock_stack_l2cap_interface.h"
+
+using ::testing::NiceMock;
+using ::testing::Unused;
 
 namespace {
 
@@ -38,13 +42,13 @@ namespace {
 constexpr uint16_t kDummyCID = 0x1234;
 constexpr uint16_t kDummyPSM = 0x7788;
 constexpr uint8_t kDummyID = 0x99;
-constexpr uint8_t kDummyAddr[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+constexpr RawAddress kDummyAddr({0x11, 0x22, 0x33, 0x44, 0x55, 0x66});
 
 // Set up default callback structure
 tL2CAP_APPL_INFO cb_info = {
         .pL2CA_ConnectInd_Cb = [](const RawAddress& bd_addr, uint16_t lcid, uint16_t psm,
                                   uint8_t id) {},                            // tL2CA_CONNECT_IND_CB
-        .pL2CA_ConnectCfm_Cb = [](uint16_t lcid, uint16_t result) {},        // tL2CA_CONNECT_CFM_CB
+        .pL2CA_ConnectCfm_Cb = [](uint16_t lcid, tL2CAP_CONN result) {},     // tL2CA_CONNECT_CFM_CB
         .pL2CA_ConfigInd_Cb = [](uint16_t lcid, tL2CAP_CFG_INFO* p_cfg) {},  // tL2CA_CONFIG_IND_CB
         .pL2CA_ConfigCfm_Cb = [](uint16_t lcid, uint16_t initiator,
                                  tL2CAP_CFG_INFO* p_cfg) {},              // tL2CA_CONFIG_CFM_CB
@@ -59,8 +63,8 @@ tL2CAP_APPL_INFO cb_info = {
                 [](const RawAddress& bdaddr, std::vector<uint16_t>& lcids, uint16_t psm,
                    uint16_t peer_mtu, uint8_t identifier) {},  // tL2CA_CREDIT_BASED_CONNECT_IND_CB
         .pL2CA_CreditBasedConnectCfm_Cb =
-                [](const RawAddress& bdaddr, uint16_t lcid, uint16_t peer_mtu, uint16_t result) {
-                },  // tL2CA_CREDIT_BASED_CONNECT_CFM_CB
+                [](const RawAddress& bdaddr, uint16_t lcid, uint16_t peer_mtu,
+                   tL2CAP_LE_RESULT_CODE result) {},  // tL2CA_CREDIT_BASED_CONNECT_CFM_CB
         .pL2CA_CreditBasedReconfigCompleted_Cb =
                 [](const RawAddress& bdaddr, uint16_t lcid, bool is_local_cfg,
                    tL2CAP_LE_CFG_INFO* p_cfg) {},  // tL2CA_CREDIT_BASED_RECONFIG_COMPLETED_CB
@@ -69,37 +73,35 @@ tL2CAP_APPL_INFO cb_info = {
 };
 
 class FakeL2cap {
+  NiceMock<bluetooth::testing::stack::l2cap::Mock> mock_l2cap_interface;
+
 public:
   FakeL2cap() {
-    test::mock::stack_l2cap_api::L2CA_ConnectReq.body =
-            [](uint16_t psm, const RawAddress& raw_address) { return kDummyCID; };
-    test::mock::stack_l2cap_api::L2CA_ConnectReqWithSecurity.body =
-            [](uint16_t psm, const RawAddress& p_bd_addr, uint16_t sec_level) {
-              return L2CA_ConnectReq(psm, p_bd_addr);
-            };
-    test::mock::stack_l2cap_api::L2CA_DataWrite.body = [](uint16_t cid,
-                                                          BT_HDR* p_data) -> tL2CAP_DW_RESULT {
-      auto len = p_data->len;
-      osi_free(p_data);
-      return tL2CAP_DW_RESULT::SUCCESS;
-    };
-    test::mock::stack_l2cap_api::L2CA_DisconnectReq.body = [](uint16_t lcid) { return true; };
-    test::mock::stack_l2cap_api::L2CA_RegisterWithSecurity.body =
-            [](uint16_t psm, const tL2CAP_APPL_INFO& p_cb_info, bool enable_snoop,
-               tL2CAP_ERTM_INFO* p_ertm_info, uint16_t my_mtu, uint16_t required_remote_mtu,
-               uint16_t sec_level) {
+    ON_CALL(mock_l2cap_interface, L2CA_ConnectReq)
+            .WillByDefault([](uint16_t psm, const RawAddress& raw_address) { return kDummyCID; });
+    ON_CALL(mock_l2cap_interface, L2CA_ConnectReqWithSecurity)
+            .WillByDefault([](uint16_t psm, const RawAddress& p_bd_addr, uint16_t sec_level) {
+              return bluetooth::stack::l2cap::get_interface().L2CA_ConnectReq(psm, p_bd_addr);
+            });
+    ON_CALL(mock_l2cap_interface, L2CA_DataWrite)
+            .WillByDefault([](uint16_t cid, BT_HDR* p_data) -> tL2CAP_DW_RESULT {
+              osi_free(p_data);
+              return tL2CAP_DW_RESULT::SUCCESS;
+            });
+    ON_CALL(mock_l2cap_interface, L2CA_DisconnectReq).WillByDefault([](uint16_t lcid) {
+      return true;
+    });
+    ON_CALL(mock_l2cap_interface, L2CA_RegisterWithSecurity)
+            .WillByDefault([](uint16_t psm, const tL2CAP_APPL_INFO& p_cb_info, bool enable_snoop,
+                              tL2CAP_ERTM_INFO* p_ertm_info, uint16_t my_mtu,
+                              uint16_t required_remote_mtu, uint16_t sec_level) {
               cb_info = p_cb_info;
               return psm;
-            };
+            });
+    bluetooth::testing::stack::l2cap::set_interface(&mock_l2cap_interface);
   }
 
-  ~FakeL2cap() {
-    test::mock::stack_l2cap_api::L2CA_ConnectReq = {};
-    test::mock::stack_l2cap_api::L2CA_ConnectReqWithSecurity = {};
-    test::mock::stack_l2cap_api::L2CA_DataWrite = {};
-    test::mock::stack_l2cap_api::L2CA_DisconnectReq = {};
-    test::mock::stack_l2cap_api::L2CA_RegisterWithSecurity = {};
-  }
+  ~FakeL2cap() { bluetooth::testing::stack::l2cap::reset_interface(); }
 };
 
 class FakeBtifConfig {
@@ -207,7 +209,7 @@ static void FuzzAsClient(FuzzedDataProvider& fdp) {
     SDP_ServiceSearchAttributeRequest(kDummyAddr, p_db.get(),
                                       [](const RawAddress& bd_addr, tSDP_RESULT result) {});
   }
-  cb_info.pL2CA_ConnectCfm_Cb(kDummyCID, L2CAP_CONN_OK);
+  cb_info.pL2CA_ConnectCfm_Cb(kDummyCID, tL2CAP_CONN::L2CAP_CONN_OK);
 
   tL2CAP_CFG_INFO cfg = {};
   cb_info.pL2CA_ConfigCfm_Cb(kDummyCID, 0, &cfg);

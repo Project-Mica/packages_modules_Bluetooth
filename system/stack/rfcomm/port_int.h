@@ -25,17 +25,19 @@
 #ifndef PORT_INT_H
 #define PORT_INT_H
 
+#include <bluetooth/types/address.h>
+
 #include <cstdint>
 
 #include "include/macros.h"
 #include "internal_include/bt_target.h"
 #include "osi/include/alarm.h"
 #include "osi/include/fixed_queue.h"
-#include "stack/include/l2c_api.h"
+#include "stack/include/l2cap_types.h"
 #include "stack/include/port_api.h"
 #include "stack/include/rfcdefs.h"
+#include "stack/rfcomm/rfc_event.h"
 #include "stack/rfcomm/rfc_state.h"
-#include "types/raw_address.h"
 
 /*
  * Flow control configuration values for the mux
@@ -45,7 +47,7 @@
 #define PORT_FC_CREDIT 2    /* use RFCOMM credit based flow control */
 
 /*
- * Define Port Data Transfere control block
+ * Define Port Data Transfer control block
  */
 typedef struct {
   fixed_queue_t* queue;       /* Queue of buffers waiting to be sent */
@@ -96,6 +98,11 @@ typedef struct {
   uint8_t flow;                            /* flow control mechanism for this mux */
   bool l2cap_congested;                    /* true if L2CAP is congested */
   bool is_disc_initiator;                  /* true if initiated disc of port */
+  uint16_t collision_outgoing_lcid;        /* store LCID for retry of outgoing connection*/
+  bool collision_outgoing_conn_cnf;        /* true if peer responded to start_req after collision */
+  bool collision_outgoing_cfg_complete;    /* true if configuration of outgoing conn completed */
+  tL2CAP_CFG_INFO collision_cfg_info = {}; /* collision: store cfg info for outgoing connection */
+  // TODO: b/399420482 - delete pending_XXX when removing flag
   uint16_t pending_lcid;                   /* store LCID for incoming connection while connecting */
   bool pending_configure_complete;         /* true if confiquration of the pending
                                               connection was completed*/
@@ -104,10 +111,22 @@ typedef struct {
 } tRFC_MCB;
 
 /*
+ * RFCOMM Port State Machine Control Block
+ */
+struct RfcommPortSm {
+  tRFC_PORT_STATE state;
+  tRFC_PORT_STATE state_prior;
+  tRFC_PORT_EVENT last_event;
+  tPORT_RESULT close_reason;
+  uint64_t open_timestamp;
+  uint64_t close_timestamp;
+};
+
+/*
  * RFCOMM Port Connection Control Block
  */
 typedef struct {
-  tRFC_PORT_STATE state; /* Current state of the connection */
+  RfcommPortSm sm_cb;  // State machine control block
 
 #define RFC_RSP_PN 0x01
 #define RFC_RSP_RPN_REPLY 0x02
@@ -141,10 +160,10 @@ inline std::string port_connection_state_text(const tPORT_CONNECTION_STATE& stat
   RETURN_UNKNOWN_TYPE_STRING(tPORT_CONNECTION_STATE, state);
 }
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<tPORT_CONNECTION_STATE> : enum_formatter<tPORT_CONNECTION_STATE> {};
-}  // namespace fmt
+}  // namespace std
 
 /*
  * Define control block containing information about PORT connection
@@ -155,8 +174,10 @@ typedef struct {
 
   tPORT_CONNECTION_STATE state; /* State of the application */
 
-  uint8_t scn;   /* Service channel number */
-  uint16_t uuid; /* Service UUID */
+  uint8_t scn;              /* Service channel number */
+  uint16_t uuid;            /* Service UUID */
+  uint32_t app_uid;         /* UID of the app for which this socket was created */
+  uint64_t sdp_duration_ms; /* Time it took to perform SDP (for metrics) */
 
   RawAddress bd_addr; /* BD ADDR of the device for the multiplexer channel */
   bool is_server;     /* true if the server application */
@@ -172,8 +193,8 @@ typedef struct {
   tPORT_DATA tx; /* Control block for data from app to peer */
   tPORT_DATA rx; /* Control block for data from peer to app */
 
-  tPORT_STATE user_port_pars; /* Port parameters for user connection */
-  tPORT_STATE peer_port_pars; /* Port parameters for user connection */
+  PortSettings user_port_settings; /* Port parameters for user connection */
+  PortSettings peer_port_settings; /* Port parameters for peer connection */
 
   tPORT_CTRL local_ctrl;
   tPORT_CTRL peer_ctrl;
@@ -182,6 +203,8 @@ typedef struct {
 #define PORT_CTRL_REQ_CONFIRMED 0x02
 #define PORT_CTRL_IND_RECEIVED 0x04
 #define PORT_CTRL_IND_RESPONDED 0x08
+#define PORT_CTRL_SETUP_COMPLETED \
+  (PORT_CTRL_REQ_SENT | PORT_CTRL_REQ_CONFIRMED | PORT_CTRL_IND_RECEIVED | PORT_CTRL_IND_RESPONDED)
 
   uint8_t port_ctrl; /* Modem Status Command  */
 
@@ -205,6 +228,8 @@ typedef struct {
   uint16_t keep_mtu; /* Max MTU that port can receive by server */
   uint16_t sec_mask; /* Bitmask of security requirements for this port */
                      /* see the BTM_SEC_* values in btm_api_types.h */
+  RfcommCfgInfo rfc_cfg_info; /* store optional rfc configure info for incoming */
+                              /* connection while connecting */
 } tPORT;
 
 /* Define the PORT/RFCOMM control structure

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <cstdint>
 #include <string>
@@ -25,7 +26,6 @@
 #include "device/include/esco_parameters.h"
 #include "internal_include/bt_target.h"
 #include "macros.h"
-#include "raw_address.h"
 #include "stack/btm/sco_pkt_status.h"
 #include "stack/include/btm_api_types.h"
 
@@ -255,7 +255,6 @@ public:
 
   bool is_orig;      /* true if the originator       */
   bool rem_bd_known; /* true if remote BD addr known */
-
 } tSCO_CONN;
 
 /* SCO Management control block */
@@ -303,3 +302,4 @@ void btm_send_sco_packet(std::vector<uint8_t> data);
 bool btm_peer_supports_esco_2m_phy(RawAddress remote_bda);
 bool btm_peer_supports_esco_3m_phy(RawAddress remote_bda);
 bool btm_peer_supports_esco_ev3(RawAddress remote_bda);
+void btm_sco_acl_removed(const RawAddress* bda);

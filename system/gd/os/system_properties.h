@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -54,13 +54,6 @@ bool SetSystemProperty(const std::string& property, const std::string& value);
 
 // Clear system properties for host only return true on success
 bool ClearSystemPropertiesForHost();
-
-// Check if the vendor image is using root canal simulated Bluetooth stack
-bool IsRootCanalEnabled();
-
-// Get Android Vendor Image release version in numeric value (e.g. Android R is 11), return 0 if not
-// on Android or version not available
-int GetAndroidVendorReleaseVersion();
 
 }  // namespace os
 }  // namespace bluetooth

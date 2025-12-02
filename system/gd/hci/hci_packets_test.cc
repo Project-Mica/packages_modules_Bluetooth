@@ -1,5 +1,5 @@
 /*
- * Copyright 2019 The Android Open Source Project
+ * Copyright (C) 2019 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,7 +20,6 @@
 
 #define PACKET_TESTING  // Instantiate the tests in the packet files
 #include "hci/hci_packets.h"
-#include "os/log.h"
 #include "packet/bit_inserter.h"
 #include "packet/raw_builder.h"
 
@@ -104,7 +103,7 @@ TEST(HciPacketsTest, testWriteExtendedInquiryResponse) {
   }
 }
 
-//  TODO: Revisit reflection tests for EIR
+// TODO: Revisit reflection tests for EIR
 // DEFINE_AND_INSTANTIATE_WriteExtendedInquiryResponseReflectionTest(pixel_3_xl_write_extended_inquiry_response,
 // pixel_3_xl_write_extended_inquiry_response_no_uuids);
 
@@ -443,7 +442,7 @@ TEST(HciPacketsTest, testLeMultiAdvSetAdvertisingDataBuilderLength) {
   ASSERT_TRUE(command_view.IsValid());
   auto view = LeMultiAdvtSetDataView::Create(command_view);
   ASSERT_TRUE(view.IsValid());
-  ASSERT_TRUE(view.GetAdvertisingData().size() > 0ul);
+  ASSERT_GT(view.GetAdvertisingData().size(), 0ul);
   ASSERT_EQ(view.GetAdvertisingData()[0].data_, gap_data.data_);
   ASSERT_EQ(view.GetAdvertisingInstance(), 3);
 }

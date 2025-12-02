@@ -17,20 +17,23 @@
 
 #include <base/functional/bind.h>
 #include <base/location.h>
-#include <hardware/bluetooth.h>
+#include <bluetooth/types/address.h>
 #include <hardware/bt_has.h>
 
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "bta_has_api.h"
 #include "btif_common.h"
+#include "btif_le_audio.h"
 #include "btif_profile_storage.h"
 #include "stack/include/main_thread.h"
 
 using base::Bind;
-using base::Owned;
-using base::Passed;
 using base::Unretained;
 using bluetooth::has::ConnectionState;
 using bluetooth::has::ErrorCode;
@@ -89,6 +92,10 @@ class HearingAaccessClientServiceInterfaceImpl : public HasClientInterface,
             Bind(&HasClient::GetPresetInfo, Unretained(HasClient::Get()), addr, preset_index));
   }
 
+  void GetAllPresetInfo(const RawAddress& addr) override {
+    do_in_main_thread(Bind(&HasClient::GetAllPresetInfo, Unretained(HasClient::Get()), addr));
+  }
+
   void SetPresetName(std::variant<RawAddress, int> addr_or_group_id, uint8_t preset_index,
                      std::string preset_name) override {
     do_in_main_thread(Bind(&HasClient::SetPresetName, Unretained(HasClient::Get()),
@@ -121,10 +128,14 @@ class HearingAaccessClientServiceInterfaceImpl : public HasClientInterface,
             Bind(&HasClientCallbacks::OnFeaturesUpdate, Unretained(callbacks_), addr, features));
   }
 
-  void OnActivePresetSelected(std::variant<RawAddress, int> addr_or_group_id,
-                              uint8_t preset_index) override {
+  void OnActivePresetSelected(const RawAddress& addr, uint8_t preset_index) override {
     do_in_jni_thread(Bind(&HasClientCallbacks::OnActivePresetSelected, Unretained(callbacks_),
-                          std::move(addr_or_group_id), preset_index));
+                          std::move(addr), preset_index));
+  }
+
+  void OnActivePresetSelectedForGroup(int group_id, uint8_t preset_index) override {
+    do_in_jni_thread(Bind(&HasClientCallbacks::OnActivePresetSelectedForGroup,
+                          Unretained(callbacks_), group_id, preset_index));
   }
 
   void OnActivePresetSelectError(std::variant<RawAddress, int> addr_or_group_id,

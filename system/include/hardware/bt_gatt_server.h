@@ -17,7 +17,7 @@
 #ifndef ANDROID_INCLUDE_BT_GATT_SERVER_H
 #define ANDROID_INCLUDE_BT_GATT_SERVER_H
 
-#include <raw_address.h>
+#include <bluetooth/types/address.h>
 #include <stdint.h>
 
 #include "bt_gatt_types.h"
@@ -47,7 +47,7 @@ typedef void (*register_server_callback)(int status, int server_if,
 
 /** Callback indicating that a remote device has connected or been disconnected
  */
-typedef void (*connection_callback)(int conn_id, int server_if, int connected,
+typedef void (*connection_callback)(int conn_id, int server_if, int transport, int connected,
                                     const RawAddress& bda);
 
 /** Callback invoked in response to create_service */
@@ -172,7 +172,6 @@ typedef struct {
 
   bt_status_t (*read_phy)(const RawAddress& bd_addr,
                           base::Callback<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status)> cb);
-
 } btgatt_server_interface_t;
 
 __END_DECLS

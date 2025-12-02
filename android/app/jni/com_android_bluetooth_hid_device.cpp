@@ -16,9 +16,17 @@
 
 #define LOG_TAG "BluetoothHidDeviceServiceJni"
 
-#include <string.h>
+#include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <jni.h>
+#include <nativehelper/scoped_local_ref.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "com_android_bluetooth.h"
+#include "hardware/bluetooth.h"
 #include "hardware/bt_hd.h"
 
 namespace android {
@@ -436,6 +444,8 @@ static jboolean connectNative(JNIEnv* env, jobject /* thiz */, jbyteArray addres
   }
 
   bt_status_t ret = sHiddIf->connect((RawAddress*)addr);
+
+  env->ReleaseByteArrayElements(address, addr, 0);
 
   log::verbose("connect() returned {}", bt_status_text(ret));
 

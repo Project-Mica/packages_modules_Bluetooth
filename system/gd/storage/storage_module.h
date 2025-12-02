@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "hci/address.h"
-#include "module.h"
+#include "os/handler.h"
 #include "storage/config_cache.h"
 #include "storage/device.h"
 #include "storage/mutation.h"
@@ -40,13 +40,13 @@ namespace security::internal {
 class SecurityManagerImpl;
 }
 
-namespace hci {
-class AclManager;
+namespace hci::acl_manager {
+class AclManagerLeImpl;
 }
 
 namespace storage {
 
-class StorageModule : public bluetooth::Module {
+class StorageModule {
 public:
   static const std::string kInfoSection;
   static const std::string kFileSourceProperty;
@@ -55,11 +55,24 @@ public:
 
   static const std::string kAdapterSection;
 
+  StorageModule();
+  StorageModule(os::Handler*);
   StorageModule(const StorageModule&) = delete;
   StorageModule& operator=(const StorageModule&) = delete;
 
+  // Create the storage module where:
+  // - config_file_path is the path to the config file on disk
+  // - config_save_delay is the duration after which to dump config to disk after SaveDelayed() is
+  // called
+  // - temp_devices_capacity is the number of temporary, typically unpaired devices to hold in a
+  // memory based LRU
+  // - is_restricted_mode and is_single_user_mode are flags from upper layer
+  /* For tests only */
+  StorageModule(os::Handler* handler, std::string config_file_path,
+                std::chrono::milliseconds config_save_delay, size_t temp_devices_capacity,
+                bool is_restricted_mode, bool is_single_user_mode);
+
   ~StorageModule();
-  static const ModuleFactory Factory;
 
   // Methods to access the storage layer via Device abstraction
   // - Devices will be lazily created when methods below are called. Hence, no std::optional<> nor
@@ -120,13 +133,8 @@ public:
   Mutation Modify();
 
 protected:
-  void ListDependencies(ModuleList* list) const override;
-  void Start() override;
-  void Stop() override;
-  std::string ToString() const override;
-
   friend shim::BtifConfigInterface;
-  friend hci::AclManager;
+  friend hci::acl_manager::AclManagerLeImpl;
   friend security::internal::SecurityManagerImpl;
   // For unit test only
   ConfigCache* GetMemoryOnlyConfigCache();
@@ -140,22 +148,13 @@ protected:
   // remove all content in this config cache, restore it to the state after the explicit constructor
   void Clear();
 
-  // Create the storage module where:
-  // - config_file_path is the path to the config file on disk
-  // - config_save_delay is the duration after which to dump config to disk after SaveDelayed() is
-  // called
-  // - temp_devices_capacity is the number of temporary, typically unpaired devices to hold in a
-  // memory based LRU
-  // - is_restricted_mode and is_single_user_mode are flags from upper layer
-  StorageModule(std::string config_file_path, std::chrono::milliseconds config_save_delay,
-                size_t temp_devices_capacity, bool is_restricted_mode, bool is_single_user_mode);
+  void SetProperty(std::string section, std::string property, std::string value);
 
   bool HasSection(const std::string& section) const;
   bool HasProperty(const std::string& section, const std::string& property) const;
 
   std::optional<std::string> GetProperty(const std::string& section,
                                          const std::string& property) const;
-  void SetProperty(std::string section, std::string property, std::string value);
 
   std::vector<std::string> GetPersistentSections() const;
 
@@ -180,10 +179,14 @@ protected:
   std::optional<std::vector<uint8_t>> GetBin(const std::string& section,
                                              const std::string& property) const;
 
+  // Enable testing of internal methods
+  friend class StorageModuleTest;
+
 private:
   struct impl;
   mutable std::recursive_mutex mutex_;
   std::unique_ptr<impl> pimpl_;
+  os::Handler* handler_;
   std::string config_file_path_;
   std::string config_backup_path_;
   std::chrono::milliseconds config_save_delay_;

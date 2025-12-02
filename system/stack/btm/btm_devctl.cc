@@ -26,6 +26,7 @@
 #define LOG_TAG "devctl"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,29 +34,27 @@
 #include "acl_api_types.h"
 #include "btm_sec_cb.h"
 #include "btm_sec_int_types.h"
-#include "hci/controller_interface.h"
+#include "hci/controller.h"
 #include "main/shim/btm_api.h"
 #include "main/shim/entry.h"
 #include "stack/btm/btm_int_types.h"
 #include "stack/btm/btm_sec.h"
-#include "stack/gatt/connection_manager.h"
+#include "stack/btm/internal/btm_api.h"
+#include "stack/connection_manager/connection_manager.h"
 #include "stack/include/acl_api.h"
 #include "stack/include/acl_api_types.h"
+#include "stack/include/acl_hci_link_interface.h"
 #include "stack/include/bt_types.h"
-#include "stack/include/btm_api.h"
 #include "stack/include/btm_ble_privacy.h"
 #include "stack/include/btm_inq.h"
+#include "stack/include/btm_sec_api.h"
 #include "stack/include/btm_status.h"
+#include "stack/include/dev_hci_link_interface.h"
 #include "stack/include/hcidefs.h"
 #include "stack/include/l2cap_controller_interface.h"
-#include "types/raw_address.h"
 
-using namespace bluetooth;
+using namespace ::bluetooth;
 
-extern tBTM_CB btm_cb;
-
-void btm_inq_db_reset(void);
-void btm_pm_reset(void);
 /******************************************************************************/
 /*               L O C A L    D A T A    D E F I N I T I O N S                */
 /******************************************************************************/
@@ -76,36 +75,6 @@ void btm_pm_reset(void);
 /******************************************************************************/
 
 static void decode_controller_support();
-
-/*******************************************************************************
- *
- * Function         btm_dev_init
- *
- * Description      This function is on the BTM startup
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_dev_init() {
-  /* Initialize nonzero defaults */
-  memset(btm_sec_cb.cfg.bd_name, 0, sizeof(BD_NAME));
-
-  btm_cb.devcb.read_local_name_timer = alarm_new("btm.read_local_name_timer");
-  btm_cb.devcb.read_rssi_timer = alarm_new("btm.read_rssi_timer");
-  btm_cb.devcb.read_failed_contact_counter_timer =
-          alarm_new("btm.read_failed_contact_counter_timer");
-  btm_cb.devcb.read_automatic_flush_timeout_timer =
-          alarm_new("btm.read_automatic_flush_timeout_timer");
-  btm_cb.devcb.read_tx_power_timer = alarm_new("btm.read_tx_power_timer");
-}
-
-void btm_dev_free() {
-  alarm_free(btm_cb.devcb.read_local_name_timer);
-  alarm_free(btm_cb.devcb.read_rssi_timer);
-  alarm_free(btm_cb.devcb.read_failed_contact_counter_timer);
-  alarm_free(btm_cb.devcb.read_automatic_flush_timeout_timer);
-  alarm_free(btm_cb.devcb.read_tx_power_timer);
-}
 
 /*******************************************************************************
  *
@@ -136,17 +105,6 @@ void BTM_db_reset(void) {
       tBTM_RSSI_RESULT btm_rssi_result;
       btm_rssi_result.status = tBTM_STATUS::BTM_DEV_RESET;
       (*p_cb)(&btm_rssi_result);
-    }
-  }
-
-  if (btm_cb.devcb.p_failed_contact_counter_cmpl_cb) {
-    p_cb = btm_cb.devcb.p_failed_contact_counter_cmpl_cb;
-    btm_cb.devcb.p_failed_contact_counter_cmpl_cb = NULL;
-
-    if (p_cb) {
-      tBTM_FAILED_CONTACT_COUNTER_RESULT btm_failed_contact_counter_result;
-      btm_failed_contact_counter_result.status = tBTM_STATUS::BTM_DEV_RESET;
-      (*p_cb)(&btm_failed_contact_counter_result);
     }
   }
 
@@ -186,7 +144,6 @@ void BTM_reset_complete() {
   btm_cb.btm_inq_vars.page_scan_period = HCI_DEF_PAGESCAN_INTERVAL;
   btm_cb.btm_inq_vars.page_scan_type = HCI_DEF_SCAN_TYPE;
 
-  btm_cb.ble_ctr_cb.set_connection_state_idle();
   connection_manager::reset(true);
 
   btm_pm_reset();
@@ -227,23 +184,6 @@ void BTM_reset_complete() {
  *
  ******************************************************************************/
 bool BTM_IsDeviceUp(void) { return bluetooth::shim::GetController() != nullptr; }
-
-/*******************************************************************************
- *
- * Function         btm_read_local_name_timeout
- *
- * Description      Callback when reading the local name times out.
- *
- * Returns          void
- *
- ******************************************************************************/
-static void btm_read_local_name_timeout(void* /* data */) {
-  tBTM_CMPL_CB* p_cb = btm_cb.devcb.p_rln_cmpl_cb;
-  btm_cb.devcb.p_rln_cmpl_cb = NULL;
-  if (p_cb) {
-    (*p_cb)((void*)NULL);
-  }
-}
 
 static void decode_controller_support() {
   /* Create (e)SCO supported packet types mask */
@@ -359,62 +299,6 @@ tBTM_STATUS BTM_SetLocalDeviceName(const char* p_name) {
 tBTM_STATUS BTM_ReadLocalDeviceName(const char** p_name) {
   *p_name = (const char*)btm_sec_cb.cfg.bd_name;
   return tBTM_STATUS::BTM_SUCCESS;
-}
-
-/*******************************************************************************
- *
- * Function         BTM_ReadLocalDeviceNameFromController
- *
- * Description      Get local device name from controller. Do not use cached
- *                  name (used to get chip-id prior to btm reset complete).
- *
- * Returns          tBTM_STATUS::BTM_CMD_STARTED if successful, otherwise an error
- *
- ******************************************************************************/
-tBTM_STATUS BTM_ReadLocalDeviceNameFromController(tBTM_CMPL_CB* p_rln_cmpl_cback) {
-  /* Check if rln already in progress */
-  if (btm_cb.devcb.p_rln_cmpl_cb) {
-    return tBTM_STATUS::BTM_NO_RESOURCES;
-  }
-
-  /* Save callback */
-  btm_cb.devcb.p_rln_cmpl_cb = p_rln_cmpl_cback;
-
-  btsnd_hcic_read_name();
-  alarm_set_on_mloop(btm_cb.devcb.read_local_name_timer, BTM_DEV_NAME_REPLY_TIMEOUT_MS,
-                     btm_read_local_name_timeout, NULL);
-
-  return tBTM_STATUS::BTM_CMD_STARTED;
-}
-
-/*******************************************************************************
- *
- * Function         btm_read_local_name_complete
- *
- * Description      This function is called when local name read complete.
- *                  message is received from the HCI.
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_read_local_name_complete(uint8_t* p, uint16_t /* evt_len */) {
-  tBTM_CMPL_CB* p_cb = btm_cb.devcb.p_rln_cmpl_cb;
-  uint8_t status;
-
-  alarm_cancel(btm_cb.devcb.read_local_name_timer);
-
-  /* If there was a callback address for read local name, call it */
-  btm_cb.devcb.p_rln_cmpl_cb = NULL;
-
-  if (p_cb) {
-    STREAM_TO_UINT8(status, p);
-
-    if (status == HCI_SUCCESS) {
-      (*p_cb)(p);
-    } else {
-      (*p_cb)(NULL);
-    }
-  }
 }
 
 /*******************************************************************************
@@ -558,11 +442,14 @@ tBTM_STATUS BTM_EnableTestMode(void) {
  *
  ******************************************************************************/
 tBTM_STATUS BTM_DeleteStoredLinkKey(const RawAddress* bd_addr, tBTM_CMPL_CB* p_cb) {
-  /* Read and Write STORED link key stems from a legacy use-case and is no
-   * longer expected to be used. Disable explicitly for Floss and queue overall
-   * deletion from Fluoride.
-   */
-#if !defined(TARGET_FLOSS)
+  /* Read and Write STORED link key stems from a legacy use-case */
+  /* If the controller doesn't support this then just return success */
+  if (!bluetooth::shim::GetController()->IsSupported(
+              bluetooth::hci::OpCode::DELETE_STORED_LINK_KEY)) {
+    log::info("BTM: BTM_DeleteStoredLinkKey: DELETE_STORED_LINK_KEY not supported");
+    return tBTM_STATUS::BTM_SUCCESS;
+  }
+
   /* Check if the previous command is completed */
   if (btm_sec_cb.devcb.p_stored_link_key_cmpl_cb) {
     return tBTM_STATUS::BTM_BUSY;
@@ -581,7 +468,6 @@ tBTM_STATUS BTM_DeleteStoredLinkKey(const RawAddress* bd_addr, tBTM_CMPL_CB* p_c
   } else {
     btsnd_hcic_delete_stored_key(*bd_addr, delete_all_flag);
   }
-#endif
 
   return tBTM_STATUS::BTM_SUCCESS;
 }

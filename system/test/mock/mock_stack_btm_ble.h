@@ -22,11 +22,16 @@
  *  mockcify.pl ver 0.5.0
  */
 
+#include <base/functional/callback.h>
+
 #include <cstdint>
 #include <functional>
 #include <optional>
 
 // Original included files, if any
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+
 #include "stack/btm/btm_ble_sec.h"
 #include "stack/include/bt_device_type.h"
 #include "stack/include/bt_octets.h"
@@ -35,8 +40,6 @@
 #include "stack/include/btm_ble_sec_api_types.h"
 #include "stack/include/btm_sec_api_types.h"
 #include "stack/include/btm_status.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
 
 typedef uint8_t tBTM_SEC_ACTION;
 
@@ -342,16 +345,16 @@ struct btm_ble_link_encrypted {
 extern struct btm_ble_link_encrypted btm_ble_link_encrypted;
 
 // Name: btm_ble_link_sec_check
-// Params: const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req,
-// tBTM_BLE_SEC_REQ_ACT* p_sec_req_act Return: void
+// Params: const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req
+// Return: tBTM_BLE_SEC_REQ_ACT
 struct btm_ble_link_sec_check {
-  std::function<void(const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req,
-                     tBTM_BLE_SEC_REQ_ACT* p_sec_req_act)>
-          body{[](const RawAddress& /* bd_addr */, tBTM_LE_AUTH_REQ /* auth_req */,
-                  tBTM_BLE_SEC_REQ_ACT* /* p_sec_req_act */) {}};
-  void operator()(const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req,
-                  tBTM_BLE_SEC_REQ_ACT* p_sec_req_act) {
-    body(bd_addr, auth_req, p_sec_req_act);
+  static tBTM_BLE_SEC_REQ_ACT return_value;
+  std::function<tBTM_BLE_SEC_REQ_ACT(const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req)> body{
+          [](const RawAddress& /* bd_addr */, tBTM_LE_AUTH_REQ /* auth_req */) {
+            return return_value;
+          }};
+  tBTM_BLE_SEC_REQ_ACT operator()(const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req) {
+    return body(bd_addr, auth_req);
   }
 };
 extern struct btm_ble_link_sec_check btm_ble_link_sec_check;
@@ -411,46 +414,6 @@ struct btm_ble_set_encryption {
   }
 };
 extern struct btm_ble_set_encryption btm_ble_set_encryption;
-
-// Name: btm_ble_set_keep_rfu_in_auth_req
-// Params: bool keep_rfu
-// Return: void
-struct btm_ble_set_keep_rfu_in_auth_req {
-  std::function<void(bool)> body{[](bool /* keep_rfu */) {}};
-  void operator()(bool keep_rfu) { body(keep_rfu); }
-};
-extern struct btm_ble_set_keep_rfu_in_auth_req btm_ble_set_keep_rfu_in_auth_req;
-
-// Name: btm_ble_set_no_disc_if_pair_fail
-// Params: bool disable_disc
-// Return: void
-struct btm_ble_set_no_disc_if_pair_fail {
-  std::function<void(bool)> body{[](bool /* disable_disc */) {}};
-  void operator()(bool disable_disc) { body(disable_disc); }
-};
-extern struct btm_ble_set_no_disc_if_pair_fail btm_ble_set_no_disc_if_pair_fail;
-
-// Name: btm_ble_set_test_local_sign_cntr_value
-// Params: bool enable, uint32_t test_local_sign_cntr
-// Return: void
-struct btm_ble_set_test_local_sign_cntr_value {
-  std::function<void(bool enable, uint32_t test_local_sign_cntr)> body{
-          [](bool /* enable */, uint32_t /* test_local_sign_cntr */) {}};
-  void operator()(bool enable, uint32_t test_local_sign_cntr) {
-    body(enable, test_local_sign_cntr);
-  }
-};
-extern struct btm_ble_set_test_local_sign_cntr_value btm_ble_set_test_local_sign_cntr_value;
-
-// Name: btm_ble_set_test_mac_value
-// Params: bool enable, uint8_t* p_test_mac_val
-// Return: void
-struct btm_ble_set_test_mac_value {
-  std::function<void(bool enable, uint8_t* p_test_mac_val)> body{
-          [](bool /* enable */, uint8_t* /* p_test_mac_val */) {}};
-  void operator()(bool enable, uint8_t* p_test_mac_val) { body(enable, p_test_mac_val); }
-};
-extern struct btm_ble_set_test_mac_value btm_ble_set_test_mac_value;
 
 // Name: btm_ble_start_encrypt
 // Params: const RawAddress& bda, bool use_stk, Octet16* p_stk
@@ -519,10 +482,10 @@ extern struct btm_get_local_div btm_get_local_div;
 // p_data Return: tBTM_STATUS
 struct btm_proc_smp_cback {
   static tBTM_STATUS return_value;
-  std::function<tBTM_STATUS(tSMP_EVT event, const RawAddress& bd_addr, const tSMP_EVT_DATA* p_data)>
-          body{[](tSMP_EVT /* event */, const RawAddress& /* bd_addr */,
-                  const tSMP_EVT_DATA* /* p_data */) { return return_value; }};
-  tBTM_STATUS operator()(tSMP_EVT event, const RawAddress& bd_addr, const tSMP_EVT_DATA* p_data) {
+  std::function<tBTM_STATUS(tSMP_EVT event, const RawAddress& bd_addr, tSMP_EVT_DATA* p_data)> body{
+          [](tSMP_EVT /* event */, const RawAddress& /* bd_addr */,
+             const tSMP_EVT_DATA* /* p_data */) { return return_value; }};
+  tBTM_STATUS operator()(tSMP_EVT event, const RawAddress& bd_addr, tSMP_EVT_DATA* p_data) {
     return body(event, bd_addr, p_data);
   }
 };
@@ -543,38 +506,8 @@ struct btm_sec_save_le_key {
 };
 extern struct btm_sec_save_le_key btm_sec_save_le_key;
 
-// Name: doNothing
-// Params: uint8_t* data, uint16_t len
-// Return: void
-struct doNothing {
-  std::function<void(uint8_t* data, uint16_t len)> body{
-          [](uint8_t* /* data */, uint16_t /* len */) {}};
-  void operator()(uint8_t* data, uint16_t len) { body(data, len); }
-};
-extern struct doNothing doNothing;
-
-// Name: read_phy_cb
-// Params: base::Callback<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status
-// Return: void
-struct read_phy_cb {
-  std::function<void(base::Callback<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status)> callback,
-                     uint8_t* data, uint16_t len)>
-          body{[](base::Callback<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status)>
-                  /* callback */,
-                  uint8_t* /* data */, uint16_t /* len */) {}};
-  void operator()(base::Callback<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status)> callback,
-                  uint8_t* data, uint16_t len) {
-    body(callback, data, len);
-  }
-};
-extern struct read_phy_cb read_phy_cb;
-
 }  // namespace stack_btm_ble
 }  // namespace mock
 }  // namespace test
-
-std::optional<tBLE_BD_ADDR> BTM_BleGetIdentityAddress(const RawAddress /* address */) {
-  return std::nullopt;
-}
 
 // END mockcify generation

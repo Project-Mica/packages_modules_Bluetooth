@@ -16,9 +16,10 @@
  *
  ******************************************************************************/
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+
 #include "adapter/bluetooth_test.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 namespace bttest {
 
@@ -73,7 +74,6 @@ protected:
   // Semaphores used to wait for specific callback execution. Each callback
   // has its own semaphore associated with it
   btsemaphore register_client_callback_sem_;
-  btsemaphore scan_result_callback_sem_;
   btsemaphore listen_callback_sem_;
 
   btsemaphore register_server_callback_sem_;

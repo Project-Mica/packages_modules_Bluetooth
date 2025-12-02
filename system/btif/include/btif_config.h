@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -26,8 +28,6 @@
 #include <vector>
 
 #include "osi/include/config.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
 
 static const char BTIF_CONFIG_MODULE[] = "btif_config_module";
 
@@ -47,6 +47,8 @@ bool btif_config_set_bin(const std::string& section, const std::string& key, con
 bool btif_config_remove(const std::string& section, const std::string& key);
 
 void btif_config_remove_device(const std::string& section);
+
+void btif_config_remove_device_with_key(const std::string& key);
 
 size_t btif_config_get_bin_length(const std::string& section, const std::string& key);
 

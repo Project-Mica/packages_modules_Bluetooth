@@ -157,7 +157,7 @@ TEST_F(StackHciTest, hci_error_code_text) {
           std::make_pair(HCI_ERR_PAIRING_WITH_UNIT_KEY_NOT_SUPPORTED,
                          "HCI_ERR_PAIRING_WITH_UNIT_KEY_NOT_SUPPORTED"),
           std::make_pair(HCI_ERR_DIFF_TRANSACTION_COLLISION, "HCI_ERR_DIFF_TRANSACTION_COLLISION"),
-          std::make_pair(HCI_ERR_INSUFFCIENT_SECURITY, "HCI_ERR_INSUFFCIENT_SECURITY"),
+          std::make_pair(HCI_ERR_INSUFFICIENT_SECURITY, "HCI_ERR_INSUFFICIENT_SECURITY"),
           std::make_pair(HCI_ERR_ROLE_SWITCH_PENDING, "HCI_ERR_ROLE_SWITCH_PENDING"),
           std::make_pair(HCI_ERR_ROLE_SWITCH_FAILED, "HCI_ERR_ROLE_SWITCH_FAILED"),
           std::make_pair(HCI_ERR_HOST_BUSY_PAIRING, "HCI_ERR_HOST_BUSY_PAIRING"),
@@ -172,7 +172,7 @@ TEST_F(StackHciTest, hci_error_code_text) {
   for (const auto& error : errors) {
     ASSERT_STREQ(error.second.c_str(), hci_error_code_text(error.first).c_str());
   }
-  auto unknown = base::StringPrintf("UNKNOWN[0x%02hx]", std::numeric_limits<std::uint8_t>::max());
+  auto unknown = std::format("UNKNOWN[0x{:02x}]", std::numeric_limits<std::uint8_t>::max());
   ASSERT_STREQ(unknown.c_str(),
                hci_error_code_text(
                        static_cast<tHCI_ERROR_CODE>(std::numeric_limits<std::uint8_t>::max()))

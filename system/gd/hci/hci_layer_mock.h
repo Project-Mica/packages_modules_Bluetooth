@@ -1,5 +1,5 @@
 /*
- * Copyright 2021 The Android Open Source Project
+ * Copyright (C) 2021 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,6 +40,10 @@ public:
               (std::unique_ptr<CommandBuilder>,
                common::ContextualOnceCallback<void(CommandStatusView)>),
               (override));
+  MOCK_METHOD(void, EnqueueCommand,
+              (std::unique_ptr<CommandBuilder>,
+               common::ContextualOnceCallback<void(CommandStatusOrCompleteView)>),
+              (override));
   MOCK_METHOD((common::BidiQueueEnd<AclBuilder, AclView>*), GetAclQueueEnd, (), (override));
   MOCK_METHOD((common::BidiQueueEnd<ScoBuilder, ScoView>*), GetScoQueueEnd, (), (override));
   MOCK_METHOD((common::BidiQueueEnd<IsoBuilder, IsoView>*), GetIsoQueueEnd, (), (override));
@@ -53,6 +57,9 @@ public:
               (VseSubeventCode, common::ContextualCallback<void(VendorSpecificEventView)>),
               (override));
   MOCK_METHOD((void), UnregisterVendorSpecificEventHandler, (VseSubeventCode), (override));
+  MOCK_METHOD((void), RegisterDefaultVendorSpecificEventHandler,
+              (common::ContextualCallback<void(VendorSpecificEventView)>), (override));
+  MOCK_METHOD((void), UnregisterDefaultVendorSpecificEventHandler, (), (override));
   MOCK_METHOD((SecurityInterface*), GetSecurityInterface,
               (common::ContextualCallback<void(EventView)> event_handler), (override));
 
@@ -84,8 +91,12 @@ public:
   MOCK_METHOD((LeAdvertisingInterface*), GetLeAdvertisingInterface,
               (common::ContextualCallback<void(LeMetaEventView)> event_handler), (override));
 
+  MOCK_METHOD((void), ReleaseLeAdvertisingInterface, (), (override));
+
   MOCK_METHOD((LeScanningInterface*), GetLeScanningInterface,
               (common::ContextualCallback<void(LeMetaEventView)> event_handler), (override));
+
+  MOCK_METHOD((void), ReleaseLeScanningInterface, (), (override));
 
   MOCK_METHOD((LeIsoInterface*), GetLeIsoInterface,
               (common::ContextualCallback<void(LeMetaEventView)> event_handler), (override));
@@ -93,12 +104,16 @@ public:
   MOCK_METHOD((DistanceMeasurementInterface*), GetDistanceMeasurementInterface,
               (common::ContextualCallback<void(LeMetaEventView)> event_handler), (override));
 
+  MOCK_METHOD((void), ReleaseDistanceMeasurementInterface, (), (override));
+
   MOCK_METHOD((std::unique_ptr<InquiryInterface>), GetInquiryInterface,
               (common::ContextualCallback<void(EventView)> event_handler), (override));
 
   MOCK_METHOD(void, RegisterForScoConnectionRequests,
               (common::ContextualCallback<void(Address, ClassOfDevice, ConnectionRequestLinkType)>
                        on_sco_connection_request));
+  MOCK_METHOD(void, SetLeAclDataConsumer,(LeAclDataConsumer*), (override));
+  MOCK_METHOD(void, SetClassicAclDataConsumer,(ClassicAclDataConsumer*), (override));
 };
 
 }  // namespace testing

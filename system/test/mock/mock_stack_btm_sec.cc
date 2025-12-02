@@ -22,13 +22,17 @@
 // Mock include file to share data between tests and mock
 #include "test/mock/mock_stack_btm_sec.h"
 
+#include <bluetooth/types/address.h>
+
 #include <cstdint>
 #include <string>
 
+#include "stack/btm/btm_sec.h"
+#include "stack/btm/btm_sec_utils.h"
+#include "stack/include/btm_ble_sec_api.h"
 #include "stack/include/btm_sec_api_types.h"
 #include "stack/include/btm_status.h"
 #include "test/common/mock_functions.h"
-#include "types/raw_address.h"
 
 // Original usings
 
@@ -44,26 +48,23 @@ struct BTM_ConfirmReqReply BTM_ConfirmReqReply;
 struct BTM_IsAuthenticated BTM_IsAuthenticated;
 struct BTM_IsEncrypted BTM_IsEncrypted;
 struct BTM_IsLinkKeyAuthed BTM_IsLinkKeyAuthed;
-struct BTM_IsLinkKeyKnown BTM_IsLinkKeyKnown;
+struct BTM_IsBonded BTM_IsBonded;
 struct BTM_PINCodeReply BTM_PINCodeReply;
 struct BTM_PasskeyReqReply BTM_PasskeyReqReply;
 struct BTM_PeerSupportsSecureConnections BTM_PeerSupportsSecureConnections;
 struct BTM_ReadLocalOobData BTM_ReadLocalOobData;
 struct BTM_RemoteOobDataReply BTM_RemoteOobDataReply;
-struct BTM_SecAddRmtNameNotifyCallback BTM_SecAddRmtNameNotifyCallback;
 struct BTM_SecBond BTM_SecBond;
 struct BTM_SecBondCancel BTM_SecBondCancel;
 struct BTM_SecClrService BTM_SecClrService;
 struct BTM_SecClrServiceByPsm BTM_SecClrServiceByPsm;
-struct BTM_SecDeleteRmtNameNotifyCallback BTM_SecDeleteRmtNameNotifyCallback;
 struct BTM_SecGetDeviceLinkKeyType BTM_SecGetDeviceLinkKeyType;
-struct BTM_SecIsSecurityPending BTM_SecIsSecurityPending;
+struct BTM_SecIsLeSecurityPending BTM_SecIsLeSecurityPending;
 struct BTM_SecRegister BTM_SecRegister;
 struct BTM_SetEncryption BTM_SetEncryption;
 struct BTM_SetPinType BTM_SetPinType;
 struct BTM_SetSecurityLevel BTM_SetSecurityLevel;
 struct BTM_update_version_info BTM_update_version_info;
-struct NotifyBondingCanceled NotifyBondingCanceled;
 struct btm_create_conn_cancel_complete btm_create_conn_cancel_complete;
 struct btm_get_dev_class btm_get_dev_class;
 struct btm_io_capabilities_req btm_io_capabilities_req;
@@ -74,7 +75,6 @@ struct btm_rem_oob_req btm_rem_oob_req;
 struct btm_sec_abort_access_req btm_sec_abort_access_req;
 struct btm_sec_auth_complete btm_sec_auth_complete;
 struct btm_sec_bond_by_transport btm_sec_bond_by_transport;
-struct btm_sec_check_pending_reqs btm_sec_check_pending_reqs;
 struct btm_sec_clear_ble_keys btm_sec_clear_ble_keys;
 struct btm_sec_conn_req btm_sec_conn_req;
 struct btm_sec_connected btm_sec_connected;
@@ -85,13 +85,12 @@ struct btm_sec_disconnect btm_sec_disconnect;
 struct btm_sec_disconnected btm_sec_disconnected;
 struct btm_sec_encrypt_change btm_sec_encrypt_change;
 struct btm_sec_encryption_change_evt btm_sec_encryption_change_evt;
-struct btm_sec_is_a_bonded_dev btm_sec_is_a_bonded_dev;
 struct btm_sec_l2cap_access_req btm_sec_l2cap_access_req;
 struct btm_sec_l2cap_access_req_by_requirement btm_sec_l2cap_access_req_by_requirement;
 struct btm_sec_link_key_notification btm_sec_link_key_notification;
 struct btm_sec_encryption_key_refresh_complete btm_sec_encryption_key_refresh_complete;
 struct btm_sec_link_key_request btm_sec_link_key_request;
-struct btm_sec_mx_access_request btm_sec_mx_access_request;
+struct btm_sec_service_access_request btm_sec_service_access_request;
 struct btm_sec_pin_code_request btm_sec_pin_code_request;
 struct btm_sec_rmt_host_support_feat_evt btm_sec_rmt_host_support_feat_evt;
 struct btm_sec_rmt_name_request_complete btm_sec_rmt_name_request_complete;
@@ -99,8 +98,6 @@ struct btm_sec_role_changed btm_sec_role_changed;
 struct btm_sec_set_peer_sec_caps btm_sec_set_peer_sec_caps;
 struct btm_sec_update_clock_offset btm_sec_update_clock_offset;
 struct btm_simple_pair_complete btm_simple_pair_complete;
-
-struct BTM_IsRemoteNameKnown BTM_IsRemoteNameKnown;
 
 }  // namespace stack_btm_sec
 }  // namespace mock
@@ -115,28 +112,23 @@ bool BTM_CanReadDiscoverableCharacteristics::return_value = false;
 bool BTM_IsAuthenticated::return_value = false;
 bool BTM_IsEncrypted::return_value = false;
 bool BTM_IsLinkKeyAuthed::return_value = false;
-bool BTM_IsLinkKeyKnown::return_value = false;
+bool BTM_IsBonded::return_value = false;
 bool BTM_PeerSupportsSecureConnections::return_value = false;
-bool BTM_SecAddRmtNameNotifyCallback::return_value = false;
 tBTM_STATUS BTM_SecBond::return_value = tBTM_STATUS::BTM_SUCCESS;
 tBTM_STATUS BTM_SecBondCancel::return_value = tBTM_STATUS::BTM_SUCCESS;
 uint8_t BTM_SecClrService::return_value = 0;
 uint8_t BTM_SecClrServiceByPsm::return_value = 0;
-bool BTM_SecDeleteRmtNameNotifyCallback::return_value = false;
 tBTM_LINK_KEY_TYPE BTM_SecGetDeviceLinkKeyType::return_value = 0;
-bool BTM_SecIsSecurityPending::return_value = false;
+bool BTM_SecIsLeSecurityPending::return_value = false;
 bool BTM_SecRegister::return_value = false;
 tBTM_STATUS BTM_SetEncryption::return_value = tBTM_STATUS::BTM_SUCCESS;
 bool BTM_SetSecurityLevel::return_value = false;
-const DEV_CLASS btm_get_dev_class::return_value = kDevClassEmpty;
+DEV_CLASS btm_get_dev_class::return_value = kDevClassEmpty;
 tBTM_STATUS btm_sec_bond_by_transport::return_value = tBTM_STATUS::BTM_SUCCESS;
 tBTM_STATUS btm_sec_disconnect::return_value = tBTM_STATUS::BTM_SUCCESS;
-bool btm_sec_is_a_bonded_dev::return_value = false;
 tBTM_STATUS btm_sec_l2cap_access_req::return_value = tBTM_STATUS::BTM_SUCCESS;
 tBTM_STATUS btm_sec_l2cap_access_req_by_requirement::return_value = tBTM_STATUS::BTM_SUCCESS;
-tBTM_STATUS btm_sec_mx_access_request::return_value = tBTM_STATUS::BTM_SUCCESS;
-
-bool BTM_IsRemoteNameKnown::return_value = false;
+tBTM_STATUS btm_sec_service_access_request::return_value = tBTM_STATUS::BTM_SUCCESS;
 
 }  // namespace stack_btm_sec
 }  // namespace mock
@@ -163,9 +155,9 @@ bool BTM_IsLinkKeyAuthed(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
   inc_func_call_count(__func__);
   return test::mock::stack_btm_sec::BTM_IsLinkKeyAuthed(bd_addr, transport);
 }
-bool BTM_IsLinkKeyKnown(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
+bool BTM_IsBonded(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
   inc_func_call_count(__func__);
-  return test::mock::stack_btm_sec::BTM_IsLinkKeyKnown(bd_addr, transport);
+  return test::mock::stack_btm_sec::BTM_IsBonded(bd_addr, transport);
 }
 void BTM_PINCodeReply(const RawAddress& bd_addr, tBTM_STATUS res, uint8_t pin_len, uint8_t* p_pin) {
   inc_func_call_count(__func__);
@@ -188,10 +180,6 @@ void BTM_RemoteOobDataReply(tBTM_STATUS res, const RawAddress& bd_addr, const Oc
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::BTM_RemoteOobDataReply(res, bd_addr, c, r);
 }
-bool BTM_SecAddRmtNameNotifyCallback(tBTM_RMT_NAME_CALLBACK* p_callback) {
-  inc_func_call_count(__func__);
-  return test::mock::stack_btm_sec::BTM_SecAddRmtNameNotifyCallback(p_callback);
-}
 tBTM_STATUS BTM_SecBond(const RawAddress& bd_addr, tBLE_ADDR_TYPE addr_type,
                         tBT_TRANSPORT transport, tBT_DEVICE_TYPE device_type) {
   inc_func_call_count(__func__);
@@ -209,17 +197,13 @@ uint8_t BTM_SecClrServiceByPsm(uint16_t psm) {
   inc_func_call_count(__func__);
   return test::mock::stack_btm_sec::BTM_SecClrServiceByPsm(psm);
 }
-bool BTM_SecDeleteRmtNameNotifyCallback(tBTM_RMT_NAME_CALLBACK* p_callback) {
-  inc_func_call_count(__func__);
-  return test::mock::stack_btm_sec::BTM_SecDeleteRmtNameNotifyCallback(p_callback);
-}
 tBTM_LINK_KEY_TYPE BTM_SecGetDeviceLinkKeyType(const RawAddress& bd_addr) {
   inc_func_call_count(__func__);
   return test::mock::stack_btm_sec::BTM_SecGetDeviceLinkKeyType(bd_addr);
 }
-bool BTM_SecIsSecurityPending(const RawAddress& bd_addr) {
+bool BTM_SecIsLeSecurityPending(const RawAddress& bd_addr) {
   inc_func_call_count(__func__);
-  return test::mock::stack_btm_sec::BTM_SecIsSecurityPending(bd_addr);
+  return test::mock::stack_btm_sec::BTM_SecIsLeSecurityPending(bd_addr);
 }
 bool BTM_SecRegister(const tBTM_APPL_INFO* p_cb_info) {
   inc_func_call_count(__func__);
@@ -248,15 +232,11 @@ void BTM_update_version_info(const RawAddress& bd_addr,
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::BTM_update_version_info(bd_addr, remote_version_info);
 }
-void NotifyBondingCanceled(tBTM_STATUS btm_status) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_sec::NotifyBondingCanceled(btm_status);
-}
 void btm_create_conn_cancel_complete(uint8_t status, const RawAddress bd_addr) {
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::btm_create_conn_cancel_complete(status, bd_addr);
 }
-const DEV_CLASS btm_get_dev_class(const RawAddress& bda) {
+DEV_CLASS btm_get_dev_class(const RawAddress& bda) {
   inc_func_call_count(__func__);
   return test::mock::stack_btm_sec::btm_get_dev_class(bda);
 }
@@ -293,10 +273,6 @@ tBTM_STATUS btm_sec_bond_by_transport(const RawAddress& bd_addr, tBLE_ADDR_TYPE 
   inc_func_call_count(__func__);
   return test::mock::stack_btm_sec::btm_sec_bond_by_transport(bd_addr, addr_type, transport);
 }
-void btm_sec_check_pending_reqs(void) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_sec::btm_sec_check_pending_reqs();
-}
 void btm_sec_clear_ble_keys(tBTM_SEC_DEV_REC* p_dev_rec) {
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::btm_sec_clear_ble_keys(p_dev_rec);
@@ -332,17 +308,16 @@ void btm_sec_disconnected(uint16_t handle, tHCI_REASON reason, std::string comme
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::btm_sec_disconnected(handle, reason, comment);
 }
-void btm_sec_encrypt_change(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable) {
+void btm_sec_encrypt_change(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable,
+                            uint8_t key_size, bool from_key_refresh) {
   inc_func_call_count(__func__);
-  test::mock::stack_btm_sec::btm_sec_encrypt_change(handle, status, encr_enable);
+  test::mock::stack_btm_sec::btm_sec_encrypt_change(handle, status, encr_enable, key_size,
+                                                    from_key_refresh);
 }
-void btm_sec_encryption_change_evt(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable) {
+void btm_sec_encryption_change_evt(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable,
+                                   uint8_t key_size) {
   inc_func_call_count(__func__);
-  test::mock::stack_btm_sec::btm_sec_encryption_change_evt(handle, status, encr_enable);
-}
-bool btm_sec_is_a_bonded_dev(const RawAddress& bda) {
-  inc_func_call_count(__func__);
-  return test::mock::stack_btm_sec::btm_sec_is_a_bonded_dev(bda);
+  test::mock::stack_btm_sec::btm_sec_encryption_change_evt(handle, status, encr_enable, key_size);
 }
 tBTM_STATUS btm_sec_l2cap_access_req(const RawAddress& bd_addr, uint16_t psm, bool is_originator,
                                      tBTM_SEC_CALLBACK* p_callback, void* p_ref_data) {
@@ -371,11 +346,11 @@ void btm_sec_link_key_request(const RawAddress bda) {
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::btm_sec_link_key_request(bda);
 }
-tBTM_STATUS btm_sec_mx_access_request(const RawAddress& bd_addr, bool is_originator,
-                                      uint16_t security_required, tBTM_SEC_CALLBACK* p_callback,
-                                      void* p_ref_data) {
+tBTM_STATUS btm_sec_service_access_request(const RawAddress& bd_addr, bool is_originator,
+                                           uint16_t security_required,
+                                           tBTM_SEC_CALLBACK* p_callback, void* p_ref_data) {
   inc_func_call_count(__func__);
-  return test::mock::stack_btm_sec::btm_sec_mx_access_request(
+  return test::mock::stack_btm_sec::btm_sec_service_access_request(
           bd_addr, is_originator, security_required, p_callback, p_ref_data);
 }
 void btm_sec_pin_code_request(const RawAddress bda) {
@@ -395,13 +370,13 @@ void btm_sec_role_changed(tHCI_STATUS hci_status, const RawAddress& bd_addr, tHC
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::btm_sec_role_changed(hci_status, bd_addr, new_role);
 }
-void btm_sec_set_peer_sec_caps(uint16_t hci_handle, bool ssp_supported, bool sc_supported,
-                               bool hci_role_switch_supported, bool br_edr_supported,
-                               bool le_supported) {
+void btm_sec_set_peer_sec_caps(uint16_t hci_handle, bool ssp_supported, bool host_sc_supported,
+                               bool controller_sc_supported, bool hci_role_switch_supported,
+                               bool br_edr_supported, bool le_supported) {
   inc_func_call_count(__func__);
-  test::mock::stack_btm_sec::btm_sec_set_peer_sec_caps(hci_handle, ssp_supported, sc_supported,
-                                                       hci_role_switch_supported, br_edr_supported,
-                                                       le_supported);
+  test::mock::stack_btm_sec::btm_sec_set_peer_sec_caps(
+          hci_handle, ssp_supported, host_sc_supported, controller_sc_supported,
+          hci_role_switch_supported, br_edr_supported, le_supported);
 }
 void btm_sec_update_clock_offset(uint16_t handle, uint16_t clock_offset) {
   inc_func_call_count(__func__);
@@ -410,14 +385,6 @@ void btm_sec_update_clock_offset(uint16_t handle, uint16_t clock_offset) {
 void btm_simple_pair_complete(const RawAddress bd_addr, uint8_t status) {
   inc_func_call_count(__func__);
   test::mock::stack_btm_sec::btm_simple_pair_complete(bd_addr, status);
-}
-bool BTM_IsRemoteNameKnown(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
-  inc_func_call_count(__func__);
-  return test::mock::stack_btm_sec::BTM_IsRemoteNameKnown(bd_addr, transport);
-}
-bool BTM_BleIsLinkKeyKnown(const RawAddress /* address */) {
-  inc_func_call_count(__func__);
-  return false;
 }
 // Mocked functions complete
 // END mockcify generation

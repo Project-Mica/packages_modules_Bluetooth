@@ -20,17 +20,31 @@
 
 #include <bluetooth/log.h>
 #include <com_android_bluetooth_flags.h>
+#include <stdio.h>
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <ostream>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "audio/asrc/asrc_resampler.h"
 #include "audio_hal_client.h"
 #include "audio_hal_interface/le_audio_software.h"
 #include "bta/le_audio/codec_manager.h"
+#include "common/message_loop_thread.h"
 #include "common/repeating_timer.h"
 #include "common/time_util.h"
-#include "gd/hal/link_clocker.h"
-#include "os/log.h"
+#include "hardware/bluetooth.h"
+#include "le_audio/broadcaster/broadcaster_types.h"
+#include "le_audio/le_audio_types.h"
 #include "osi/include/wakelock.h"
 #include "stack/include/main_thread.h"
 
@@ -64,18 +78,21 @@ public:
   void Stop() override;
   void ConfirmStreamingRequest() override;
   void CancelStreamingRequest() override;
+  void SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                        int32_t priority) override;
   void UpdateRemoteDelay(uint16_t remote_delay_ms) override;
-  void UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) override;
+  void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) override;
   std::optional<broadcaster::BroadcastConfiguration> GetBroadcastConfig(
           const std::vector<std::pair<types::LeAudioContextType, uint8_t>>& subgroup_quality,
           const std::optional<std::vector<::bluetooth::le_audio::types::acs_ac_record>>& pacs)
           const override;
-  std::optional<::bluetooth::le_audio::set_configurations::AudioSetConfiguration> GetUnicastConfig(
+  std::optional<::bluetooth::le_audio::types::AudioSetConfiguration> GetUnicastConfig(
           const CodecManager::UnicastConfigurationRequirements& requirements) const override;
   void UpdateBroadcastAudioConfigToHal(
           const ::bluetooth::le_audio::broadcast_offload_config& config) override;
   void SuspendedForReconfiguration() override;
   void ReconfigurationComplete() override;
+  void StreamSuspended() override;
 
   // Internal functionality
   SourceImpl(bool is_broadcaster)
@@ -120,7 +137,7 @@ bool SourceImpl::Acquire() {
           .on_metadata_update_ = std::bind(&SourceImpl::OnMetadataUpdateReq, this,
                                            std::placeholders::_1, std::placeholders::_2),
           .on_sink_metadata_update_ =
-                  [](const sink_metadata_v7_t& sink_metadata) {
+                  [](const sink_metadata_v7_t& /*sink_metadata*/) {
                     // TODO: update microphone configuration based on sink metadata
                     return true;
                   },
@@ -174,7 +191,7 @@ void SourceImpl::Release() {
   }
 }
 
-bool SourceImpl::OnResumeReq(bool start_media_task) {
+bool SourceImpl::OnResumeReq(bool /*start_media_task*/) {
   std::lock_guard<std::mutex> guard(audioSourceCallbacksMutex_);
   if (audioSourceCallbacks_ == nullptr) {
     log::error("audioSourceCallbacks_ not set");
@@ -213,19 +230,12 @@ void SourceImpl::SendAudioData() {
     sStats.media_read_last_underflow_us = bluetooth::common::time_get_os_boottime_us();
   }
 
-  if (com::android::bluetooth::flags::leaudio_hal_client_asrc()) {
-    auto asrc_buffers = asrc_->Run(data);
+  auto asrc_buffers = asrc_->Run(data);
 
-    std::lock_guard<std::mutex> guard(audioSourceCallbacksMutex_);
-    for (auto buffer : asrc_buffers) {
-      if (audioSourceCallbacks_ != nullptr) {
-        audioSourceCallbacks_->OnAudioDataReady(*buffer);
-      }
-    }
-  } else {
-    std::lock_guard<std::mutex> guard(audioSourceCallbacksMutex_);
+  std::lock_guard<std::mutex> guard(audioSourceCallbacksMutex_);
+  for (auto buffer : asrc_buffers) {
     if (audioSourceCallbacks_ != nullptr) {
-      audioSourceCallbacks_->OnAudioDataReady(data);
+      audioSourceCallbacks_->OnAudioDataReady(*buffer);
     }
   }
 }
@@ -233,7 +243,8 @@ void SourceImpl::SendAudioData() {
 bool SourceImpl::InitAudioSinkThread() {
   const std::string thread_name = is_broadcaster_ ? "bt_le_audio_broadcast_sink_worker_thread"
                                                   : "bt_le_audio_unicast_sink_worker_thread";
-  worker_thread_ = new bluetooth::common::MessageLoopThread(thread_name);
+  worker_thread_ = new bluetooth::common::MessageLoopThread(
+          thread_name, bluetooth::os::Thread::Priority::REAL_TIME);
 
   worker_thread_->StartUp();
   if (!worker_thread_->IsRunning()) {
@@ -252,33 +263,31 @@ bool SourceImpl::InitAudioSinkThread() {
 }
 
 void SourceImpl::StartAudioTicks() {
-  wakelock_acquire();
-  if (com::android::bluetooth::flags::leaudio_hal_client_asrc()) {
-    asrc_ = std::make_unique<bluetooth::audio::asrc::SourceAudioHalAsrc>(
-            worker_thread_, source_codec_config_.num_channels, source_codec_config_.sample_rate,
-            source_codec_config_.bits_per_sample, source_codec_config_.data_interval_us);
+  if (!com_android_bluetooth_flags_ref_counted_native_wakelock() || !audio_timer_.IsScheduled()) {
+    wakelock_acquire();
   }
+  asrc_ = std::make_unique<bluetooth::audio::asrc::SourceAudioHalAsrc>(
+          worker_thread_, source_codec_config_.num_channels, source_codec_config_.sample_rate,
+          source_codec_config_.bits_per_sample, source_codec_config_.data_interval_us);
   audio_timer_.SchedulePeriodic(
-          worker_thread_->GetWeakPtr(), FROM_HERE,
+          worker_thread_,
           base::BindRepeating(&SourceImpl::SendAudioData, weak_factory_.GetWeakPtr()),
           std::chrono::microseconds(source_codec_config_.data_interval_us));
 }
 
 void SourceImpl::StopAudioTicks() {
-  audio_timer_.CancelAndWait();
-  asrc_.reset(nullptr);
-  wakelock_release();
+  if (!com_android_bluetooth_flags_ref_counted_native_wakelock() || audio_timer_.IsScheduled()) {
+    audio_timer_.CancelAndWait();
+    asrc_.reset(nullptr);
+    wakelock_release();
+  }
 }
 
 bool SourceImpl::OnSuspendReq() {
   std::lock_guard<std::mutex> guard(audioSourceCallbacksMutex_);
   if (CodecManager::GetInstance()->GetCodecLocation() == types::CodecLocation::HOST) {
-    if (com::android::bluetooth::flags::run_ble_audio_ticks_in_worker_thread()) {
-      worker_thread_->DoInThread(
-              FROM_HERE, base::BindOnce(&SourceImpl::StopAudioTicks, weak_factory_.GetWeakPtr()));
-    } else {
-      StopAudioTicks();
-    }
+    worker_thread_->DoInThread(
+            base::BindOnce(&SourceImpl::StopAudioTicks, weak_factory_.GetWeakPtr()));
   }
 
   if (audioSourceCallbacks_ == nullptr) {
@@ -305,8 +314,11 @@ bool SourceImpl::OnMetadataUpdateReq(const source_metadata_v7_t& source_metadata
     return false;
   }
 
-  std::vector<struct playback_track_metadata_v7> metadata(
-          source_metadata.tracks, source_metadata.tracks + source_metadata.track_count);
+  std::vector<struct playback_track_metadata_v7> metadata;
+  if (source_metadata.tracks != nullptr) {
+    metadata = std::vector<struct playback_track_metadata_v7>(
+            source_metadata.tracks, source_metadata.tracks + source_metadata.track_count);
+  }
 
   bt_status_t status = do_in_main_thread(base::BindOnce(
           &LeAudioSourceAudioHalClient::Callbacks::OnAudioMetadataUpdate,
@@ -372,12 +384,8 @@ void SourceImpl::Stop() {
   le_audio_sink_hal_state_ = HAL_STOPPED;
 
   if (CodecManager::GetInstance()->GetCodecLocation() == types::CodecLocation::HOST) {
-    if (com::android::bluetooth::flags::run_ble_audio_ticks_in_worker_thread()) {
-      worker_thread_->DoInThread(
-              FROM_HERE, base::BindOnce(&SourceImpl::StopAudioTicks, weak_factory_.GetWeakPtr()));
-    } else {
-      StopAudioTicks();
-    }
+    worker_thread_->DoInThread(
+            base::BindOnce(&SourceImpl::StopAudioTicks, weak_factory_.GetWeakPtr()));
   }
 
   std::lock_guard<std::mutex> guard(audioSourceCallbacksMutex_);
@@ -391,21 +399,14 @@ void SourceImpl::ConfirmStreamingRequest() {
   }
 
   log::info("");
-  if (com::android::bluetooth::flags::leaudio_start_stream_race_fix()) {
-    halSinkInterface_->ConfirmStreamingRequestV2();
-  } else {
-    halSinkInterface_->ConfirmStreamingRequest();
-  }
+  halSinkInterface_->ConfirmStreamingRequest();
+
   if (CodecManager::GetInstance()->GetCodecLocation() != types::CodecLocation::HOST) {
     return;
   }
 
-  if (com::android::bluetooth::flags::run_ble_audio_ticks_in_worker_thread()) {
-    worker_thread_->DoInThread(
-            FROM_HERE, base::BindOnce(&SourceImpl::StartAudioTicks, weak_factory_.GetWeakPtr()));
-  } else {
-    StartAudioTicks();
-  }
+  worker_thread_->DoInThread(
+          base::BindOnce(&SourceImpl::StartAudioTicks, weak_factory_.GetWeakPtr()));
 }
 
 void SourceImpl::SuspendedForReconfiguration() {
@@ -428,6 +429,16 @@ void SourceImpl::ReconfigurationComplete() {
   halSinkInterface_->ReconfigurationComplete();
 }
 
+void SourceImpl::StreamSuspended() {
+  if ((halSinkInterface_ == nullptr) || (le_audio_sink_hal_state_ != HAL_STARTED)) {
+    log::error("Audio HAL Audio sink was not started!");
+    return;
+  }
+
+  log::info("");
+  halSinkInterface_->StreamSuspended();
+}
+
 void SourceImpl::CancelStreamingRequest() {
   if ((halSinkInterface_ == nullptr) || (le_audio_sink_hal_state_ != HAL_STARTED)) {
     log::error("Audio HAL Audio sink was not started!");
@@ -435,11 +446,18 @@ void SourceImpl::CancelStreamingRequest() {
   }
 
   log::info("");
-  if (com::android::bluetooth::flags::leaudio_start_stream_race_fix()) {
-    halSinkInterface_->CancelStreamingRequestV2();
-  } else {
-    halSinkInterface_->CancelStreamingRequest();
+  halSinkInterface_->CancelStreamingRequest();
+}
+
+void SourceImpl::SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                                  int32_t priority) {
+  if ((halSinkInterface_ == nullptr) || (le_audio_sink_hal_state_ != HAL_STARTED)) {
+    log::error("Audio HAL Audio sink was not started!");
+    return;
   }
+
+  log::info("");
+  halSinkInterface_->SetCodecPriority(codecId, priority);
 }
 
 void SourceImpl::UpdateRemoteDelay(uint16_t remote_delay_ms) {
@@ -452,7 +470,7 @@ void SourceImpl::UpdateRemoteDelay(uint16_t remote_delay_ms) {
   halSinkInterface_->SetRemoteDelay(remote_delay_ms);
 }
 
-void SourceImpl::UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) {
+void SourceImpl::UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) {
   if ((halSinkInterface_ == nullptr) || (le_audio_sink_hal_state_ != HAL_STARTED)) {
     log::error("Audio HAL Audio sink was not started!");
     return;
@@ -474,8 +492,7 @@ std::optional<broadcaster::BroadcastConfiguration> SourceImpl::GetBroadcastConfi
   return halSinkInterface_->GetBroadcastConfig(subgroup_quality, pacs);
 }
 
-std::optional<::bluetooth::le_audio::set_configurations::AudioSetConfiguration>
-SourceImpl::GetUnicastConfig(
+std::optional<::bluetooth::le_audio::types::AudioSetConfiguration> SourceImpl::GetUnicastConfig(
         const CodecManager::UnicastConfigurationRequirements& requirements) const {
   if (halSinkInterface_ == nullptr) {
     log::error("Audio HAL Audio sink is null!");
@@ -513,7 +530,7 @@ std::unique_ptr<LeAudioSourceAudioHalClient> LeAudioSourceAudioHalClient::Acquir
 std::unique_ptr<LeAudioSourceAudioHalClient> LeAudioSourceAudioHalClient::AcquireBroadcast() {
   std::unique_ptr<SourceImpl> impl(new SourceImpl(true));
   if (!impl->Acquire()) {
-    log::error("Could not acquire Broadcast Source on LE Audio HAL enpoint");
+    log::error("Could not acquire Broadcast Source on LE Audio HAL endpoint");
     impl.reset();
     return nullptr;
   }
@@ -532,7 +549,7 @@ void LeAudioSourceAudioHalClient::DebugDump(int fd) {
          << sStats.media_read_total_underflow_bytes
          << "\n    Last update time ago in ms (underflow)                  : "
          << (sStats.media_read_last_underflow_us > 0
-                     ? (unsigned long long)(now_us - sStats.media_read_last_underflow_us) / 1000
+                     ? (now_us - sStats.media_read_last_underflow_us) / 1000
                      : 0)
          << std::endl;
   dprintf(fd, "%s", stream.str().c_str());

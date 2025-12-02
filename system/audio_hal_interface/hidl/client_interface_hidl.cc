@@ -163,7 +163,6 @@ public:
     if (bluetooth_audio_clientif_ != nullptr && message_loop_ != nullptr) {
       // restart the session on the correct thread
       message_loop_->DoInThread(
-              FROM_HERE,
               base::BindOnce(&BluetoothAudioClientInterface::RenewAudioProviderAndSession,
                              base::Unretained(bluetooth_audio_clientif_)));
     } else {
@@ -314,7 +313,7 @@ void BluetoothAudioClientInterface::FetchAudioProvider() {
   }
 
   log::info("IBluetoothAudioProvidersFactory::openProvider() returned {}{}",
-            fmt::ptr(provider_.get()), (provider_->isRemote() ? " (remote)" : " (local)"));
+            std::format_ptr(provider_.get()), (provider_->isRemote() ? " (remote)" : " (local)"));
 }
 
 void BluetoothAudioClientInterface::FetchAudioProvider_2_1() {
@@ -376,7 +375,8 @@ void BluetoothAudioClientInterface::FetchAudioProvider_2_1() {
   }
 
   log::info("IBluetoothAudioProvidersFactory::openProvider() returned {}{}",
-            fmt::ptr(provider_2_1_.get()), (provider_2_1_->isRemote() ? " (remote)" : " (local)"));
+            std::format_ptr(provider_2_1_.get()),
+            (provider_2_1_->isRemote() ? " (remote)" : " (local)"));
 }
 
 BluetoothAudioSinkClientInterface::BluetoothAudioSinkClientInterface(
@@ -692,9 +692,9 @@ void BluetoothAudioClientInterface::FlushAudioData() {
     return;
   }
 
-  uint8_t p_buf[size];
+  std::vector<uint8_t> p_buf(size);
 
-  if (mDataMQ->read(p_buf, size) != size) {
+  if (mDataMQ->read(p_buf.data(), size) != size) {
     log::warn("failed to flush data queue!");
   }
 }

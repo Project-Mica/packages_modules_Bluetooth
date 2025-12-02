@@ -17,8 +17,11 @@
 #include "main/shim/acl.h"
 
 #include <base/location.h>
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/bluetooth_event.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <com_android_bluetooth_flags.h>
 #include <time.h>
 
 #include <chrono>
@@ -36,12 +39,10 @@
 #include <vector>
 
 #include "common/bind.h"
-#include "common/init_flags.h"
-#include "common/interfaces/ILoggable.h"
 #include "common/strings.h"
 #include "common/sync_map_count.h"
-#include "hci/acl_manager.h"
 #include "hci/acl_manager/acl_connection.h"
+#include "hci/acl_manager/acl_manager_le.h"
 #include "hci/acl_manager/classic_acl_connection.h"
 #include "hci/acl_manager/connection_management_callbacks.h"
 #include "hci/acl_manager/le_acl_connection.h"
@@ -49,30 +50,29 @@
 #include "hci/address.h"
 #include "hci/address_with_type.h"
 #include "hci/class_of_device.h"
-#include "hci/controller_interface.h"
+#include "hci/controller.h"
 #include "internal_include/bt_target.h"
 #include "main/shim/dumpsys.h"
 #include "main/shim/entry.h"
 #include "main/shim/helpers.h"
 #include "main/shim/stack.h"
-#include "metrics/bluetooth_event.h"
 #include "os/handler.h"
+#include "os/wakelock_manager.h"
+#include "osi/include/alarm.h"
 #include "osi/include/allocator.h"
+#include "osi/include/properties.h"
 #include "stack/acl/acl.h"
 #include "stack/btm/btm_int_types.h"
-#include "stack/btm/btm_sec_cb.h"
+#include "stack/btm/internal/btm_api.h"
+#include "stack/connection_manager/connection_manager.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/btm_log_history.h"
-#include "stack/include/l2cap_module.h"
 #include "stack/include/main_thread.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
-
-extern tBTM_CB btm_cb;
 
 using namespace bluetooth;
+using ::bluetooth::os::WakelockManager;
 
-class ConnectAddressWithType : public bluetooth::common::IRedactableLoggable {
+class ConnectAddressWithType {
 public:
   explicit ConnectAddressWithType(hci::AddressWithType address_with_type)
       : address_(address_with_type.GetAddress()),
@@ -85,8 +85,7 @@ public:
     return ss.str();
   }
 
-  std::string ToStringForLogging() const override { return ToString(); }
-  std::string ToRedactedStringForLogging() const override {
+  std::string ToRedactedStringForLogging() const {
     std::stringstream ss;
     ss << address_.ToRedactedStringForLogging() << "[" << FilterAcceptListAddressTypeText(type_)
        << "]";
@@ -118,18 +117,63 @@ struct hash<ConnectAddressWithType> {
 };
 }  // namespace std
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<ConnectAddressWithType> : formatter<std::string> {
   template <class Context>
   typename Context::iterator format(const ConnectAddressWithType& address, Context& ctx) const {
     std::string repr = address.ToRedactedStringForLogging();
-    return fmt::formatter<std::string>::format(repr, ctx);
+    return std::formatter<std::string>::format(repr, ctx);
   }
 };
-}  // namespace fmt
+}  // namespace std
 
 namespace {
+
+static void wakelock_release_cb(void*) {
+  log::debug("Wakelock released on timeout");
+  WakelockManager::Get().Release();
+}
+
+struct timed_wakelock {
+  timed_wakelock() { timer_ = alarm_new("bluetooth_wakelock_timer"); }
+  ~timed_wakelock() {
+    if (alarm_is_scheduled(timer_)) {
+      log::debug("Wakelock released");
+      WakelockManager::Get().Release();
+    }
+    alarm_free(timer_);
+  }
+
+  // Acquire wakelock for a fixed time.
+  // Acquiring again resets the timer. Wakelock is released after the time.
+  void acquire(uint64_t timeout_ms) {
+    // Ignore request if timeout is 0.
+    if (timeout_ms == 0) {
+      return;
+    }
+    if (!alarm_is_scheduled(timer_)) {
+      log::debug("Wakelock acquired");
+      WakelockManager::Get().Acquire();
+    } else {
+      alarm_cancel(timer_);
+    }
+    log::debug("Alarm set for {} ms", timeout_ms);
+    alarm_set_on_mloop(timer_, timeout_ms, wakelock_release_cb, nullptr);
+  }
+
+  // Cancel timer and release wakelock.
+  void release() {
+    if (alarm_is_scheduled(timer_)) {
+      log::debug("Wakelock released early. Time left: {} ms", alarm_get_remaining_ms(timer_));
+      alarm_cancel(timer_);
+      WakelockManager::Get().Release();
+    }
+  }
+
+private:
+  alarm_t* timer_ = nullptr;  // wakelock state is given by alarm_is_scheduled
+};  // timed_wakelock
 
 constexpr uint32_t kRunicBjarkan = 0x0016D2;
 constexpr uint32_t kRunicHagall = 0x0016BC;
@@ -141,6 +185,7 @@ using CreationTime = std::chrono::time_point<std::chrono::system_clock>;
 using TeardownTime = std::chrono::time_point<std::chrono::system_clock>;
 
 constexpr char kBtmLogTag[] = "ACL";
+constexpr char kWakelockTimeoutMsSysprop[] = "bluetooth.core.acl.wakelock_timeout";
 
 using SendDataUpwards = void (*const)(BT_HDR*);
 using OnDisconnect = std::function<void(HciHandle, hci::ErrorCode reason)>;
@@ -153,99 +198,8 @@ std::string EpochMillisToString(long long time_ms) {
   struct tm tm;
   localtime_r(&time_sec, &tm);
   std::string s = common::StringFormatTime(kConnectionDescriptorTimeFormat, tm);
-  return base::StringPrintf("%s.%03u", s.c_str(),
-                            static_cast<unsigned int>(time_ms % MillisPerSecond));
+  return std::format("{}.{:03}", s, time_ms % MillisPerSecond);
 }
-
-inline bool IsRpa(const hci::AddressWithType address_with_type) {
-  return address_with_type.GetAddressType() == hci::AddressType::RANDOM_DEVICE_ADDRESS &&
-         ((address_with_type.GetAddress().address.data()[5] & 0xc0) == 0x40);
-}
-
-class ShadowAcceptlist {
-public:
-  explicit ShadowAcceptlist(uint8_t max_acceptlist_size)
-      : max_acceptlist_size_(max_acceptlist_size) {}
-
-  bool Add(const hci::AddressWithType& address_with_type) {
-    if (acceptlist_set_.size() == max_acceptlist_size_) {
-      log::error("Acceptlist is full size:{}", acceptlist_set_.size());
-      return false;
-    }
-    if (!acceptlist_set_.insert(ConnectAddressWithType(address_with_type)).second) {
-      log::warn("Attempted to add duplicate le address to acceptlist:{}", address_with_type);
-    }
-    return true;
-  }
-
-  bool Remove(const hci::AddressWithType& address_with_type) {
-    auto iter = acceptlist_set_.find(ConnectAddressWithType(address_with_type));
-    if (iter == acceptlist_set_.end()) {
-      log::warn("Unknown device being removed from acceptlist:{}", address_with_type);
-      return false;
-    }
-    acceptlist_set_.erase(ConnectAddressWithType(*iter));
-    return true;
-  }
-
-  std::unordered_set<ConnectAddressWithType> GetCopy() const { return acceptlist_set_; }
-
-  bool IsFull() const {
-    return acceptlist_set_.size() == static_cast<size_t>(max_acceptlist_size_);
-  }
-
-  void Clear() { acceptlist_set_.clear(); }
-
-  uint8_t GetMaxSize() const { return max_acceptlist_size_; }
-
-private:
-  uint8_t max_acceptlist_size_{0};
-  std::unordered_set<ConnectAddressWithType> acceptlist_set_;
-};
-
-class ShadowAddressResolutionList {
-public:
-  explicit ShadowAddressResolutionList(uint8_t max_address_resolution_size)
-      : max_address_resolution_size_(max_address_resolution_size) {}
-
-  bool Add(const hci::AddressWithType& address_with_type) {
-    if (address_resolution_set_.size() == max_address_resolution_size_) {
-      log::error("Address Resolution is full size:{}", address_resolution_set_.size());
-      return false;
-    }
-    if (!address_resolution_set_.insert(address_with_type).second) {
-      log::warn("Attempted to add duplicate le address to address_resolution:{}",
-                address_with_type);
-    }
-    return true;
-  }
-
-  bool Remove(const hci::AddressWithType& address_with_type) {
-    auto iter = address_resolution_set_.find(address_with_type);
-    if (iter == address_resolution_set_.end()) {
-      log::warn("Unknown device being removed from address_resolution:{}", address_with_type);
-      return false;
-    }
-    address_resolution_set_.erase(iter);
-    return true;
-  }
-
-  std::unordered_set<hci::AddressWithType> GetCopy() const { return address_resolution_set_; }
-
-  bool IsFull() const {
-    return address_resolution_set_.size() == static_cast<size_t>(max_address_resolution_size_);
-  }
-
-  size_t Size() const { return address_resolution_set_.size(); }
-
-  void Clear() { address_resolution_set_.clear(); }
-
-  uint8_t GetMaxSize() const { return max_address_resolution_size_; }
-
-private:
-  uint8_t max_address_resolution_size_{0};
-  std::unordered_set<hci::AddressWithType> address_resolution_set_;
-};
 
 struct ConnectionDescriptor {
   CreationTime creation_time_;
@@ -263,17 +217,15 @@ struct ConnectionDescriptor {
   virtual std::string GetPrivateRemoteAddress() const = 0;
   virtual ~ConnectionDescriptor() {}
   std::string ToString() const {
-    return base::StringPrintf(
-            "peer:%s handle:0x%04x is_locally_initiated:%s"
-            " creation_time:%s teardown_time:%s disconnect_reason:%s",
-            GetPrivateRemoteAddress().c_str(), handle_, is_locally_initiated_ ? "true" : "false",
+    return std::format(
+            "peer:{} handle:0x{:04x} is_locally_initiated:{} creation_time:{} teardown_time:{} "
+            "disconnect_reason:{}",
+            GetPrivateRemoteAddress(), handle_, is_locally_initiated_,
             common::StringFormatTimeWithMilliseconds(kConnectionDescriptorTimeFormat,
-                                                     creation_time_)
-                    .c_str(),
+                                                     creation_time_),
             common::StringFormatTimeWithMilliseconds(kConnectionDescriptorTimeFormat,
-                                                     teardown_time_)
-                    .c_str(),
-            hci::ErrorCodeText(disconnect_reason_).c_str());
+                                                     teardown_time_),
+            hci::ErrorCodeText(disconnect_reason_));
   }
 };
 
@@ -286,7 +238,7 @@ struct ClassicConnectionDescriptor : public ConnectionDescriptor {
                              disconnect_reason),
         remote_address_(remote_address) {}
   virtual std::string GetPrivateRemoteAddress() const {
-    return ADDRESS_TO_LOGGABLE_CSTR(remote_address_);
+    return remote_address_.ToRedactedStringForLogging();
   }
 };
 
@@ -299,7 +251,7 @@ struct LeConnectionDescriptor : public ConnectionDescriptor {
                              disconnect_reason),
         remote_address_with_type_(remote_address_with_type) {}
   std::string GetPrivateRemoteAddress() const {
-    return ADDRESS_TO_LOGGABLE_CSTR(remote_address_with_type_);
+    return remote_address_with_type_.ToRedactedStringForLogging();
   }
 };
 
@@ -332,7 +284,7 @@ constexpr size_t kConnectionHistorySize = 40;
 inline uint8_t LowByte(uint16_t val) { return val & 0xff; }
 inline uint8_t HighByte(uint16_t val) { return val >> 8; }
 
-void ValidateAclInterface(const shim::legacy::acl_interface_t& acl_interface) {
+void ValidateAclInterface(const shim::acl_interface_t& acl_interface) {
   log::assert_that(acl_interface.on_send_data_upwards != nullptr,
                    "Must provide to receive data on acl links");
   log::assert_that(acl_interface.on_packets_completed != nullptr,
@@ -493,7 +445,7 @@ class ClassicShimAclConnection : public ShimAclConnection,
                                  public hci::acl_manager::ConnectionManagementCallbacks {
 public:
   ClassicShimAclConnection(SendDataUpwards send_data_upwards, OnDisconnect on_disconnect,
-                           const shim::legacy::acl_classic_link_interface_t& interface,
+                           const shim::acl_classic_link_interface_t& interface,
                            os::Handler* handler,
                            std::unique_ptr<hci::acl_manager::ClassicAclConnection> connection,
                            CreationTime creation_time)
@@ -607,10 +559,9 @@ public:
   void OnRoleChange(hci::ErrorCode hci_status, hci::Role new_role) override {
     TRY_POSTING_ON_MAIN(interface_.on_role_change, ToLegacyHciErrorCode(hci_status),
                         ToRawAddress(connection_->GetAddress()), ToLegacyRole(new_role));
-    BTM_LogHistory(
-            kBtmLogTag, ToRawAddress(connection_->GetAddress()), "Role change",
-            base::StringPrintf("classic New_role:%s status:%s", hci::RoleText(new_role).c_str(),
-                               hci::ErrorCodeText(hci_status).c_str()));
+    BTM_LogHistory(kBtmLogTag, ToRawAddress(connection_->GetAddress()), "Role change",
+                   std::format("classic New_role:{} status:{}", hci::RoleText(new_role),
+                               hci::ErrorCodeText(hci_status)));
   }
 
   void OnDisconnection(hci::ErrorCode reason) override {
@@ -693,7 +644,7 @@ public:
 
 private:
   OnDisconnect on_disconnect_;
-  const shim::legacy::acl_classic_link_interface_t interface_;
+  const shim::acl_classic_link_interface_t interface_;
   std::unique_ptr<hci::acl_manager::ClassicAclConnection> connection_;
 };
 
@@ -701,7 +652,7 @@ class LeShimAclConnection : public ShimAclConnection,
                             public hci::acl_manager::LeConnectionManagementCallbacks {
 public:
   LeShimAclConnection(SendDataUpwards send_data_upwards, OnDisconnect on_disconnect,
-                      const shim::legacy::acl_le_link_interface_t& interface, os::Handler* handler,
+                      const shim::acl_le_link_interface_t& interface, os::Handler* handler,
                       std::unique_ptr<hci::acl_manager::LeAclConnection> connection,
                       std::chrono::time_point<std::chrono::system_clock> creation_time)
       : ShimAclConnection(connection->GetHandle(), send_data_upwards, handler,
@@ -812,14 +763,12 @@ public:
 
 private:
   OnDisconnect on_disconnect_;
-  const shim::legacy::acl_le_link_interface_t interface_;
+  const shim::acl_le_link_interface_t interface_;
   std::unique_ptr<hci::acl_manager::LeAclConnection> connection_;
 };
 
-struct shim::legacy::Acl::impl {
-  impl(uint8_t max_acceptlist_size, uint8_t max_address_resolution_size)
-      : shadow_acceptlist_(ShadowAcceptlist(max_acceptlist_size)),
-        shadow_address_resolution_list_(ShadowAddressResolutionList(max_address_resolution_size)) {}
+struct shim::Acl::impl {
+  impl() {}
 
   std::map<HciHandle, std::unique_ptr<ClassicShimAclConnection>> handle_to_classic_connection_map_;
   std::map<HciHandle, std::unique_ptr<LeShimAclConnection>> handle_to_le_connection_map_;
@@ -830,8 +779,8 @@ struct shim::legacy::Acl::impl {
   FixedQueue<std::unique_ptr<ConnectionDescriptor>> connection_history_ =
           FixedQueue<std::unique_ptr<ConnectionDescriptor>>(kConnectionHistorySize);
 
-  ShadowAcceptlist shadow_acceptlist_;
-  ShadowAddressResolutionList shadow_address_resolution_list_;
+  struct timed_wakelock wakeup_wakelock_;
+  bool system_suspend_ = false;
 
   bool IsClassicAcl(HciHandle handle) {
     return handle_to_classic_connection_map_.find(handle) !=
@@ -868,6 +817,7 @@ struct shim::legacy::Acl::impl {
       disconnect_handles.push_back(connection.first);
     }
 
+#ifndef TARGET_FLOSS
     // Since this is a suspend disconnect, we immediately also call
     // |OnClassicSuspendInitiatedDisconnect| without waiting for it to happen.
     // We want the stack to clean up ahead of the link layer (since we will mask
@@ -876,11 +826,11 @@ struct shim::legacy::Acl::impl {
     for (auto& handle : disconnect_handles) {
       auto found = handle_to_classic_connection_map_.find(handle);
       if (found != handle_to_classic_connection_map_.end()) {
-        GetAclManager()->OnClassicSuspendInitiatedDisconnect(
+        GetAclManagerClassic()->OnClassicSuspendInitiatedDisconnect(
                 found->first, hci::ErrorCode::CONNECTION_TERMINATED_BY_LOCAL_HOST);
       }
     }
-
+#endif
     promise.set_value();
   }
 
@@ -901,6 +851,7 @@ struct shim::legacy::Acl::impl {
       disconnect_handles.push_back(connection.first);
     }
 
+#ifndef TARGET_FLOSS
     // Since this is a suspend disconnect, we immediately also call
     // |OnLeSuspendInitiatedDisconnect| without waiting for it to happen. We
     // want the stack to clean up ahead of the link layer (since we will mask
@@ -909,10 +860,11 @@ struct shim::legacy::Acl::impl {
     for (auto& handle : disconnect_handles) {
       auto found = handle_to_le_connection_map_.find(handle);
       if (found != handle_to_le_connection_map_.end()) {
-        GetAclManager()->OnLeSuspendInitiatedDisconnect(
+        GetAclManagerLe()->OnLeSuspendInitiatedDisconnect(
                 found->first, hci::ErrorCode::CONNECTION_TERMINATED_BY_LOCAL_HOST);
       }
     }
+#endif
     promise.set_value();
   }
 
@@ -969,11 +921,6 @@ struct shim::legacy::Acl::impl {
             maximum_latency, minimum_remote_timeout, minimum_local_timeout);
   }
 
-  void LeSetDefaultSubrate(uint16_t subrate_min, uint16_t subrate_max, uint16_t max_latency,
-                           uint16_t cont_num, uint16_t sup_tout) {
-    GetAclManager()->LeSetDefaultSubrate(subrate_min, subrate_max, max_latency, cont_num, sup_tout);
-  }
-
   void LeSubrateRequest(HciHandle handle, uint16_t subrate_min, uint16_t subrate_max,
                         uint16_t max_latency, uint16_t cont_num, uint16_t sup_tout) {
     if (IsLeAcl(handle)) {
@@ -989,39 +936,41 @@ struct shim::legacy::Acl::impl {
     handle_to_classic_connection_map_[handle]->SetConnectionEncryption(enable);
   }
 
-  void disconnect_classic(uint16_t handle, tHCI_STATUS reason, std::string comment) {
+  void disconnect_classic(uint16_t handle, tHCI_STATUS reason, const std::string& comment) {
     auto connection = handle_to_classic_connection_map_.find(handle);
     if (connection != handle_to_classic_connection_map_.end()) {
       auto remote_address = connection->second->GetRemoteAddress();
       connection->second->InitiateDisconnect(ToDisconnectReasonFromLegacy(reason));
       log::debug("Disconnection initiated classic remote:{} handle:{}", remote_address, handle);
-      BTM_LogHistory(kBtmLogTag, ToRawAddress(remote_address), "Disconnection initiated",
-                     base::StringPrintf("classic reason:%s comment:%s",
-                                        hci_status_code_text(reason).c_str(), comment.c_str()));
+      BTM_LogHistory(
+              kBtmLogTag, ToRawAddress(remote_address), "Disconnection initiated",
+              std::format("classic reason:{} comment:{}", hci_status_code_text(reason), comment));
       classic_acl_disconnect_reason_.Put(comment);
     } else {
       log::warn("Unable to disconnect unknown classic connection handle:0x{:04x}", handle);
     }
   }
 
-  void disconnect_le(uint16_t handle, tHCI_STATUS reason, std::string comment) {
+  void disconnect_le(uint16_t handle, tHCI_STATUS reason, const std::string& comment) {
     auto connection = handle_to_le_connection_map_.find(handle);
-    if (connection != handle_to_le_connection_map_.end()) {
-      auto remote_address_with_type = connection->second->GetRemoteAddressWithType();
-      if (!common::init_flags::use_unified_connection_manager_is_enabled()) {
-        GetAclManager()->RemoveFromBackgroundList(remote_address_with_type);
-      }
-      connection->second->InitiateDisconnect(ToDisconnectReasonFromLegacy(reason));
-      log::debug("Disconnection initiated le remote:{} handle:{}", remote_address_with_type,
-                 handle);
-      BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(remote_address_with_type),
-                     "Disconnection initiated",
-                     base::StringPrintf("Le reason:%s comment:%s",
-                                        hci_status_code_text(reason).c_str(), comment.c_str()));
-      le_acl_disconnect_reason_.Put(comment);
-    } else {
+    if (connection == handle_to_le_connection_map_.end()) {
       log::warn("Unable to disconnect unknown le connection handle:0x{:04x}", handle);
+      return;
     }
+
+    auto remote_address_with_type = connection->second->GetRemoteAddressWithType();
+    if (com_android_bluetooth_flags_disconnect_acl_on_gatt_timeout() ||
+        !com_android_bluetooth_flags_remove_device_with_connection_manager()) {
+      GetAclManagerLe()->RemoveFromBackgroundList(remote_address_with_type);
+    } else {
+      connection_manager::remove_unconditional(ToRawAddress(remote_address_with_type.GetAddress()));
+    }
+    connection->second->InitiateDisconnect(ToDisconnectReasonFromLegacy(reason));
+    log::debug("Disconnection initiated le remote:{} handle:{}", remote_address_with_type, handle);
+    BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(remote_address_with_type),
+                   "Disconnection initiated",
+                   std::format("Le reason:{} comment:{}", hci_status_code_text(reason), comment));
+    le_acl_disconnect_reason_.Put(comment);
   }
 
   void update_connection_parameters(uint16_t handle, uint16_t conn_int_min, uint16_t conn_int_max,
@@ -1036,76 +985,92 @@ struct shim::legacy::Acl::impl {
                                                    conn_timeout, min_ce_len, max_ce_len);
   }
 
-  void accept_le_connection_from(const hci::AddressWithType& address_with_type, bool is_direct,
-                                 std::promise<bool> promise) {
-    if (shadow_acceptlist_.IsFull()) {
-      log::error("Acceptlist is full preventing new Le connection");
-      promise.set_value(false);
+  void get_connection_local_address(uint16_t handle, bool ota_address,
+                                    std::promise<bluetooth::hci::AddressWithType> promise) {
+    log::debug("get_connection_local_address handle:{} ota_address:{}", handle, ota_address);
+    bluetooth::hci::AddressWithType address_with_type;
+    for (auto& [acl_handle, connection] : handle_to_le_connection_map_) {
+      if (acl_handle != handle) {
+        continue;
+      }
+
+      if (ota_address) {
+        promise.set_value(connection->GetLocalOtaAddressWithType());
+        return;
+      }
+      promise.set_value(connection->GetLocalAddressWithType());
       return;
     }
-    shadow_acceptlist_.Add(address_with_type);
-    promise.set_value(true);
-    GetAclManager()->CreateLeConnection(address_with_type, is_direct);
-    log::debug("Allow Le connection from remote:{}", address_with_type);
-    BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(address_with_type), "Allow connection from",
-                   "Le");
+    log::warn("address not found!");
+    promise.set_value(address_with_type);
+    return;
   }
 
-  void ignore_le_connection_from(const hci::AddressWithType& address_with_type) {
-    shadow_acceptlist_.Remove(address_with_type);
-    GetAclManager()->CancelLeConnect(address_with_type);
-    log::debug("Ignore Le connection from remote:{}", address_with_type);
-    BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(address_with_type), "Ignore connection from",
-                   "Le");
-  }
+  void get_connection_peer_address(uint16_t handle, bool ota_address,
+                                   std::promise<bluetooth::hci::AddressWithType> promise) {
+    log::debug("get_connection_peer_address handle:{} ota_address:{}", handle, ota_address);
+    bluetooth::hci::AddressWithType address_with_type;
+    for (auto& [acl_handle, connection] : handle_to_le_connection_map_) {
+      if (acl_handle != handle) {
+        continue;
+      }
 
-  void clear_acceptlist() {
-    auto shadow_acceptlist = shadow_acceptlist_.GetCopy();
-    size_t count = shadow_acceptlist.size();
-    GetAclManager()->ClearFilterAcceptList();
-    shadow_acceptlist_.Clear();
-    log::debug("Cleared entire Le address acceptlist count:{}", count);
-  }
-
-  void AddToAddressResolution(const hci::AddressWithType& address_with_type,
-                              const std::array<uint8_t, 16>& peer_irk,
-                              const std::array<uint8_t, 16>& local_irk) {
-    if (shadow_address_resolution_list_.IsFull()) {
-      log::warn("Le Address Resolution list is full size:{}",
-                shadow_address_resolution_list_.Size());
+      if (ota_address) {
+        promise.set_value(connection->GetPeerOtaAddressWithType());
+        return;
+      }
+      promise.set_value(connection->GetPeerAddressWithType());
       return;
     }
-    // TODO This should really be added upon successful completion
-    shadow_address_resolution_list_.Add(address_with_type);
-    GetAclManager()->AddDeviceToResolvingList(address_with_type, peer_irk, local_irk);
+    log::warn("address not found!");
+    promise.set_value(address_with_type);
+    return;
   }
 
-  void RemoveFromAddressResolution(const hci::AddressWithType& address_with_type) {
-    // TODO This should really be removed upon successful removal
-    if (!shadow_address_resolution_list_.Remove(address_with_type)) {
-      log::warn("Unable to remove from Le Address Resolution list device:{}", address_with_type);
+  void get_advertising_set_connected_to(const RawAddress& remote_bda,
+                                        std::promise<std::optional<uint8_t>> promise) {
+    log::debug("get_advertising_set_connected_to {}", remote_bda);
+    bluetooth::hci::Address remote_address = remote_bda;
+    for (auto& [handle, connection] : handle_to_le_connection_map_) {
+      if (connection->GetRemoteAddressWithType().GetAddress() == remote_address) {
+        promise.set_value(connection->GetAdvertisingSetConnectedTo());
+        return;
+      }
     }
-    GetAclManager()->RemoveDeviceFromResolvingList(address_with_type);
+    log::warn("address not found!");
+    promise.set_value({});
+    return;
   }
 
-  void ClearResolvingList() {
-    GetAclManager()->ClearResolvingList();
-    // TODO This should really be cleared after successful clear status
-    shadow_address_resolution_list_.Clear();
+  void clear_acceptlist() { GetAclManagerLe()->ClearFilterAcceptList(); }
+
+  void check_for_orphaned_acl_connections(std::promise<bool> promise) {
+    for (const auto& connection : handle_to_classic_connection_map_) {
+      log::error("Orphaned classic ACL handle:0x{:04x} bd_addr:{} created:{}",
+                 connection.second->Handle(), connection.second->GetRemoteAddress(),
+                 common::StringFormatTimeWithMilliseconds(kConnectionDescriptorTimeFormat,
+                                                          connection.second->GetCreationTime()));
+    }
+
+    for (const auto& connection : handle_to_le_connection_map_) {
+      log::error("Orphaned le ACL handle:0x{:04x} bd_addr:{} created:{}",
+                 connection.second->Handle(), connection.second->GetRemoteAddressWithType(),
+                 common::StringFormatTimeWithMilliseconds(kConnectionDescriptorTimeFormat,
+                                                          connection.second->GetCreationTime()));
+    }
+
+    promise.set_value(!handle_to_classic_connection_map_.empty() ||
+                      !handle_to_le_connection_map_.empty());
   }
 
-  void SetSystemSuspendState(bool suspended) { GetAclManager()->SetSystemSuspendState(suspended); }
+  void SetSystemSuspendState(bool suspended, std::promise<void> promise) {
+    GetAclManagerLe()->SetSystemSuspendState(suspended, std::move(promise));
+  }
 
   void DumpConnectionHistory() const {
     std::vector<std::string> history = connection_history_.ReadElementsAsString();
     for (auto& entry : history) {
       log::debug("{}", entry);
-    }
-    const auto acceptlist = shadow_acceptlist_.GetCopy();
-    log::debug("Shadow le accept list  size:{:<3} controller_max_size:{}", acceptlist.size(),
-               shadow_acceptlist_.GetMaxSize());
-    for (auto& entry : acceptlist) {
-      log::debug("acceptlist:{}", entry);
     }
   }
 
@@ -1127,30 +1092,11 @@ struct shim::legacy::Acl::impl {
         LOG_DUMPSYS(fd, "  %s:%zu", item.item.c_str(), item.count);
       }
     }
-
-    auto acceptlist = shadow_acceptlist_.GetCopy();
-    LOG_DUMPSYS(fd,
-                "Shadow le accept list              size:%-3zu "
-                "controller_max_size:%hhu",
-                acceptlist.size(), shadow_acceptlist_.GetMaxSize());
-    unsigned cnt = 0;
-    for (auto& entry : acceptlist) {
-      LOG_DUMPSYS(fd, "  %03u %s", ++cnt, ADDRESS_TO_LOGGABLE_CSTR(entry));
-    }
-    auto address_resolution_list = shadow_address_resolution_list_.GetCopy();
-    LOG_DUMPSYS(fd,
-                "Shadow le address resolution list  size:%-3zu "
-                "controller_max_size:%hhu",
-                address_resolution_list.size(), shadow_address_resolution_list_.GetMaxSize());
-    cnt = 0;
-    for (auto& entry : address_resolution_list) {
-      LOG_DUMPSYS(fd, "  %03u %s", ++cnt, ADDRESS_TO_LOGGABLE_CSTR(entry));
-    }
   }
 #undef DUMPSYS_TAG
 };
 
-#define DUMPSYS_TAG "shim::legacy::acl"
+#define DUMPSYS_TAG "shim::acl"
 void DumpsysAcl(int fd) {
   const tACL_CB& acl_cb = btm_cb.acl_cb_;
 
@@ -1166,9 +1112,8 @@ void DumpsysAcl(int fd) {
       continue;
     }
 
-    LOG_DUMPSYS(fd, "remote_addr:%s handle:0x%04x transport:%s",
-                ADDRESS_TO_LOGGABLE_CSTR(link.remote_addr), link.hci_handle,
-                bt_transport_text(link.transport).c_str());
+    LOG_DUMPSYS(fd, "remote_addr:%s handle:0x%04x",
+                link.link_spec.ToRedactedStringForLogging().c_str(), link.hci_handle);
     LOG_DUMPSYS(fd, "    link_up_issued:%5s", (link.link_up_issued) ? "true" : "false");
     LOG_DUMPSYS(fd, "    flush_timeout:0x%04x", link.flush_timeout_in_ticks);
     LOG_DUMPSYS(fd, "    link_supervision_timeout:%.3f sec",
@@ -1197,55 +1142,14 @@ void DumpsysAcl(int fd) {
                   common::ToString(link.peer_le_features_valid).c_str(),
                   bd_features_text(link.peer_le_features).c_str());
 
-      LOG_DUMPSYS(fd, "    [le] active_remote_addr:%s[%s]",
-                  ADDRESS_TO_LOGGABLE_CSTR(link.active_remote_addr),
-                  AddressTypeText(link.active_remote_addr_type).c_str());
+      LOG_DUMPSYS(fd, "    [le] active_addrt:%s",
+                  link.active_addrt.ToRedactedStringForLogging().c_str());
     }
   }
 }
 #undef DUMPSYS_TAG
 
-using Record = common::TimestampedEntry<std::string>;
-const std::string kTimeFormat("%Y-%m-%d %H:%M:%S");
-
-#define DUMPSYS_TAG "shim::legacy::btm"
-void DumpsysBtm(int fd) {
-  LOG_DUMPSYS_TITLE(fd, DUMPSYS_TAG);
-  if (btm_cb.history_ != nullptr) {
-    std::vector<Record> history = btm_cb.history_->Pull();
-    for (auto& record : history) {
-      time_t then = record.timestamp / 1000;
-      struct tm tm;
-      localtime_r(&then, &tm);
-      auto s2 = common::StringFormatTime(kTimeFormat, tm);
-      LOG_DUMPSYS(fd, " %s.%03u %s", s2.c_str(), static_cast<unsigned int>(record.timestamp % 1000),
-                  record.entry.c_str());
-    }
-  }
-}
-#undef DUMPSYS_TAG
-
-#define DUMPSYS_TAG "shim::legacy::record"
-void DumpsysRecord(int fd) {
-  LOG_DUMPSYS_TITLE(fd, DUMPSYS_TAG);
-
-  if (btm_sec_cb.sec_dev_rec == nullptr) {
-    LOG_DUMPSYS(fd, "Record is empty - no devices");
-    return;
-  }
-
-  unsigned cnt = 0;
-  list_node_t* end = list_end(btm_sec_cb.sec_dev_rec);
-  for (list_node_t* node = list_begin(btm_sec_cb.sec_dev_rec); node != end;
-       node = list_next(node)) {
-    tBTM_SEC_DEV_REC* p_dev_rec = static_cast<tBTM_SEC_DEV_REC*>(list_node(node));
-    // TODO: handle in tBTM_SEC_DEV_REC.ToString
-    LOG_DUMPSYS(fd, "%03u %s", ++cnt, p_dev_rec->ToString().c_str());
-  }
-}
-#undef DUMPSYS_TAG
-
-#define DUMPSYS_TAG "shim::legacy::stack"
+#define DUMPSYS_TAG "shim::stack"
 void DumpsysNeighbor(int fd) {
   LOG_DUMPSYS(fd, "Stack information %lc%lc", kRunicBjarkan, kRunicHagall);
   if (btm_cb.neighbor.classic_inquiry.start_time_ms == 0) {
@@ -1255,7 +1159,7 @@ void DumpsysNeighbor(int fd) {
                 (timestamper_in_milliseconds.GetTimestamp() -
                  btm_cb.neighbor.classic_inquiry.start_time_ms) /
                         1000.0,
-                btm_cb.neighbor.classic_inquiry.results);
+                (unsigned long)btm_cb.neighbor.classic_inquiry.results);
   }
   if (btm_cb.neighbor.le_scan.start_time_ms == 0) {
     LOG_DUMPSYS(fd, "Le scan:disabled");
@@ -1264,7 +1168,7 @@ void DumpsysNeighbor(int fd) {
             fd, "Le scan:enabled duration_s:%.3f results:%lu",
             (timestamper_in_milliseconds.GetTimestamp() - btm_cb.neighbor.le_scan.start_time_ms) /
                     1000.0,
-            btm_cb.neighbor.le_scan.results);
+            (unsigned long)btm_cb.neighbor.le_scan.results);
   }
   const auto copy = btm_cb.neighbor.inquiry_history_->Pull();
   LOG_DUMPSYS(fd, "Last %zu inquiry scans:", copy.size());
@@ -1273,8 +1177,9 @@ void DumpsysNeighbor(int fd) {
                 "  %s - %s duration_ms:%-5llu num_resp:%-2u"
                 " std:%-2u rssi:%-2u ext:%-2u %12s",
                 EpochMillisToString(it.entry.start_time_ms).c_str(),
-                EpochMillisToString(it.timestamp).c_str(), it.timestamp - it.entry.start_time_ms,
-                it.entry.num_resp, it.entry.resp_type[BTM_INQ_RESULT_STANDARD],
+                EpochMillisToString(it.timestamp).c_str(),
+                (unsigned long long)(it.timestamp - it.entry.start_time_ms), it.entry.num_resp,
+                it.entry.resp_type[BTM_INQ_RESULT_STANDARD],
                 it.entry.resp_type[BTM_INQ_RESULT_WITH_RSSI],
                 it.entry.resp_type[BTM_INQ_RESULT_EXTENDED],
                 btm_inquiry_cmpl_status_text(it.entry.status).c_str());
@@ -1282,28 +1187,24 @@ void DumpsysNeighbor(int fd) {
 }
 #undef DUMPSYS_TAG
 
-void shim::legacy::Acl::Dump(int fd) const {
-  DumpsysRecord(fd);
+void shim::Acl::Dump(int fd) const {
   DumpsysNeighbor(fd);
   DumpsysAcl(fd);
-  L2CA_Dumpsys(fd);
-  DumpsysBtm(fd);
 }
 
-shim::legacy::Acl::Acl(os::Handler* handler, const acl_interface_t& acl_interface,
-                       uint8_t max_acceptlist_size, uint8_t max_address_resolution_size)
+shim::Acl::Acl(os::Handler* handler, const acl_interface_t& acl_interface)
     : handler_(handler), acl_interface_(acl_interface) {
   log::assert_that(handler_ != nullptr, "assert failed: handler_ != nullptr");
   ValidateAclInterface(acl_interface_);
-  pimpl_ = std::make_unique<Acl::impl>(max_acceptlist_size, max_address_resolution_size);
-  GetAclManager()->RegisterCallbacks(this, handler_);
-  GetAclManager()->RegisterLeCallbacks(this, handler_);
+  pimpl_ = std::make_unique<Acl::impl>();
+  GetAclManagerClassic()->RegisterCallbacks(this, handler_);
+  GetAclManagerLe()->RegisterLeCallbacks(this, handler_);
   GetController()->RegisterCompletedMonitorAclPacketsCallback(
           handler->BindOn(this, &Acl::on_incoming_acl_credits));
   shim::RegisterDumpsysFunction(static_cast<void*>(this), [this](int fd) { Dump(fd); });
 }
 
-shim::legacy::Acl::~Acl() {
+shim::Acl::~Acl() {
   shim::UnregisterDumpsysFunction(static_cast<void*>(this));
   GetController()->UnregisterCompletedMonitorAclPacketsCallback();
 
@@ -1312,7 +1213,15 @@ shim::legacy::Acl::~Acl() {
   }
 }
 
-bool shim::legacy::Acl::CheckForOrphanedAclConnections() const {
+bool shim::Acl::CheckForOrphanedAclConnections() const {
+  if (com_android_bluetooth_flags_fix_race_in_orphaned_acls()) {
+    std::promise<bool> promise;
+    auto future = promise.get_future();
+    handler_->CallOn(pimpl_.get(), &Acl::impl::check_for_orphaned_acl_connections,
+                     std::move(promise));
+    return future.get();
+  }
+
   bool orphaned_acl_connections = false;
 
   if (!pimpl_->handle_to_classic_connection_map_.empty()) {
@@ -1339,12 +1248,11 @@ bool shim::legacy::Acl::CheckForOrphanedAclConnections() const {
   return orphaned_acl_connections;
 }
 
-void shim::legacy::Acl::on_incoming_acl_credits(uint16_t handle, uint16_t credits) {
+void shim::Acl::on_incoming_acl_credits(uint16_t handle, uint16_t credits) {
   TRY_POSTING_ON_MAIN(acl_interface_.on_packets_completed, handle, credits);
 }
 
-void shim::legacy::Acl::write_data_sync(HciHandle handle,
-                                        std::unique_ptr<packet::RawBuilder> packet) {
+void shim::Acl::write_data_sync(HciHandle handle, std::unique_ptr<packet::RawBuilder> packet) {
   if (pimpl_->IsClassicAcl(handle)) {
     pimpl_->EnqueueClassicPacket(handle, std::move(packet));
   } else if (pimpl_->IsLeAcl(handle)) {
@@ -1354,42 +1262,30 @@ void shim::legacy::Acl::write_data_sync(HciHandle handle,
   }
 }
 
-void shim::legacy::Acl::WriteData(HciHandle handle, std::unique_ptr<packet::RawBuilder> packet) {
+void shim::Acl::WriteData(HciHandle handle, std::unique_ptr<packet::RawBuilder> packet) {
   handler_->Post(common::BindOnce(&Acl::write_data_sync, common::Unretained(this), handle,
                                   std::move(packet)));
 }
 
-void shim::legacy::Acl::flush(HciHandle handle) { pimpl_->Flush(handle); }
+void shim::Acl::flush(HciHandle handle) { pimpl_->Flush(handle); }
 
-void shim::legacy::Acl::Flush(HciHandle handle) {
+void shim::Acl::Flush(HciHandle handle) {
   handler_->Post(common::BindOnce(&Acl::flush, common::Unretained(this), handle));
 }
 
-void shim::legacy::Acl::CreateClassicConnection(const hci::Address& address) {
-  GetAclManager()->CreateConnection(address);
+void shim::Acl::CreateClassicConnection(const hci::Address& address) {
+  GetAclManagerClassic()->CreateConnection(address);
   log::debug("Connection initiated for classic to remote:{}", address);
   BTM_LogHistory(kBtmLogTag, ToRawAddress(address), "Initiated connection", "classic");
 }
 
-void shim::legacy::Acl::CancelClassicConnection(const hci::Address& address) {
-  GetAclManager()->CancelConnect(address);
+void shim::Acl::CancelClassicConnection(const hci::Address& address) {
+  GetAclManagerClassic()->CancelConnect(address);
   log::debug("Connection cancelled for classic to remote:{}", address);
   BTM_LogHistory(kBtmLogTag, ToRawAddress(address), "Cancelled connection", "classic");
 }
 
-void shim::legacy::Acl::AcceptLeConnectionFrom(const hci::AddressWithType& address_with_type,
-                                               bool is_direct, std::promise<bool> promise) {
-  log::debug("AcceptLeConnectionFrom {}", address_with_type.GetAddress());
-  handler_->CallOn(pimpl_.get(), &Acl::impl::accept_le_connection_from, address_with_type,
-                   is_direct, std::move(promise));
-}
-
-void shim::legacy::Acl::IgnoreLeConnectionFrom(const hci::AddressWithType& address_with_type) {
-  log::debug("IgnoreLeConnectionFrom {}", address_with_type.GetAddress());
-  handler_->CallOn(pimpl_.get(), &Acl::impl::ignore_le_connection_from, address_with_type);
-}
-
-void shim::legacy::Acl::OnClassicLinkDisconnected(HciHandle handle, hci::ErrorCode reason) {
+void shim::Acl::OnClassicLinkDisconnected(HciHandle handle, hci::ErrorCode reason) {
   hci::Address remote_address =
           pimpl_->handle_to_classic_connection_map_[handle]->GetRemoteAddress();
   CreationTime creation_time = pimpl_->handle_to_classic_connection_map_[handle]->GetCreationTime();
@@ -1398,6 +1294,8 @@ void shim::legacy::Acl::OnClassicLinkDisconnected(HciHandle handle, hci::ErrorCo
 
   TeardownTime teardown_time = std::chrono::system_clock::now();
 
+  bluetooth::metrics::LogAclDisconnectionEvent(remote_address, reason, is_locally_initiated);
+
   pimpl_->handle_to_classic_connection_map_.erase(handle);
   TRY_POSTING_ON_MAIN(acl_interface_.connection.classic.on_disconnected,
                       ToLegacyHciErrorCode(hci::ErrorCode::SUCCESS), handle,
@@ -1405,59 +1303,33 @@ void shim::legacy::Acl::OnClassicLinkDisconnected(HciHandle handle, hci::ErrorCo
   log::debug("Disconnected classic link remote:{} handle:{} reason:{}", remote_address, handle,
              ErrorCodeText(reason));
   BTM_LogHistory(kBtmLogTag, ToRawAddress(remote_address), "Disconnected",
-                 base::StringPrintf("classic reason:%s", ErrorCodeText(reason).c_str()));
+                 std::format("classic reason:{}", ErrorCodeText(reason)));
   pimpl_->connection_history_.Push(std::make_unique<ClassicConnectionDescriptor>(
           remote_address, creation_time, teardown_time, handle, is_locally_initiated, reason));
 }
 
-bluetooth::hci::AddressWithType shim::legacy::Acl::GetConnectionLocalAddress(uint16_t handle,
-                                                                             bool ota_address) {
-  bluetooth::hci::AddressWithType address_with_type;
-
-  for (auto& [acl_handle, connection] : pimpl_->handle_to_le_connection_map_) {
-    if (acl_handle != handle) {
-      continue;
-    }
-
-    if (ota_address) {
-      return connection->GetLocalOtaAddressWithType();
-    }
-    return connection->GetLocalAddressWithType();
-  }
-  log::warn("address not found!");
-  return address_with_type;
+void shim::Acl::GetConnectionLocalAddress(
+        uint16_t handle, bool ota_address, std::promise<bluetooth::hci::AddressWithType> promise) {
+  log::debug("GetConnectionLocalAddress handle:{} ota_address:{}", handle, ota_address);
+  handler_->CallOn(pimpl_.get(), &Acl::impl::get_connection_local_address, handle, ota_address,
+                   std::move(promise));
 }
 
-bluetooth::hci::AddressWithType shim::legacy::Acl::GetConnectionPeerAddress(uint16_t handle,
-                                                                            bool ota_address) {
-  bluetooth::hci::AddressWithType address_with_type;
-  for (auto& [acl_handle, connection] : pimpl_->handle_to_le_connection_map_) {
-    if (acl_handle != handle) {
-      continue;
-    }
-
-    if (ota_address) {
-      return connection->GetPeerOtaAddressWithType();
-    }
-    return connection->GetPeerAddressWithType();
-  }
-  log::warn("address not found!");
-  return address_with_type;
+void shim::Acl::GetConnectionPeerAddress(
+        uint16_t handle, bool ota_address, std::promise<bluetooth::hci::AddressWithType> promise) {
+  log::debug("GetConnectionPeerAddress handle:{} ota_address:{}", handle, ota_address);
+  handler_->CallOn(pimpl_.get(), &Acl::impl::get_connection_peer_address, handle, ota_address,
+                   std::move(promise));
 }
 
-std::optional<uint8_t> shim::legacy::Acl::GetAdvertisingSetConnectedTo(
-        const RawAddress& remote_bda) {
-  auto remote_address = ToGdAddress(remote_bda);
-  for (auto& [handle, connection] : pimpl_->handle_to_le_connection_map_) {
-    if (connection->GetRemoteAddressWithType().GetAddress() == remote_address) {
-      return connection->GetAdvertisingSetConnectedTo();
-    }
-  }
-  log::warn("address not found!");
-  return {};
+void shim::Acl::GetAdvertisingSetConnectedTo(const RawAddress& remote_bda,
+                                                     std::promise<std::optional<uint8_t>> promise) {
+  log::debug("GetAdvertisingSetConnectedTo {}", remote_bda);
+  handler_->CallOn(pimpl_.get(), &Acl::impl::get_advertising_set_connected_to, remote_bda,
+                   std::move(promise));
 }
 
-void shim::legacy::Acl::OnLeLinkDisconnected(HciHandle handle, hci::ErrorCode reason) {
+void shim::Acl::OnLeLinkDisconnected(HciHandle handle, hci::ErrorCode reason) {
   hci::AddressWithType remote_address_with_type =
           pimpl_->handle_to_le_connection_map_[handle]->GetRemoteAddressWithType();
   CreationTime creation_time = pimpl_->handle_to_le_connection_map_[handle]->GetCreationTime();
@@ -1472,13 +1344,13 @@ void shim::legacy::Acl::OnLeLinkDisconnected(HciHandle handle, hci::ErrorCode re
   log::debug("Disconnected le link remote:{} handle:{} reason:{}", remote_address_with_type, handle,
              ErrorCodeText(reason));
   BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(remote_address_with_type), "Disconnected",
-                 base::StringPrintf("Le reason:%s", ErrorCodeText(reason).c_str()));
+                 std::format("Le reason:{}", ErrorCodeText(reason)));
   pimpl_->connection_history_.Push(std::make_unique<LeConnectionDescriptor>(
           remote_address_with_type, creation_time, teardown_time, handle, is_locally_initiated,
           reason));
 }
 
-void shim::legacy::Acl::OnConnectSuccess(
+void shim::Acl::OnConnectSuccess(
         std::unique_ptr<hci::acl_manager::ClassicAclConnection> connection) {
   log::assert_that(connection != nullptr, "assert failed: connection != nullptr");
   auto handle = connection->GetHandle();
@@ -1489,7 +1361,7 @@ void shim::legacy::Acl::OnConnectSuccess(
   pimpl_->handle_to_classic_connection_map_.emplace(
           handle, std::make_unique<ClassicShimAclConnection>(
                           acl_interface_.on_send_data_upwards,
-                          std::bind(&shim::legacy::Acl::OnClassicLinkDisconnected, this,
+                          std::bind(&shim::Acl::OnClassicLinkDisconnected, this,
                                     std::placeholders::_1, std::placeholders::_2),
                           acl_interface_.link.classic, handler_, std::move(connection),
                           std::chrono::system_clock::now()));
@@ -1505,34 +1377,46 @@ void shim::legacy::Acl::OnConnectSuccess(
                  (locally_initiated) ? "classic Local initiated" : "classic Remote initiated");
 }
 
-void shim::legacy::Acl::OnConnectRequest(hci::Address address, hci::ClassOfDevice cod) {
+void shim::Acl::OnConnectRequest(hci::Address address, hci::ClassOfDevice cod) {
   const RawAddress bd_addr = ToRawAddress(address);
   const DEV_CLASS dev_class = ToDevClass(cod);
+
+  if (com_android_bluetooth_flags_adapter_suspend_mgmt()) {
+    if (pimpl_->system_suspend_) {
+      pimpl_->wakeup_wakelock_.acquire(
+              (uint64_t)osi_property_get_int32(kWakelockTimeoutMsSysprop, 0));
+    }
+  }
 
   TRY_POSTING_ON_MAIN(acl_interface_.connection.classic.on_connect_request, bd_addr, cod);
   log::debug("Received connect request remote:{} gd_cod:{} legacy_dev_class:{}", address,
              cod.ToString(), dev_class_text(dev_class));
-  BTM_LogHistory(kBtmLogTag, ToRawAddress(address), "Connection request",
-                 base::StringPrintf("gd_cod:%s legacy_dev_class:%s", cod.ToString().c_str(),
-                                    dev_class_text(dev_class).c_str()));
+  BTM_LogHistory(
+          kBtmLogTag, ToRawAddress(address), "Connection request",
+          std::format("gd_cod:{} legacy_dev_class:{}", cod.ToString(), dev_class_text(dev_class)));
 }
 
-void shim::legacy::Acl::OnConnectFail(hci::Address address, hci::ErrorCode reason,
-                                      bool locally_initiated) {
+void shim::Acl::OnConnectFail(hci::Address address, hci::ErrorCode reason, bool locally_initiated) {
   const RawAddress bd_addr = ToRawAddress(address);
   TRY_POSTING_ON_MAIN(acl_interface_.connection.classic.on_failed, bd_addr,
                       ToLegacyHciErrorCode(reason), locally_initiated);
   log::warn("Connection failed classic remote:{} reason:{}", address, hci::ErrorCodeText(reason));
   metrics::LogAclCompletionEvent(address, reason, locally_initiated);
   BTM_LogHistory(kBtmLogTag, ToRawAddress(address), "Connection failed",
-                 base::StringPrintf("classic reason:%s", hci::ErrorCodeText(reason).c_str()));
+                 std::format("classic reason:{}", hci::ErrorCodeText(reason)));
 }
 
-void shim::legacy::Acl::OnLeConnectSuccess(
-        hci::AddressWithType address_with_type,
-        std::unique_ptr<hci::acl_manager::LeAclConnection> connection) {
+void shim::Acl::OnLeConnectSuccess(hci::AddressWithType address_with_type,
+                                   std::unique_ptr<hci::acl_manager::LeAclConnection> connection) {
   log::assert_that(connection != nullptr, "assert failed: connection != nullptr");
   auto handle = connection->GetHandle();
+
+  if (com_android_bluetooth_flags_adapter_suspend_mgmt()) {
+    if (pimpl_->system_suspend_) {
+      pimpl_->wakeup_wakelock_.acquire(
+              (uint64_t)osi_property_get_int32(kWakelockTimeoutMsSysprop, 0));
+    }
+  }
 
   // Save the peer address, if any
   hci::AddressWithType peer_address_with_type = connection->peer_address_with_type_;
@@ -1565,23 +1449,11 @@ void shim::legacy::Acl::OnLeConnectSuccess(
   pimpl_->handle_to_le_connection_map_.emplace(
           handle, std::make_unique<LeShimAclConnection>(
                           acl_interface_.on_send_data_upwards,
-                          std::bind(&shim::legacy::Acl::OnLeLinkDisconnected, this,
-                                    std::placeholders::_1, std::placeholders::_2),
+                          std::bind(&shim::Acl::OnLeLinkDisconnected, this, std::placeholders::_1,
+                                    std::placeholders::_2),
                           acl_interface_.link.le, handler_, std::move(connection),
                           std::chrono::system_clock::now()));
   pimpl_->handle_to_le_connection_map_[handle]->RegisterCallbacks();
-
-  // Once an le connection has successfully been established
-  // the device address is removed from the controller accept list.
-
-  if (IsRpa(address_with_type)) {
-    log::debug("Connection address is rpa:{} identity_addr:{}", address_with_type,
-               peer_address_with_type);
-    pimpl_->shadow_acceptlist_.Remove(peer_address_with_type);
-  } else {
-    log::debug("Connection address is not rpa addr:{}", address_with_type);
-    pimpl_->shadow_acceptlist_.Remove(address_with_type);
-  }
 
   if (!pimpl_->handle_to_le_connection_map_[handle]->IsInFilterAcceptList() &&
       connection_role == hci::Role::CENTRAL) {
@@ -1590,6 +1462,11 @@ void shim::legacy::Acl::OnLeConnectSuccess(
     log::info("Disconnected ACL after connection canceled");
     BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(address_with_type), "Connection canceled",
                    "Le");
+
+    if (com_android_bluetooth_flags_gatt_failure_callback_on_cancel()) {
+      // When reporting back, remote becomes local.
+      OnLeConnectFail(address_with_type, hci::ErrorCode::CONNECTION_TERMINATED_BY_LOCAL_HOST);
+    }
     return;
   }
 
@@ -1603,12 +1480,14 @@ void shim::legacy::Acl::OnLeConnectSuccess(
 
   log::debug("Connection successful le remote:{} handle:{} initiator:{}", address_with_type, handle,
              (locally_initiated) ? "local" : "remote");
+  bluetooth::metrics::LogLeAclCompletionEvent(address_with_type.GetAddress(),
+                                              hci::ErrorCode::SUCCESS, locally_initiated);
+
   BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(address_with_type), "Connection successful",
                  "Le");
 }
 
-void shim::legacy::Acl::OnLeConnectFail(hci::AddressWithType address_with_type,
-                                        hci::ErrorCode reason) {
+void shim::Acl::OnLeConnectFail(hci::AddressWithType address_with_type, hci::ErrorCode reason) {
   tBLE_BD_ADDR legacy_address_with_type = ToLegacyAddressWithType(address_with_type);
 
   uint16_t handle = 0;  /* TODO Unneeded */
@@ -1618,46 +1497,37 @@ void shim::legacy::Acl::OnLeConnectFail(hci::AddressWithType address_with_type,
   TRY_POSTING_ON_MAIN(acl_interface_.connection.le.on_failed, legacy_address_with_type, handle,
                       enhanced, status);
 
-  pimpl_->shadow_acceptlist_.Remove(address_with_type);
+  bluetooth::metrics::LogLeAclCompletionEvent(address_with_type.GetAddress(), reason, true);
   log::warn("Connection failed le remote:{}", address_with_type);
   BTM_LogHistory(kBtmLogTag, ToLegacyAddressWithType(address_with_type), "Connection failed",
-                 base::StringPrintf("le reason:%s", hci::ErrorCodeText(reason).c_str()));
+                 std::format("le reason:{}", hci::ErrorCodeText(reason)));
 }
 
-void shim::legacy::Acl::DisconnectClassic(uint16_t handle, tHCI_STATUS reason,
-                                          std::string comment) {
+void shim::Acl::DisconnectClassic(uint16_t handle, tHCI_STATUS reason, const std::string& comment) {
   handler_->CallOn(pimpl_.get(), &Acl::impl::disconnect_classic, handle, reason, comment);
 }
 
-void shim::legacy::Acl::DisconnectLe(uint16_t handle, tHCI_STATUS reason, std::string comment) {
+void shim::Acl::DisconnectLe(uint16_t handle, tHCI_STATUS reason, const std::string& comment) {
   handler_->CallOn(pimpl_.get(), &Acl::impl::disconnect_le, handle, reason, comment);
 }
 
-void shim::legacy::Acl::UpdateConnectionParameters(uint16_t handle, uint16_t conn_int_min,
-                                                   uint16_t conn_int_max, uint16_t conn_latency,
-                                                   uint16_t conn_timeout, uint16_t min_ce_len,
-                                                   uint16_t max_ce_len) {
+void shim::Acl::UpdateConnectionParameters(uint16_t handle, uint16_t conn_int_min,
+                                           uint16_t conn_int_max, uint16_t conn_latency,
+                                           uint16_t conn_timeout, uint16_t min_ce_len,
+                                           uint16_t max_ce_len) {
   handler_->CallOn(pimpl_.get(), &Acl::impl::update_connection_parameters, handle, conn_int_min,
                    conn_int_max, conn_latency, conn_timeout, min_ce_len, max_ce_len);
 }
 
-void shim::legacy::Acl::LeSetDefaultSubrate(uint16_t subrate_min, uint16_t subrate_max,
-                                            uint16_t max_latency, uint16_t cont_num,
-                                            uint16_t sup_tout) {
-  handler_->CallOn(pimpl_.get(), &Acl::impl::LeSetDefaultSubrate, subrate_min, subrate_max,
-                   max_latency, cont_num, sup_tout);
-}
-
-void shim::legacy::Acl::LeSubrateRequest(uint16_t hci_handle, uint16_t subrate_min,
-                                         uint16_t subrate_max, uint16_t max_latency,
-                                         uint16_t cont_num, uint16_t sup_tout) {
+void shim::Acl::LeSubrateRequest(uint16_t hci_handle, uint16_t subrate_min, uint16_t subrate_max,
+                                 uint16_t max_latency, uint16_t cont_num, uint16_t sup_tout) {
   handler_->CallOn(pimpl_.get(), &Acl::impl::LeSubrateRequest, hci_handle, subrate_min, subrate_max,
                    max_latency, cont_num, sup_tout);
 }
 
-void shim::legacy::Acl::DumpConnectionHistory(int fd) const { pimpl_->DumpConnectionHistory(fd); }
+void shim::Acl::DumpConnectionHistory(int fd) const { pimpl_->DumpConnectionHistory(fd); }
 
-void shim::legacy::Acl::DisconnectAllForSuspend() {
+void shim::Acl::DisconnectAllForSuspend() {
   if (CheckForOrphanedAclConnections()) {
     std::promise<void> disconnect_promise;
     auto disconnect_future = disconnect_promise.get_future();
@@ -1675,7 +1545,7 @@ void shim::legacy::Acl::DisconnectAllForSuspend() {
   }
 }
 
-void shim::legacy::Acl::Shutdown() {
+void shim::Acl::Shutdown() {
   if (CheckForOrphanedAclConnections()) {
     std::promise<void> shutdown_promise;
     auto shutdown_future = shutdown_promise.get_future();
@@ -1694,16 +1564,16 @@ void shim::legacy::Acl::Shutdown() {
   }
 }
 
-void shim::legacy::Acl::FinalShutdown() {
+void shim::Acl::FinalShutdown() {
   std::promise<void> promise;
   auto future = promise.get_future();
-  GetAclManager()->UnregisterCallbacks(this, std::move(promise));
+  GetAclManagerClassic()->UnregisterCallbacks(this, std::move(promise));
   future.wait();
   log::debug("Unregistered classic callbacks from gd acl manager");
 
   promise = std::promise<void>();
   future = promise.get_future();
-  GetAclManager()->UnregisterLeCallbacks(this, std::move(promise));
+  GetAclManagerLe()->UnregisterLeCallbacks(this, std::move(promise));
   future.wait();
   log::debug("Unregistered le callbacks from gd acl manager");
 
@@ -1714,25 +1584,19 @@ void shim::legacy::Acl::FinalShutdown() {
   log::info("Unregistered and cleared any orphaned ACL connections");
 }
 
-void shim::legacy::Acl::ClearFilterAcceptList() {
+void shim::Acl::ClearFilterAcceptList() {
   handler_->CallOn(pimpl_.get(), &Acl::impl::clear_acceptlist);
 }
 
-void shim::legacy::Acl::AddToAddressResolution(const hci::AddressWithType& address_with_type,
-                                               const std::array<uint8_t, 16>& peer_irk,
-                                               const std::array<uint8_t, 16>& local_irk) {
-  handler_->CallOn(pimpl_.get(), &Acl::impl::AddToAddressResolution, address_with_type, peer_irk,
-                   local_irk);
-}
-
-void shim::legacy::Acl::RemoveFromAddressResolution(const hci::AddressWithType& address_with_type) {
-  handler_->CallOn(pimpl_.get(), &Acl::impl::RemoveFromAddressResolution, address_with_type);
-}
-
-void shim::legacy::Acl::ClearAddressResolution() {
-  handler_->CallOn(pimpl_.get(), &Acl::impl::ClearResolvingList);
-}
-
-void shim::legacy::Acl::SetSystemSuspendState(bool suspended) {
-  handler_->CallOn(pimpl_.get(), &Acl::impl::SetSystemSuspendState, suspended);
+void shim::Acl::SetSystemSuspendState(bool suspended) {
+  if (com_android_bluetooth_flags_adapter_suspend_mgmt()) {
+    pimpl_->system_suspend_ = suspended;
+    if (!suspended) {
+      pimpl_->wakeup_wakelock_.release();
+    }
+  }
+  std::promise<void> promise;
+  auto future = promise.get_future();
+  handler_->CallOn(pimpl_.get(), &Acl::impl::SetSystemSuspendState, suspended, std::move(promise));
+  future.wait();
 }

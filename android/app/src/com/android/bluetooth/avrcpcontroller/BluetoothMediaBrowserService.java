@@ -34,12 +34,13 @@ import androidx.media.MediaBrowserServiceCompat;
 
 import com.android.bluetooth.BluetoothPrefs;
 import com.android.bluetooth.R;
-import com.android.bluetooth.flags.Flags;
+import com.android.bluetooth.btservice.AdapterService;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.VisibleForTesting;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Implements the MediaBrowserService interface to AVRCP and A2DP
@@ -65,7 +66,7 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
     private MediaSessionCompat mSession;
 
     // Browsing related structures.
-    private List<MediaSessionCompat.QueueItem> mMediaQueue = new ArrayList<>();
+    private final List<MediaSessionCompat.QueueItem> mMediaQueue = new ArrayList<>();
 
     // Media Framework Content Style constants
     private static final String CONTENT_STYLE_SUPPORTED =
@@ -142,8 +143,8 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
      */
     @Override
     public void onCreate() {
-        Log.d(TAG, "Service Created");
         super.onCreate();
+        Log.d(TAG, "Service Created");
 
         // Create and configure the MediaSessionCompat
         mSession = new MediaSessionCompat(this, TAG);
@@ -170,6 +171,8 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
         super.onDestroy();
         unregisterReceiver(mReceiver);
         mReceiver = null;
+        mSession.release();
+        mSession = null;
         setInstance(null);
     }
 
@@ -184,7 +187,7 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
      * the media ID is invalid. 5. ERROR_NO_AVRCP_SERVICE - Contents could not be retrieved as
      * AvrcpControllerService is not connected.
      */
-    public static class BrowseResult {
+    record BrowseResult(List<MediaItem> results, byte status) {
         // Possible statuses for onLoadChildren
         public static final byte SUCCESS = 0x00;
         public static final byte DOWNLOAD_PENDING = 0x01;
@@ -192,48 +195,27 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
         public static final byte ERROR_MEDIA_ID_INVALID = 0x03;
         public static final byte ERROR_NO_AVRCP_SERVICE = 0x04;
 
-        private List<MediaItem> mResults;
-        private final byte mStatus;
-
-        List<MediaItem> getResults() {
-            return mResults;
-        }
-
-        byte getStatus() {
-            return mStatus;
-        }
-
         String getStatusString() {
-            switch (mStatus) {
-                case DOWNLOAD_PENDING:
-                    return "DOWNLOAD_PENDING";
-                case SUCCESS:
-                    return "SUCCESS";
-                case NO_DEVICE_CONNECTED:
-                    return "NO_DEVICE_CONNECTED";
-                case ERROR_MEDIA_ID_INVALID:
-                    return "ERROR_MEDIA_ID_INVALID";
-                case ERROR_NO_AVRCP_SERVICE:
-                    return "ERROR_NO_AVRCP_SERVICE";
-                default:
-                    return "UNDEFINED_ERROR_CASE";
-            }
-        }
-
-        BrowseResult(List<MediaItem> results, byte status) {
-            mResults = results;
-            mStatus = status;
+            return switch (status) {
+                case DOWNLOAD_PENDING -> "DOWNLOAD_PENDING";
+                case SUCCESS -> "SUCCESS";
+                case NO_DEVICE_CONNECTED -> "NO_DEVICE_CONNECTED";
+                case ERROR_MEDIA_ID_INVALID -> "ERROR_MEDIA_ID_INVALID";
+                case ERROR_NO_AVRCP_SERVICE -> "ERROR_NO_AVRCP_SERVICE";
+                default -> "UNDEFINED_ERROR_CASE";
+            };
         }
     }
 
     BrowseResult getContents(final String parentMediaId) {
-        AvrcpControllerService avrcpControllerService =
-                AvrcpControllerService.getAvrcpControllerService();
-        if (avrcpControllerService == null) {
+        final var avrcpController =
+                Optional.ofNullable(AdapterService.deprecatedGetAdapterService())
+                        .flatMap(AdapterService::getAvrcpControllerService);
+        if (avrcpController.isEmpty()) {
             Log.w(TAG, "getContents(id=" + parentMediaId + "): AVRCP Controller Service not ready");
             return new BrowseResult(null, BrowseResult.ERROR_NO_AVRCP_SERVICE);
         } else {
-            return avrcpControllerService.getContents(parentMediaId);
+            return avrcpController.get().getContents(parentMediaId);
         }
     }
 
@@ -244,9 +226,12 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
         Intent launchIntent = new Intent();
         launchIntent.setAction(BluetoothPrefs.BLUETOOTH_SETTING_ACTION);
         launchIntent.addCategory(BluetoothPrefs.BLUETOOTH_SETTING_CATEGORY);
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent pendingIntent =
-                PendingIntent.getActivity(getApplicationContext(), 0, launchIntent, flags);
+                PendingIntent.getActivity(
+                        getApplicationContext(),
+                        0,
+                        launchIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         extras.putParcelable(ERROR_RESOLUTION_ACTION_INTENT, pendingIntent);
         PlaybackStateCompat errorState =
                 new PlaybackStateCompat.Builder()
@@ -257,7 +242,7 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
         mSession.setPlaybackState(errorState);
     }
 
-    private Bundle getDefaultStyle() {
+    private static Bundle getDefaultStyle() {
         Bundle style = new Bundle();
         style.putBoolean(CONTENT_STYLE_SUPPORTED, true);
         style.putInt(CONTENT_STYLE_BROWSABLE_HINT, CONTENT_STYLE_GRID_ITEM_HINT_VALUE);
@@ -270,8 +255,8 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
             final String parentMediaId, final Result<List<MediaItem>> result) {
         Log.d(TAG, "Request for contents, id= " + parentMediaId);
         BrowseResult contents = getContents(parentMediaId);
-        byte status = contents.getStatus();
-        List<MediaItem> results = contents.getResults();
+        byte status = contents.status();
+        List<MediaItem> results = contents.results();
         if (status == BrowseResult.DOWNLOAD_PENDING && results == null) {
             Log.i(TAG, "Download pending - no results, id= " + parentMediaId);
             result.detach();
@@ -414,11 +399,6 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
      * in the UI while we wait on the remote device to accept our playback command.
      */
     static synchronized void onAudioFocusStateChanged(int state) {
-        if (!Flags.signalConnectingOnFocusGain()) {
-            Log.w(TAG, "Feature 'signal_connecting_on_focus_gain' not enabled. Skip");
-            return;
-        }
-
         if (state != AudioManager.AUDIOFOCUS_GAIN) {
             return;
         }
@@ -559,7 +539,7 @@ public class BluetoothMediaBrowserService extends MediaBrowserServiceCompat {
                 sb.append(", album=")
                         .append(metadata.getString(MediaMetadataCompat.METADATA_KEY_ALBUM));
                 sb.append(", duration=")
-                        .append(metadata.getString(MediaMetadataCompat.METADATA_KEY_DURATION));
+                        .append(metadata.getLong(MediaMetadataCompat.METADATA_KEY_DURATION));
                 sb.append(", track_number=")
                         .append(metadata.getLong(MediaMetadataCompat.METADATA_KEY_TRACK_NUMBER));
                 sb.append(", total_tracks=")

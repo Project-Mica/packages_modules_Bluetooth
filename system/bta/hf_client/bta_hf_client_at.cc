@@ -21,14 +21,29 @@
 
 #include <bluetooth/log.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
 #include "bta/hf_client/bta_hf_client_int.h"
-#include "internal_include/bt_trace.h"
-#include "os/log.h"
+#include "bta_hf_client_api.h"
+#include "bta_hfp_api.h"
+#include "bta_sys.h"
+#include "btm_api_types.h"
+#include "osi/include/alarm.h"
 #include "osi/include/allocator.h"
 #include "osi/include/compat.h"
 #include "osi/include/properties.h"
+#include "power_mode.h"
 #include "stack/include/acl_api.h"
 #include "stack/include/port_api.h"
+
+#define PRIVATE_CELL(number)                                        \
+  (number.replace(0, (number.size() > 2) ? number.size() - 2 : 0,   \
+                  (number.size() > 2) ? number.size() - 2 : 0, '*') \
+           .c_str())
 
 /* Uncomment to enable AT traffic dumping */
 /* #define BTA_HF_CLIENT_AT_DUMP 1 */
@@ -102,8 +117,8 @@ static const tBTA_HF_CLIENT_INDICATOR
 #define BTA_HF_CLIENT_VGM_MIN 0
 #define BTA_HF_CLIENT_VGM_MAX 15
 
-uint32_t service_index = 0;
-bool service_availability = true;
+static uint32_t service_index = 0;
+static bool service_availability = true;
 /* helper functions for handling AT commands queueing */
 
 static void bta_hf_client_handle_ok(tBTA_HF_CLIENT_CB* client_cb);
@@ -648,7 +663,7 @@ void bta_hf_client_operator_name(tBTA_HF_CLIENT_CB* client_cb, char* name) {
 
   memset(&evt, 0, sizeof(evt));
 
-  strlcpy(evt.operator_name.name, name, BTA_HF_CLIENT_OPERATOR_NAME_LEN + 1);
+  osi_strlcpy(evt.operator_name.name, name, BTA_HF_CLIENT_OPERATOR_NAME_LEN + 1);
   evt.operator_name.name[BTA_HF_CLIENT_OPERATOR_NAME_LEN] = '\0';
 
   evt.operator_name.bd_addr = client_cb->peer_addr;
@@ -670,7 +685,7 @@ void bta_hf_client_clip(tBTA_HF_CLIENT_CB* client_cb, char* number) {
 
   memset(&evt, 0, sizeof(evt));
 
-  strlcpy(evt.number.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
+  osi_strlcpy(evt.number.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
   evt.number.number[BTA_HF_CLIENT_NUMBER_LEN] = '\0';
 
   evt.number.bd_addr = client_cb->peer_addr;
@@ -692,7 +707,7 @@ void bta_hf_client_ccwa(tBTA_HF_CLIENT_CB* client_cb, char* number) {
 
   memset(&evt, 0, sizeof(evt));
 
-  strlcpy(evt.number.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
+  osi_strlcpy(evt.number.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
   evt.number.number[BTA_HF_CLIENT_NUMBER_LEN] = '\0';
 
   evt.number.bd_addr = client_cb->peer_addr;
@@ -745,7 +760,7 @@ void bta_hf_client_clcc(tBTA_HF_CLIENT_CB* client_cb, uint32_t idx, bool incomin
 
   if (number) {
     evt.clcc.number_present = true;
-    strlcpy(evt.clcc.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
+    osi_strlcpy(evt.clcc.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
     evt.clcc.number[BTA_HF_CLIENT_NUMBER_LEN] = '\0';
   }
 
@@ -767,17 +782,17 @@ void bta_hf_client_cnum(tBTA_HF_CLIENT_CB* client_cb, char* number, uint16_t ser
   tBTA_HF_CLIENT evt = {};
 
   evt.cnum.service = service;
-  strlcpy(evt.cnum.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
+  osi_strlcpy(evt.cnum.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
   evt.cnum.number[BTA_HF_CLIENT_NUMBER_LEN] = '\0';
 
   evt.cnum.bd_addr = client_cb->peer_addr;
   bta_hf_client_app_callback(BTA_HF_CLIENT_CNUM_EVT, &evt);
 }
 
-void bta_hf_client_unknown_response(tBTA_HF_CLIENT_CB* client_cb, const char* evt_buffer) {
+static void bta_hf_client_unknown_response(tBTA_HF_CLIENT_CB* client_cb, const char* evt_buffer) {
   tBTA_HF_CLIENT evt = {};
 
-  strlcpy(evt.unknown.event_string, evt_buffer, BTA_HF_CLIENT_UNKNOWN_EVENT_LEN + 1);
+  osi_strlcpy(evt.unknown.event_string, evt_buffer, BTA_HF_CLIENT_UNKNOWN_EVENT_LEN + 1);
   evt.unknown.event_string[BTA_HF_CLIENT_UNKNOWN_EVENT_LEN] = '\0';
 
   evt.unknown.bd_addr = client_cb->peer_addr;
@@ -799,7 +814,7 @@ void bta_hf_client_binp(tBTA_HF_CLIENT_CB* client_cb, char* number) {
 
   memset(&evt, 0, sizeof(evt));
 
-  strlcpy(evt.number.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
+  osi_strlcpy(evt.number.number, number, BTA_HF_CLIENT_NUMBER_LEN + 1);
   evt.number.number[BTA_HF_CLIENT_NUMBER_LEN] = '\0';
 
   evt.number.bd_addr = client_cb->peer_addr;
@@ -1463,7 +1478,7 @@ static char* bta_hf_client_parse_rejectlisted(tBTA_HF_CLIENT_CB* client_cb, char
   return buffer;
 }
 
-static char* bta_hf_client_skip_unknown(tBTA_HF_CLIENT_CB* client_cb, char* buffer) {
+static char* bta_hf_client_skip_unknown(tBTA_HF_CLIENT_CB* /*client_cb*/, char* buffer) {
   char* start;
   char* tmp;
 
@@ -1503,7 +1518,7 @@ static char* bta_hf_client_process_unknown(tBTA_HF_CLIENT_CB* client_cb, char* b
 
   char tmp_buf[BTA_HF_CLIENT_UNKNOWN_EVENT_LEN];
   if (evt_size < BTA_HF_CLIENT_UNKNOWN_EVENT_LEN) {
-    strlcpy(tmp_buf, start, evt_size);
+    osi_strlcpy(tmp_buf, start, evt_size);
     bta_hf_client_unknown_response(client_cb, tmp_buf);
     AT_CHECK_RN(end);
   } else {
@@ -2146,7 +2161,8 @@ void bta_hf_client_send_at_bia(tBTA_HF_CLIENT_CB* client_cb) {
   bta_hf_client_send_at(client_cb, BTA_HF_CLIENT_AT_BIA, buf, at_len);
 }
 
-void bta_hf_client_send_at_vendor_specific_cmd(tBTA_HF_CLIENT_CB* client_cb, const char* str) {
+static void bta_hf_client_send_at_vendor_specific_cmd(tBTA_HF_CLIENT_CB* client_cb,
+                                                      const char* str) {
   char buf[BTA_HF_CLIENT_AT_MAX_LEN];
 
   log::verbose("");
@@ -2163,7 +2179,7 @@ void bta_hf_client_send_at_vendor_specific_cmd(tBTA_HF_CLIENT_CB* client_cb, con
   bta_hf_client_send_at(client_cb, BTA_HF_CLIENT_AT_VENDOR_SPECIFIC, buf, at_len);
 }
 
-void bta_hf_client_send_at_android(tBTA_HF_CLIENT_CB* client_cb, const char* str) {
+static void bta_hf_client_send_at_android(tBTA_HF_CLIENT_CB* client_cb, const char* str) {
   char buf[BTA_HF_CLIENT_AT_MAX_LEN];
   int at_len;
 

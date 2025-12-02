@@ -27,8 +27,8 @@ namespace le_audio {
 
 using ::android::hardware::bluetooth::audio::V2_1::PcmParameters;
 using ::bluetooth::audio::hidl::BluetoothAudioCtrlAck;
-using ::bluetooth::le_audio::set_configurations::AudioSetConfiguration;
-using ::bluetooth::le_audio::set_configurations::CodecConfigSetting;
+using ::bluetooth::le_audio::types::AudioSetConfiguration;
+using ::bluetooth::le_audio::types::CodecConfigSetting;
 
 using ::bluetooth::audio::le_audio::StartRequestState;
 
@@ -59,7 +59,6 @@ public:
   LeAudioTransport(void (*flush)(void), StreamCallbacks stream_cb, PcmParameters pcm_config);
 
   BluetoothAudioCtrlAck StartRequest();
-  BluetoothAudioCtrlAck StartRequestV2();
 
   BluetoothAudioCtrlAck SuspendRequest();
 
@@ -107,7 +106,6 @@ public:
   ~LeAudioSinkTransport();
 
   BluetoothAudioCtrlAck StartRequest() override;
-  BluetoothAudioCtrlAck StartRequestV2();
 
   BluetoothAudioCtrlAck SuspendRequest() override;
 

@@ -17,8 +17,8 @@
 #define LOG_TAG "bt_bta_dm"
 
 #include <base/functional/bind.h>
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 
 #include <string>
@@ -38,7 +38,6 @@
 #include "stack/include/sdp_status.h"
 #include "stack/sdp/sdpint.h"  // is_sdp_pbap_pce_disabled
 #include "storage/config_keys.h"
-#include "types/raw_address.h"
 
 #ifdef TARGET_FLOSS
 #include "stack/include/srvc_api.h"
@@ -214,7 +213,6 @@ void bta_dm_sdp_result(tSDP_STATUS sdp_result, tBTA_DM_SDP_STATE* sdp_state) {
       } else { /* regular one service per search or PNP search */
         break;
       }
-
     } while (sdp_state->service_index <= BTA_MAX_SERVICE_ID);
 
     log::verbose("services_found = {:04x}", sdp_state->services_found);
@@ -255,14 +253,14 @@ void bta_dm_sdp_result(tSDP_STATUS sdp_result, tBTA_DM_SDP_STATE* sdp_state) {
     /* callbacks */
     /* start next bd_addr if necessary */
     BTM_LogHistory(kBtmLogTag, sdp_state->bd_addr, "Discovery completed",
-                   base::StringPrintf("Result:%s services_found:0x%x service_index:0x%d",
-                                      sdp_result_text(sdp_result).c_str(),
-                                      sdp_state->services_found, sdp_state->service_index));
+                   std::format("Result:{} services_found:0x{:x} service_index:0x{}",
+                               sdp_result_text(sdp_result), sdp_state->services_found,
+                               sdp_state->service_index));
 
     // Copy the raw_data to the discovery result structure
     if (p_sdp_db != NULL && p_sdp_db->raw_used != 0 && p_sdp_db->raw_data != NULL) {
       log::verbose("raw_data used = 0x{:x} raw_data_ptr = 0x{}", p_sdp_db->raw_used,
-                   fmt::ptr(p_sdp_db->raw_data));
+                   std::format_ptr(p_sdp_db->raw_data));
 
       p_sdp_db->raw_data = NULL;  // no need to free this - it is a global assigned.
       p_sdp_db->raw_used = 0;
@@ -282,7 +280,7 @@ void bta_dm_sdp_result(tSDP_STATUS sdp_result, tBTA_DM_SDP_STATE* sdp_state) {
     bta_dm_sdp_finished(sdp_state->bd_addr, result, uuid_list, gatt_uuids);
   } else {
     BTM_LogHistory(kBtmLogTag, sdp_state->bd_addr, "Discovery failed",
-                   base::StringPrintf("Result:%s", sdp_result_text(sdp_result).c_str()));
+                   std::format("Result:{}", sdp_result_text(sdp_result)));
     log::error("SDP connection failed {}", sdp_status_text(sdp_result));
 
     /* not able to connect go to next device */
@@ -360,17 +358,3 @@ void bta_dm_sdp_find_services(tBTA_DM_SDP_STATE* sdp_state) {
   }
   sdp_state->service_index++;
 }
-
-namespace bluetooth {
-namespace legacy {
-namespace testing {
-
-void bta_dm_sdp_find_services(tBTA_DM_SDP_STATE* sdp_state) {
-  ::bta_dm_sdp_find_services(sdp_state);
-}
-
-void store_avrcp_profile_feature(tSDP_DISC_REC* sdp_rec) { ::store_avrcp_profile_feature(sdp_rec); }
-
-}  // namespace testing
-}  // namespace legacy
-}  // namespace bluetooth

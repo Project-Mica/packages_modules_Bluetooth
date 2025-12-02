@@ -26,13 +26,13 @@
 
 #include "stack/include/port_api.h"
 
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 
 #include "internal_include/bt_trace.h"
-#include "os/logging/log_adapter.h"
 #include "osi/include/allocator.h"
 #include "osi/include/mutex.h"
 #include "stack/include/bt_hdr.h"
@@ -41,7 +41,6 @@
 #include "stack/include/btm_log_history.h"
 #include "stack/include/rfcdefs.h"
 #include "stack/rfcomm/rfc_int.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
@@ -97,6 +96,7 @@ const char kBtmLogTag[] = "RFCOMM";
  *                                 connection up/down events.
  *                  sec_mask     - bitmask of BTM_SEC_* values indicating the
  *                                 minimum security requirements for this
+ *                  cfg          - optional configurations for the connection
  *connection Notes:
  *
  * Server can call this function with the same scn parameter multiple times if
@@ -110,7 +110,8 @@ const char kBtmLogTag[] = "RFCOMM";
  ******************************************************************************/
 int RFCOMM_CreateConnectionWithSecurity(uint16_t uuid, uint8_t scn, bool is_server, uint16_t mtu,
                                         const RawAddress& bd_addr, uint16_t* p_handle,
-                                        tPORT_MGMT_CALLBACK* p_mgmt_callback, uint16_t sec_mask) {
+                                        tPORT_MGMT_CALLBACK* p_mgmt_callback, uint16_t sec_mask,
+                                        RfcommCfgInfo cfg) {
   *p_handle = 0;
 
   if ((scn == 0) || (scn > RFCOMM_MAX_SCN)) {
@@ -124,7 +125,7 @@ int RFCOMM_CreateConnectionWithSecurity(uint16_t uuid, uint8_t scn, bool is_serv
   // multiplexer channel, DLCI should be odd.
   uint8_t dlci;
   tRFC_MCB* p_mcb = port_find_mcb(bd_addr);
-  if (p_mcb && !p_mcb->is_initiator && !is_server) {
+  if (p_mcb != nullptr && !p_mcb->is_initiator && !is_server) {
     dlci = static_cast<uint8_t>((scn << 1) + 1);
   } else {
     dlci = (scn << 1);
@@ -141,9 +142,9 @@ int RFCOMM_CreateConnectionWithSecurity(uint16_t uuid, uint8_t scn, bool is_serv
         log::error(
                 "already at opened state {}, RFC_state={}, MCB_state={}, "
                 "bd_addr={}, scn={}, is_server={}, mtu={}, uuid=0x{:x}, dlci={}, p_mcb={}, port={}",
-                static_cast<int>(p_port->state), static_cast<int>(p_port->rfc.state),
+                static_cast<int>(p_port->state), static_cast<int>(p_port->rfc.sm_cb.state),
                 p_port->rfc.p_mcb ? p_port->rfc.p_mcb->state : 0, bd_addr, scn, is_server, mtu,
-                uuid, dlci, fmt::ptr(p_mcb), p_port->handle);
+                uuid, dlci, std::format_ptr(p_mcb), p_port->handle);
         *p_handle = p_port->handle;
         return PORT_ALREADY_OPENED;
       }
@@ -198,6 +199,15 @@ int RFCOMM_CreateConnectionWithSecurity(uint16_t uuid, uint8_t scn, bool is_serv
     p_port->mtu = rfcomm_mtu;
   }
 
+  // Set the optional configuration for future use when the server or client negotiates the
+  // parameters with the peer device.
+  p_port->rfc_cfg_info = cfg;
+  // Update the local mtu with the optional configuration if set by the app
+  if (p_port->rfc_cfg_info.rx_mtu_present) {
+    p_port->mtu =
+            (p_port->rfc_cfg_info.rx_mtu < rfcomm_mtu) ? p_port->rfc_cfg_info.rx_mtu : rfcomm_mtu;
+  }
+
   // Other states
   // server doesn't need to release port when closing
   if (is_server) {
@@ -214,19 +224,18 @@ int RFCOMM_CreateConnectionWithSecurity(uint16_t uuid, uint8_t scn, bool is_serv
   log::info(
           "bd_addr={}, scn={}, is_server={}, mtu={}, uuid=0x{:x}, dlci={}, "
           "signal_state=0x{:x}, p_port={}",
-          bd_addr, scn, is_server, mtu, uuid, dlci, p_port->default_signal_state, fmt::ptr(p_port));
+          bd_addr, scn, is_server, mtu, uuid, dlci, p_port->default_signal_state,
+          std::format_ptr(p_port));
 
   // If this is not initiator of the connection need to just wait
   if (p_port->is_server) {
-    BTM_LogHistory(
-            kBtmLogTag, bd_addr, "Server started",
-            base::StringPrintf("handle:%hu scn:%hhu dlci:%hhu mtu:%hu", *p_handle, scn, dlci, mtu));
+    BTM_LogHistory(kBtmLogTag, bd_addr, "Server started",
+                   std::format("handle:{} scn:{} dlci:{} mtu:{}", *p_handle, scn, dlci, mtu));
     return PORT_SUCCESS;
   }
 
-  BTM_LogHistory(
-          kBtmLogTag, bd_addr, "Connection opened",
-          base::StringPrintf("handle:%hu scn:%hhu dlci:%hhu mtu:%hu", *p_handle, scn, dlci, mtu));
+  BTM_LogHistory(kBtmLogTag, bd_addr, "Connection opened",
+                 std::format("handle:{} scn:{} dlci:{} mtu:{}", *p_handle, scn, dlci, mtu));
 
   // Open will be continued after security checks are passed
   return port_open_continue(p_port);
@@ -256,11 +265,11 @@ int RFCOMM_ControlReqFromBTSOCK(uint8_t dlci, const RawAddress& bd_addr, uint8_t
                                 uint8_t break_signal, uint8_t discard_buffers,
                                 uint8_t break_signal_seq, bool fc) {
   tRFC_MCB* p_mcb = port_find_mcb(bd_addr);
-  if (!p_mcb) {
+  if (p_mcb == nullptr) {
     return PORT_BAD_BD_ADDR;
   }
   tPORT* p_port = port_find_mcb_dlci_port(p_mcb, dlci);
-  if (!p_port) {
+  if (p_port == nullptr) {
     return PORT_NOT_OPENED;
   }
   p_port->local_ctrl.modem_signal = modem_signal;
@@ -305,10 +314,9 @@ int RFCOMM_RemoveConnection(uint16_t handle) {
 
   const RawAddress bd_addr =
           (p_port->rfc.p_mcb) ? (p_port->rfc.p_mcb->bd_addr) : (RawAddress::kEmpty);
-  BTM_LogHistory(
-          kBtmLogTag, bd_addr, "Connection closed",
-          base::StringPrintf("handle:%hu scn:%hhu dlci:%hhu is_server:%s", handle, p_port->scn,
-                             p_port->dlci, p_port->is_server ? "true" : "false"));
+  BTM_LogHistory(kBtmLogTag, bd_addr, "Connection closed",
+                 std::format("handle:{} scn:{} dlci:{} is_server:{}", handle, p_port->scn,
+                             p_port->dlci, p_port->is_server));
 
   p_port->state = PORT_CONNECTION_STATE_CLOSING;
 
@@ -344,10 +352,9 @@ int RFCOMM_RemoveServer(uint16_t handle) {
 
   const RawAddress bd_addr =
           (p_port->rfc.p_mcb) ? (p_port->rfc.p_mcb->bd_addr) : (RawAddress::kEmpty);
-  BTM_LogHistory(
-          kBtmLogTag, bd_addr, "Server stopped",
-          base::StringPrintf("handle:%hu scn:%hhu dlci:%hhu is_server:%s", handle, p_port->scn,
-                             p_port->dlci, p_port->is_server ? "true" : "false"));
+  BTM_LogHistory(kBtmLogTag, bd_addr, "Server stopped",
+                 std::format("handle:{} scn:{} dlci:{} is_server:{}", handle, p_port->scn,
+                             p_port->dlci, p_port->is_server));
 
   /* this port will be deallocated after closing */
   p_port->keep_port_handle = false;
@@ -359,7 +366,7 @@ int RFCOMM_RemoveServer(uint16_t handle) {
 }
 
 int PORT_SetEventMaskAndCallback(uint16_t handle, uint32_t mask, tPORT_CALLBACK* p_port_cb) {
-  log::verbose("PORT_SetEventMask() handle:{} mask:0x{:x}", handle, mask);
+  log::verbose("handle:{} mask:0x{:x}", handle, mask);
   tPORT* p_port = get_port_from_handle(handle);
   if (p_port == nullptr) {
     log::error("Unable to get RFCOMM port control block bad handle:{}", handle);
@@ -385,14 +392,13 @@ int PORT_SetEventMaskAndCallback(uint16_t handle, uint32_t mask, tPORT_CALLBACK*
  * Parameters:      handle     - Handle returned in the RFCOMM_CreateConnection
  *
  ******************************************************************************/
-
 int PORT_ClearKeepHandleFlag(uint16_t handle) {
   tPORT* p_port = get_port_from_handle(handle);
   if (p_port == nullptr) {
     log::error("Unable to get RFCOMM port control block bad handle:{}", handle);
     return PORT_BAD_HANDLE;
   }
-  p_port->keep_port_handle = 0;
+  p_port->keep_port_handle = false;
   return PORT_SUCCESS;
 }
 
@@ -410,7 +416,7 @@ int PORT_ClearKeepHandleFlag(uint16_t handle) {
  *
  ******************************************************************************/
 int PORT_SetDataCOCallback(uint16_t handle, tPORT_DATA_CO_CALLBACK* p_port_cb) {
-  log::verbose("PORT_SetDataCOCallback() handle:{} cb 0x{}", handle, fmt::ptr(p_port_cb));
+  log::verbose("handle:{} cb 0x{}", handle, std::format_ptr(p_port_cb));
 
   tPORT* p_port = get_port_from_handle(handle);
   if (p_port == nullptr) {
@@ -445,72 +451,33 @@ int PORT_CheckConnection(uint16_t handle, RawAddress* bd_addr, uint16_t* p_lcid)
     return PORT_BAD_HANDLE;
   }
   log::verbose("handle={}, in_use={}, port_state={}, p_mcb={}, peer_ready={}, rfc_state={}", handle,
-               p_port->in_use, p_port->state, fmt::ptr(p_port->rfc.p_mcb),
-               p_port->rfc.p_mcb ? p_port->rfc.p_mcb->peer_ready : -1, p_port->rfc.state);
+               p_port->in_use, p_port->state, std::format_ptr(p_port->rfc.p_mcb),
+               p_port->rfc.p_mcb ? p_port->rfc.p_mcb->peer_ready : -1, p_port->rfc.sm_cb.state);
 
   if (!p_port->in_use || (p_port->state == PORT_CONNECTION_STATE_CLOSED)) {
     return PORT_NOT_OPENED;
   }
 
   if (!p_port->rfc.p_mcb || !p_port->rfc.p_mcb->peer_ready ||
-      (p_port->rfc.state != RFC_STATE_OPENED)) {
+      (p_port->rfc.sm_cb.state != RFC_STATE_OPENED)) {
     return PORT_LINE_ERR;
   }
 
   *bd_addr = p_port->rfc.p_mcb->bd_addr;
-  if (p_lcid) {
+  if (p_lcid != nullptr) {
     *p_lcid = p_port->rfc.p_mcb->lcid;
   }
 
   return PORT_SUCCESS;
 }
 
-/*******************************************************************************
- *
- * Function         PORT_IsOpening
- *
- * Description      This function returns true if there is any RFCOMM connection
- *                  opening in process.
- *
- * Parameters:      true if any connection opening is found
- *                  bd_addr    - bd_addr of the peer
- *
- ******************************************************************************/
 static const tPORT* get_port_from_mcb(const tRFC_MCB* multiplexer_cb) {
-  tPORT* p_port = nullptr;
-
   for (tPORT& port : rfc_cb.port.port) {
     if (port.rfc.p_mcb == multiplexer_cb) {
       return &port;
     }
   }
   return nullptr;
-}
-
-bool PORT_IsOpening(RawAddress* bd_addr) {
-  /* Check for any rfc_mcb which is in the middle of opening. */
-  for (auto& multiplexer_cb : rfc_cb.port.rfc_mcb) {
-    if ((multiplexer_cb.state > RFC_MX_STATE_IDLE) &&
-        (multiplexer_cb.state < RFC_MX_STATE_CONNECTED)) {
-      *bd_addr = multiplexer_cb.bd_addr;
-      log::info("Found a rfc_mcb in the middle of opening a port, returning true");
-      return true;
-    }
-
-    if (multiplexer_cb.state == RFC_MX_STATE_CONNECTED) {
-      const tPORT* p_port = get_port_from_mcb(&multiplexer_cb);
-      log::info("RFC_MX_STATE_CONNECTED, found_port={}, tRFC_PORT_STATE={}",
-                (p_port != nullptr) ? "T" : "F", (p_port != nullptr) ? p_port->rfc.state : 0);
-      if ((p_port == nullptr) || (p_port->rfc.state < RFC_STATE_OPENED)) {
-        /* Port is not established yet. */
-        *bd_addr = multiplexer_cb.bd_addr;
-        log::info("In RFC_MX_STATE_CONNECTED but port is not established yet, returning true");
-        return true;
-      }
-    }
-  }
-  log::info("false");
-  return false;
 }
 
 /*******************************************************************************
@@ -545,12 +512,16 @@ bool PORT_IsCollisionDetected(RawAddress bd_addr) {
     if (multiplexer_cb.state == RFC_MX_STATE_CONNECTED) {
       const tPORT* p_port = get_port_from_mcb(&multiplexer_cb);
       log::info("RFC_MX_STATE_CONNECTED, found_port={}, tRFC_PORT_STATE={}",
-                (p_port != nullptr) ? "T" : "F", (p_port != nullptr) ? p_port->rfc.state : 0);
-      if ((p_port == nullptr) || (p_port->rfc.state < RFC_STATE_OPENED)) {
-        // Port is not established yet
-        log::info(
-                "In RFC_MX_STATE_CONNECTED but port is not established yet, "
-                "returning true");
+                (p_port != nullptr) ? "T" : "F", (p_port != nullptr) ? p_port->rfc.sm_cb.state : 0);
+      if ((com_android_bluetooth_flags_donot_collide_with_closed_port()) &&
+          ((p_port == nullptr) || (p_port->rfc.sm_cb.state > RFC_STATE_CLOSED &&
+                                   p_port->rfc.sm_cb.state < RFC_STATE_OPENED))) {
+        log::info("In RFC_MX_STATE_CONNECTED but port is being established, returning true");
+        return true;
+      }
+      if ((!com_android_bluetooth_flags_donot_collide_with_closed_port()) &&
+          ((p_port == nullptr) || p_port->rfc.sm_cb.state < RFC_STATE_OPENED)) {
+        log::info("In RFC_MX_STATE_CONNECTED but port is not established yet, returning true");
         return true;
       }
     }
@@ -561,21 +532,68 @@ bool PORT_IsCollisionDetected(RawAddress bd_addr) {
 
 /*******************************************************************************
  *
- * Function         PORT_SetState
+ * Function         PORT_SetAppUid
  *
- * Description      This function configures connection according to the
- *                  specifications in the tPORT_STATE structure.
+ * Description      This function sets app_uid in port structure
  *
  * Parameters:      handle     - Handle returned in the RFCOMM_CreateConnection
- *                  p_settings - Pointer to a tPORT_STATE structure containing
+ *                  app_uid    - Uid of app that requested the socket
+ *
+ ******************************************************************************/
+int PORT_SetAppUid(uint16_t handle, uint32_t app_uid) {
+  tPORT* p_port = get_port_from_handle(handle);
+
+  if (p_port == nullptr) {
+    log::error("Unable to get RFCOMM port control block bad handle:{}", handle);
+    return PORT_BAD_HANDLE;
+  }
+
+  p_port->app_uid = app_uid;
+
+  return PORT_SUCCESS;
+}
+
+/*******************************************************************************
+ *
+ * Function         PORT_SetSdpDuration
+ *
+ * Description      This function saves calculated SDP duration (in
+ *                  milliseconds) to ports structure
+ *
+ * Parameters:      handle          - Handle returned in RFCOMM_CreateConnection
+ *                  sdp_duration_ms - Time spent doing sdp
+ *
+ ******************************************************************************/
+int PORT_SetSdpDuration(uint16_t handle, uint64_t sdp_duration_ms) {
+  tPORT* p_port = get_port_from_handle(handle);
+
+  if (p_port == nullptr) {
+    log::error("Unable to get RFCOMM port control block bad handle:{}", handle);
+    return PORT_BAD_HANDLE;
+  }
+
+  p_port->sdp_duration_ms = sdp_duration_ms;
+
+  return PORT_SUCCESS;
+}
+
+/*******************************************************************************
+ *
+ * Function         PORT_SetSettings
+ *
+ * Description      This function configures connection according to the
+ *                  specifications in the PortSettings structure.
+ *
+ * Parameters:      handle     - Handle returned in the RFCOMM_CreateConnection
+ *                  p_settings - Pointer to a PortSettings structure containing
  *                               configuration information for the connection.
  *
  *
  ******************************************************************************/
-int PORT_SetState(uint16_t handle, tPORT_STATE* p_settings) {
+int PORT_SetSettings(uint16_t handle, PortSettings* p_settings) {
   uint8_t baud_rate;
 
-  log::verbose("PORT_SetState() handle:{}", handle);
+  log::verbose("handle:{}", handle);
   tPORT* p_port = get_port_from_handle(handle);
   if (p_port == nullptr) {
     log::error("Unable to get RFCOMM port control block bad handle:{}", handle);
@@ -590,10 +608,10 @@ int PORT_SetState(uint16_t handle, tPORT_STATE* p_settings) {
     return PORT_LINE_ERR;
   }
 
-  log::verbose("PORT_SetState() handle:{} FC_TYPE:0x{:x}", handle, p_settings->fc_type);
+  log::verbose("handle:{} FC_TYPE:0x{:x}", handle, p_settings->fc_type);
 
-  baud_rate = p_port->user_port_pars.baud_rate;
-  p_port->user_port_pars = *p_settings;
+  baud_rate = p_port->user_port_settings.baud_rate;
+  p_port->user_port_settings = *p_settings;
 
   /* for now we've been asked to pass only baud rate */
   if (baud_rate != p_settings->baud_rate) {
@@ -604,18 +622,18 @@ int PORT_SetState(uint16_t handle, tPORT_STATE* p_settings) {
 
 /*******************************************************************************
  *
- * Function         PORT_GetState
+ * Function         PORT_GetSettings
  *
- * Description      This function is called to fill tPORT_STATE structure
+ * Description      This function is called to fill PortSettings structure
  *                  with the curremt control settings for the port
  *
  * Parameters:      handle     - Handle returned in the RFCOMM_CreateConnection
- *                  p_settings - Pointer to a tPORT_STATE structure in which
+ *                  p_settings - Pointer to a PortSettings structure in which
  *                               configuration information is returned.
  *
  ******************************************************************************/
-int PORT_GetState(uint16_t handle, tPORT_STATE* p_settings) {
-  log::verbose("PORT_GetState() handle:{}", handle);
+int PORT_GetSettings(uint16_t handle, PortSettings* p_settings) {
+  log::verbose("handle:{}", handle);
 
   tPORT* p_port = get_port_from_handle(handle);
   if (p_port == nullptr) {
@@ -631,7 +649,7 @@ int PORT_GetState(uint16_t handle, tPORT_STATE* p_settings) {
     return PORT_LINE_ERR;
   }
 
-  *p_settings = p_port->user_port_pars;
+  *p_settings = p_port->user_port_settings;
   return PORT_SUCCESS;
 }
 
@@ -653,7 +671,7 @@ int PORT_FlowControl_MaxCredit(uint16_t handle, bool enable) {
   bool old_fc;
   uint32_t events;
 
-  log::verbose("PORT_FlowControl() handle:{} enable: {}", handle, enable);
+  log::verbose("handle:{} enable: {}", handle, enable);
 
   tPORT* p_port = get_port_from_handle(handle);
   if (p_port == nullptr) {
@@ -720,7 +738,7 @@ int PORT_ReadData(uint16_t handle, char* p_data, uint16_t max_len, uint16_t* p_l
   BT_HDR* p_buf;
   uint16_t count;
 
-  log::verbose("PORT_ReadData() handle:{} max_len:{}", handle, max_len);
+  log::verbose("handle:{} max_len:{}", handle, max_len);
 
   /* Initialize this in case of an error */
   *p_len = 0;
@@ -752,7 +770,7 @@ int PORT_ReadData(uint16_t handle, char* p_data, uint16_t max_len, uint16_t* p_l
 
   while (max_len) {
     p_buf = (BT_HDR*)fixed_queue_try_peek_first(p_port->rx.queue);
-    if (p_buf == NULL) {
+    if (p_buf == nullptr) {
       break;
     }
 
@@ -793,10 +811,9 @@ int PORT_ReadData(uint16_t handle, char* p_data, uint16_t max_len, uint16_t* p_l
   }
 
   if (*p_len == 1) {
-    log::verbose("PORT_ReadData queue:{} returned:{} {:x}", p_port->rx.queue_size, *p_len,
-                 p_data[0]);
+    log::verbose("queue:{} returned:{} {:x}", p_port->rx.queue_size, *p_len, p_data[0]);
   } else {
-    log::verbose("PORT_ReadData queue:{} returned:{}", p_port->rx.queue_size, *p_len);
+    log::verbose("queue:{} returned:{}", p_port->rx.queue_size, *p_len);
   }
 
   /* If rfcomm suspended traffic from the peer based on the rx_queue_size */
@@ -820,7 +837,7 @@ int PORT_ReadData(uint16_t handle, char* p_data, uint16_t max_len, uint16_t* p_l
 static int port_write(tPORT* p_port, BT_HDR* p_buf) {
   /* We should not allow to write data in to server port when connection is not
    * opened */
-  if (p_port->is_server && (p_port->rfc.state != RFC_STATE_OPENED)) {
+  if (p_port->is_server && (p_port->rfc.sm_cb.state != RFC_STATE_OPENED)) {
     osi_free(p_buf);
     return PORT_CLOSED;
   }
@@ -829,12 +846,12 @@ static int port_write(tPORT* p_port, BT_HDR* p_buf) {
   /* Peer is not ready or Port is not yet opened or initial port control */
   /* command has not been sent */
   if (p_port->tx.peer_fc || !p_port->rfc.p_mcb || !p_port->rfc.p_mcb->peer_ready ||
-      (p_port->rfc.state != RFC_STATE_OPENED) ||
+      (p_port->rfc.sm_cb.state != RFC_STATE_OPENED) ||
       ((p_port->port_ctrl & (PORT_CTRL_REQ_SENT | PORT_CTRL_IND_RECEIVED)) !=
        (PORT_CTRL_REQ_SENT | PORT_CTRL_IND_RECEIVED))) {
     if ((p_port->tx.queue_size > PORT_TX_CRITICAL_WM) ||
         (fixed_queue_length(p_port->tx.queue) > PORT_TX_BUF_CRITICAL_WM)) {
-      log::warn("PORT_Write: Queue size: {}", p_port->tx.queue_size);
+      log::warn("Queue size: {}", p_port->tx.queue_size);
 
       osi_free(p_buf);
 
@@ -846,20 +863,18 @@ static int port_write(tPORT* p_port, BT_HDR* p_buf) {
     }
 
     log::verbose(
-            "PORT_Write : Data is enqueued. flow disabled {} peer_ready {} state {} ctrl_state "
+            "Data is enqueued. flow disabled {} peer_ready {} state {} ctrl_state "
             "{:x}",
             p_port->tx.peer_fc, p_port->rfc.p_mcb && p_port->rfc.p_mcb->peer_ready,
-            p_port->rfc.state, p_port->port_ctrl);
+            p_port->rfc.sm_cb.state, p_port->port_ctrl);
 
     fixed_queue_enqueue(p_port->tx.queue, p_buf);
     p_port->tx.queue_size += p_buf->len;
 
     return PORT_CMD_PENDING;
   } else {
-    log::verbose("PORT_Write : Data is being sent");
-
-    RFCOMM_DataReq(p_port->rfc.p_mcb, p_port->dlci, p_buf);
-    return PORT_SUCCESS;
+    log::verbose("Data is being sent");
+    return RFCOMM_DataReq(p_port->rfc.p_mcb, p_port->dlci, p_buf);
   }
 }
 
@@ -881,7 +896,7 @@ int PORT_WriteDataCO(uint16_t handle, int* p_len) {
   int rc = 0;
   uint16_t length;
 
-  log::verbose("PORT_WriteDataCO() handle:{}", handle);
+  log::verbose("handle:{}", handle);
   *p_len = 0;
 
   tPORT* p_port = get_port_from_handle(handle);
@@ -891,12 +906,12 @@ int PORT_WriteDataCO(uint16_t handle, int* p_len) {
   }
 
   if (!p_port->in_use || (p_port->state == PORT_CONNECTION_STATE_CLOSED)) {
-    log::warn("PORT_WriteDataByFd() no port state:{}", p_port->state);
+    log::warn("no port state:{}", p_port->state);
     return PORT_NOT_OPENED;
   }
 
   if (!p_port->peer_mtu) {
-    log::error("PORT_WriteDataByFd() peer_mtu:{}", p_port->peer_mtu);
+    log::error("peer_mtu:{}", p_port->peer_mtu);
     return PORT_UNKNOWN_ERROR;
   }
   int available = 0;
@@ -983,11 +998,11 @@ int PORT_WriteDataCO(uint16_t handle, int* p_len) {
       return PORT_UNKNOWN_ERROR;
     }
 
-    log::verbose("PORT_WriteData {} bytes", length);
+    log::verbose("{} bytes", length);
 
     rc = port_write(p_port, p_buf);
 
-    /* If queue went below the threashold need to send flow control */
+    /* If queue went below the threshold need to send flow control */
     event |= port_flow_control_user(p_port);
 
     if (rc == PORT_SUCCESS) {
@@ -1035,7 +1050,7 @@ int PORT_WriteData(uint16_t handle, const char* p_data, uint16_t max_len, uint16
   int rc = 0;
   uint16_t length;
 
-  log::verbose("PORT_WriteData() max_len:{}", max_len);
+  log::verbose("max_len:{}", max_len);
 
   *p_len = 0;
 
@@ -1046,7 +1061,7 @@ int PORT_WriteData(uint16_t handle, const char* p_data, uint16_t max_len, uint16
   }
 
   if (!p_port->in_use || (p_port->state == PORT_CONNECTION_STATE_CLOSED)) {
-    log::warn("PORT_WriteData() no port state:{}", p_port->state);
+    log::warn("no port state:{}", p_port->state);
     return PORT_NOT_OPENED;
   }
 
@@ -1055,7 +1070,7 @@ int PORT_WriteData(uint16_t handle, const char* p_data, uint16_t max_len, uint16
   }
 
   if (!max_len || !p_port->peer_mtu) {
-    log::error("PORT_WriteData() peer_mtu:{}", p_port->peer_mtu);
+    log::error("peer_mtu:{}", p_port->peer_mtu);
     return PORT_UNKNOWN_ERROR;
   }
 
@@ -1069,7 +1084,7 @@ int PORT_WriteData(uint16_t handle, const char* p_data, uint16_t max_len, uint16
   mutex_global_lock();
 
   p_buf = (BT_HDR*)fixed_queue_try_peek_last(p_port->tx.queue);
-  if ((p_buf != NULL) && ((p_buf->len + max_len) <= p_port->peer_mtu) &&
+  if ((p_buf != nullptr) && ((p_buf->len + max_len) <= p_port->peer_mtu) &&
       ((p_buf->len + max_len) <= length)) {
     memcpy((uint8_t*)(p_buf + 1) + p_buf->offset + p_buf->len, p_data, max_len);
     p_port->tx.queue_size += max_len;
@@ -1107,11 +1122,11 @@ int PORT_WriteData(uint16_t handle, const char* p_data, uint16_t max_len, uint16
 
     memcpy((uint8_t*)(p_buf + 1) + p_buf->offset, p_data, length);
 
-    log::verbose("PORT_WriteData {} bytes", length);
+    log::verbose("{} bytes", length);
 
     rc = port_write(p_port, p_buf);
 
-    /* If queue went below the threashold need to send flow control */
+    /* If queue went below the threshold need to send flow control */
     event |= port_flow_control_user(p_port);
 
     if (rc == PORT_SUCCESS) {
@@ -1148,7 +1163,7 @@ int PORT_WriteData(uint16_t handle, const char* p_data, uint16_t max_len, uint16
  * Description      This function is called to initialize RFCOMM layer
  *
  ******************************************************************************/
-void RFCOMM_Init(void) {
+void RFCOMM_Init() {
   memset(&rfc_cb, 0, sizeof(tRFC_CB)); /* Init RFCOMM control block */
   rfc_lcid_mcb = {};
 
@@ -1192,5 +1207,55 @@ int PORT_GetSecurityMask(uint16_t handle, uint16_t* sec_mask) {
     return PORT_BAD_HANDLE;
   }
   *sec_mask = p_port->sec_mask;
+  return PORT_SUCCESS;
+}
+
+int PORT_GetChannelInfo(uint16_t handle, uint16_t* local_mtu, uint16_t* remote_mtu,
+                        uint16_t* local_credit, uint16_t* remote_credit, uint16_t* local_cid,
+                        uint16_t* remote_cid, uint16_t* dlci, uint16_t* max_frame_size,
+                        uint16_t* acl_handle, bool* mux_initiator) {
+  log::verbose("PORT_GetChannelInfo() handle:{}", handle);
+
+  tPORT* p_port = get_port_from_handle(handle);
+  if (p_port == nullptr) {
+    log::error("Unable to get RFCOMM port control block bad handle:{}", handle);
+    return PORT_BAD_HANDLE;
+  }
+
+  if (!p_port->in_use || (p_port->state == PORT_CONNECTION_STATE_CLOSED)) {
+    return PORT_NOT_OPENED;
+  }
+
+  if (p_port->rfc.p_mcb == nullptr || p_port->line_status) {
+    log::warn("PORT_LINE_ERR - p_port->rfc.p_mcb == nullptr:{} p_port->line_status:{}",
+              (p_port->rfc.p_mcb == nullptr) ? "T" : "F", p_port->line_status);
+    return PORT_LINE_ERR;
+  }
+
+  uint16_t rcid, ahandle, lmtu;
+  if (!stack::l2cap::get_interface().L2CA_GetRemoteChannelId(p_port->rfc.p_mcb->lcid, &rcid)) {
+    log::error("L2CA_GetRemoteChannelId failed, local cid: {}", p_port->rfc.p_mcb->lcid);
+    return PORT_PEER_FAILED;
+  }
+
+  if (!stack::l2cap::get_interface().L2CA_GetAclHandle(p_port->rfc.p_mcb->lcid, &ahandle)) {
+    log::error("L2CA_GetAclHandle failed, local cid: {}", p_port->rfc.p_mcb->lcid);
+    return PORT_PEER_FAILED;
+  }
+
+  if (!stack::l2cap::get_interface().L2CA_GetLocalMtu(p_port->rfc.p_mcb->lcid, &lmtu)) {
+    log::error("L2CA_GetLocalMtu failed, local cid: {}", p_port->rfc.p_mcb->lcid);
+    return PORT_PEER_FAILED;
+  }
+  *local_mtu = lmtu;
+  *remote_mtu = p_port->rfc.p_mcb->peer_l2cap_mtu + RFCOMM_MIN_OFFSET + 1;
+  *local_credit = p_port->credit_rx;
+  *remote_credit = p_port->credit_tx;
+  *local_cid = p_port->rfc.p_mcb->lcid;
+  *remote_cid = rcid;
+  *dlci = p_port->dlci;
+  *max_frame_size = p_port->mtu;
+  *acl_handle = ahandle;
+  *mux_initiator = p_port->rfc.p_mcb->is_initiator;
   return PORT_SUCCESS;
 }

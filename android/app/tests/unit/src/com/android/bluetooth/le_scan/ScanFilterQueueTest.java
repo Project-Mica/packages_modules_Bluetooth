@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,8 +22,8 @@ import android.bluetooth.BluetoothUuid;
 import android.bluetooth.le.ScanFilter;
 import android.os.ParcelUuid;
 
+import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.filters.SmallTest;
-import androidx.test.runner.AndroidJUnit4;
 
 import com.google.common.primitives.Bytes;
 
@@ -53,8 +53,6 @@ public class ScanFilterQueueTest {
         byte type = 1;
         byte[] irk = new byte[] {0x02};
         queue.addDeviceAddress(address, type, irk);
-
-        queue.addServiceChanged();
 
         UUID uuid = UUID.randomUUID();
         queue.addUuid(uuid);
@@ -87,42 +85,39 @@ public class ScanFilterQueueTest {
         queue.addAdvertisingDataType(adType, adData, adDataMask);
 
         ScanFilterQueue.Entry[] entries = queue.toArray();
-        int entriesLength = 10;
+        int entriesLength = 9;
         assertThat(entries.length).isEqualTo(entriesLength);
 
         for (ScanFilterQueue.Entry entry : entries) {
             switch (entry.type) {
-                case ScanFilterQueue.TYPE_DEVICE_ADDRESS:
+                case ScanFilterQueue.TYPE_DEVICE_ADDRESS -> {
                     assertThat(entry.address).isEqualTo(address);
                     assertThat(entry.addr_type).isEqualTo(type);
                     assertThat(entry.irk).isEqualTo(irk);
-                    break;
-                case ScanFilterQueue.TYPE_SERVICE_DATA_CHANGED:
+                }
+                case ScanFilterQueue.TYPE_SERVICE_DATA_CHANGED -> {
                     assertThat(entry).isNotNull();
-                    break;
-                case ScanFilterQueue.TYPE_SERVICE_UUID:
-                    assertThat(entry.uuid).isEqualTo(uuid);
-                    break;
-                case ScanFilterQueue.TYPE_SOLICIT_UUID:
+                }
+                case ScanFilterQueue.TYPE_SERVICE_UUID -> assertThat(entry.uuid).isEqualTo(uuid);
+                case ScanFilterQueue.TYPE_SOLICIT_UUID -> {
                     assertThat(entry.uuid).isEqualTo(solicitUuid);
                     assertThat(entry.uuid_mask).isEqualTo(solicitUuidMask);
-                    break;
-                case ScanFilterQueue.TYPE_LOCAL_NAME:
-                    assertThat(entry.name).isEqualTo(name);
-                    break;
-                case ScanFilterQueue.TYPE_MANUFACTURER_DATA:
+                }
+                case ScanFilterQueue.TYPE_LOCAL_NAME -> assertThat(entry.name).isEqualTo(name);
+                case ScanFilterQueue.TYPE_MANUFACTURER_DATA -> {
                     assertThat(entry.company).isEqualTo(company);
                     assertThat(entry.data).isEqualTo(data);
-                    break;
-                case ScanFilterQueue.TYPE_SERVICE_DATA:
+                }
+                case ScanFilterQueue.TYPE_SERVICE_DATA -> {
                     assertThat(entry.data).isEqualTo(serviceData);
                     assertThat(entry.data_mask).isEqualTo(serviceDataMask);
-                    break;
-                case ScanFilterQueue.TYPE_ADVERTISING_DATA_TYPE:
+                }
+                case ScanFilterQueue.TYPE_ADVERTISING_DATA_TYPE -> {
                     assertThat(entry.ad_type).isEqualTo(adType);
                     assertThat(entry.data).isEqualTo(adData);
                     assertThat(entry.data_mask).isEqualTo(adDataMask);
-                    break;
+                }
+                default -> {} // Nothing to do
             }
         }
     }
@@ -240,7 +235,8 @@ public class ScanFilterQueueTest {
         testServiceDataFilter(filter, true);
     }
 
-    private void testServiceDataFilter(ScanFilter filter, boolean partialServiceDataMatchResult) {
+    private static void testServiceDataFilter(
+            ScanFilter filter, boolean partialServiceDataMatchResult) {
         ScanFilterQueue queue = new ScanFilterQueue();
         queue.addScanFilter(filter);
         ScanFilterQueue.Entry entry = queue.pop();
@@ -288,7 +284,7 @@ public class ScanFilterQueueTest {
                 .isEqualTo(partialServiceDataMatchResult);
     }
 
-    private boolean serviceDataMatches(byte[] filterData, byte[] resultData, byte[] mask) {
+    private static boolean serviceDataMatches(byte[] filterData, byte[] resultData, byte[] mask) {
         if (filterData.length > resultData.length || filterData.length != mask.length) {
             return false;
         }

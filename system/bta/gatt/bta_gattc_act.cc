@@ -26,49 +26,45 @@
 #define LOG_TAG "bt_bta_gattc"
 
 #include <base/functional/bind.h>
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 #include <com_android_bluetooth_flags.h>
 
 #include "bta/gatt/bta_gattc_int.h"
 #include "bta/include/bta_api.h"
 #include "btif/include/btif_debug_conn.h"
 #include "hardware/bt_gatt_types.h"
-#include "hci/controller_interface.h"
-#include "internal_include/bt_trace.h"
+#include "hci/controller.h"
 #include "main/shim/entry.h"
-#include "os/log.h"
 #include "osi/include/allocator.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_ble_api_types.h"
 #include "stack/include/btm_sec_api.h"
-#include "stack/include/l2c_api.h"
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/main_thread.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
-using base::StringPrintf;
 using bluetooth::Uuid;
 using namespace bluetooth;
 
 /*****************************************************************************
  *  Constants
  ****************************************************************************/
-static void bta_gattc_conn_cback(tGATT_IF gattc_if, const RawAddress& bda, uint16_t conn_id,
+static void bta_gattc_conn_cback(tGATT_IF gattc_if, const RawAddress& bda, tCONN_ID conn_id,
                                  bool connected, tGATT_DISCONN_REASON reason,
                                  tBT_TRANSPORT transport);
 
-static void bta_gattc_cmpl_cback(uint16_t conn_id, tGATTC_OPTYPE op, tGATT_STATUS status,
+static void bta_gattc_cmpl_cback(tCONN_ID conn_id, tGATTC_OPTYPE op, tGATT_STATUS status,
                                  tGATT_CL_COMPLETE* p_data);
 static void bta_gattc_deregister_cmpl(tBTA_GATTC_RCB* p_clreg);
 static void bta_gattc_enc_cmpl_cback(tGATT_IF gattc_if, const RawAddress& bda);
-static void bta_gattc_cong_cback(uint16_t conn_id, bool congested);
-static void bta_gattc_phy_update_cback(tGATT_IF gatt_if, uint16_t conn_id, uint8_t tx_phy,
+static void bta_gattc_cong_cback(tCONN_ID conn_id, bool congested);
+static void bta_gattc_phy_update_cback(tGATT_IF gatt_if, tCONN_ID conn_id, uint8_t tx_phy,
                                        uint8_t rx_phy, tGATT_STATUS status);
-static void bta_gattc_conn_update_cback(tGATT_IF gatt_if, uint16_t conn_id, uint16_t interval,
+static void bta_gattc_conn_update_cback(tGATT_IF gatt_if, tCONN_ID conn_id, uint16_t interval,
                                         uint16_t latency, uint16_t timeout, tGATT_STATUS status);
-static void bta_gattc_subrate_chg_cback(tGATT_IF gatt_if, uint16_t conn_id, uint16_t subrate_factor,
+static void bta_gattc_subrate_chg_cback(tGATT_IF gatt_if, tCONN_ID conn_id, uint16_t subrate_factor,
                                         uint16_t latency, uint16_t cont_num, uint16_t timeout,
                                         tGATT_STATUS status);
 static void bta_gattc_init_bk_conn(const tBTA_GATTC_API_OPEN* p_data, tBTA_GATTC_RCB* p_clreg);
@@ -111,8 +107,6 @@ static const char* bta_gattc_op_code_name[] = {
  *  Action Functions
  ****************************************************************************/
 
-void bta_gattc_reset_discover_st(tBTA_GATTC_SERV* p_srcb, tGATT_STATUS status);
-
 /** Enables GATTC module */
 static void bta_gattc_enable() {
   log::verbose("");
@@ -129,8 +123,6 @@ static void bta_gattc_enable() {
 /** Disable GATTC module by cleaning up all active connections and deregister
  * all application */
 void bta_gattc_disable() {
-  uint8_t i;
-
   log::verbose("");
 
   if (bta_gattc_cb.state != BTA_GATTC_STATE_ENABLED) {
@@ -138,28 +130,17 @@ void bta_gattc_disable() {
     return;
   }
 
-  if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-    if (!bta_gattc_cb.cl_rcb_map.empty()) {
-      bta_gattc_cb.state = BTA_GATTC_STATE_DISABLING;
-    }
+  if (!bta_gattc_cb.cl_rcb_map.empty()) {
+    bta_gattc_cb.state = BTA_GATTC_STATE_DISABLING;
+  }
 
-    // An entry can be erased during deregister, use a copied collection
-    std::vector<tGATT_IF> gatt_ifs;
-    for (auto& [gatt_if, p_rcb] : bta_gattc_cb.cl_rcb_map) {
-      gatt_ifs.push_back(gatt_if);
-    }
-    for (auto& gatt_if : gatt_ifs) {
-      bta_gattc_deregister(bta_gattc_cb.cl_rcb_map[gatt_if].get());
-    }
-  } else {
-    for (i = 0; i < BTA_GATTC_CL_MAX; i++) {
-      if (!bta_gattc_cb.cl_rcb[i].in_use) {
-        continue;
-      }
-
-      bta_gattc_cb.state = BTA_GATTC_STATE_DISABLING;
-      bta_gattc_deregister(&bta_gattc_cb.cl_rcb[i]);
-    }
+  // An entry can be erased during deregister, use a copied collection
+  std::vector<tGATT_IF> gatt_ifs;
+  for (auto& [gatt_if, p_rcb] : bta_gattc_cb.cl_rcb_map) {
+    gatt_ifs.push_back(gatt_if);
+  }
+  for (auto& gatt_if : gatt_ifs) {
+    bta_gattc_deregister(bta_gattc_cb.cl_rcb_map[gatt_if].get());
   }
 
   /* no registered apps, indicate disable completed */
@@ -181,8 +162,8 @@ static void bta_gattc_start_if(uint8_t client_if) {
 }
 
 /** Register a GATT client application with BTA */
-void bta_gattc_register(const Uuid& app_uuid, tBTA_GATTC_CBACK* p_cback, BtaAppRegisterCallback cb,
-                        bool eatt_support) {
+void bta_gattc_register(const Uuid& app_uuid, const std::string& name, tBTA_GATTC_CBACK* p_cback,
+                        BtaAppRegisterCallback cb, bool eatt_support) {
   tGATT_STATUS status = GATT_NO_RESOURCES;
   uint8_t client_if = 0;
   log::debug("state: {}, uuid={}", bta_gattc_cb.state, app_uuid.ToString());
@@ -193,55 +174,25 @@ void bta_gattc_register(const Uuid& app_uuid, tBTA_GATTC_CBACK* p_cback, BtaAppR
     bta_gattc_enable();
   }
 
-  if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-    tGATT_IF client_if = GATT_Register(app_uuid, "GattClient", &bta_gattc_cl_cback, eatt_support);
-    if (client_if == 0) {
-      log::error("Register with GATT stack failed");
-      status = GATT_ERROR;
-    } else {
-      auto p_rcb = std::make_unique<tBTA_GATTC_RCB>();
-      p_rcb->in_use = true;
-      p_rcb->p_cback = p_cback;
-      p_rcb->app_uuid = app_uuid;
-      p_rcb->client_if = client_if;
-      bta_gattc_cb.cl_rcb_map.emplace(client_if, std::move(p_rcb));
-
-      log::debug(
-              "Registered GATT client interface {} with uuid={}, starting it on "
-              "main thread",
-              client_if, app_uuid.ToString());
-
-      do_in_main_thread(base::BindOnce(&bta_gattc_start_if, client_if));
-      status = GATT_SUCCESS;
-    }
+  client_if = GATT_Register(app_uuid, name, &bta_gattc_cl_cback, eatt_support);
+  if (client_if == 0) {
+    log::error("Register with GATT stack failed");
+    status = GATT_ERROR;
   } else {
-    for (uint8_t i = 0; i < BTA_GATTC_CL_MAX; i++) {
-      if (!bta_gattc_cb.cl_rcb[i].in_use) {
-        bta_gattc_cb.cl_rcb[i].client_if =
-                GATT_Register(app_uuid, "GattClient", &bta_gattc_cl_cback, eatt_support);
-        if (bta_gattc_cb.cl_rcb[i].client_if == 0) {
-          log::error("Register with GATT stack failed with index {}, trying next index", i);
-          status = GATT_ERROR;
-        } else {
-          bta_gattc_cb.cl_rcb[i].in_use = true;
-          bta_gattc_cb.cl_rcb[i].p_cback = p_cback;
-          bta_gattc_cb.cl_rcb[i].app_uuid = app_uuid;
+    auto p_rcb = std::make_unique<tBTA_GATTC_RCB>();
+    p_rcb->in_use = true;
+    p_rcb->p_cback = p_cback;
+    p_rcb->app_uuid = app_uuid;
+    p_rcb->client_if = client_if;
+    bta_gattc_cb.cl_rcb_map.emplace(client_if, std::move(p_rcb));
 
-          /* BTA use the same client interface as BTE GATT statck */
-          client_if = bta_gattc_cb.cl_rcb[i].client_if;
+    log::debug(
+            "Registered GATT client interface {} with uuid={}, starting it on "
+            "main thread",
+            client_if, app_uuid.ToString());
 
-          log::debug(
-                  "Registered GATT client interface {} with uuid={}, starting it on "
-                  "main thread",
-                  client_if, app_uuid.ToString());
-
-          do_in_main_thread(base::BindOnce(&bta_gattc_start_if, client_if));
-
-          status = GATT_SUCCESS;
-          break;
-        }
-      }
-    }
+    do_in_main_thread(base::BindOnce(&bta_gattc_start_if, client_if));
+    status = GATT_SUCCESS;
   }
 
   if (!cb.is_null()) {
@@ -264,26 +215,13 @@ void bta_gattc_deregister(tBTA_GATTC_RCB* p_clreg) {
       continue;
     }
 
-    if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-      if (bta_gattc_cb.bg_track[i].cif_set.contains(p_clreg->client_if)) {
-        bta_gattc_mark_bg_conn(p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false);
-        if (!GATT_CancelConnect(p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false)) {
-          log::warn(
-                  "Unable to cancel GATT connection client_if:{} peer:{} "
-                  "is_direct:{}",
-                  p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false);
-        }
-      }
-    } else {
-      if (bta_gattc_cb.bg_track[i].cif_mask &
-          ((tBTA_GATTC_CIF_MASK)1 << (p_clreg->client_if - 1))) {
-        bta_gattc_mark_bg_conn(p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false);
-        if (!GATT_CancelConnect(p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false)) {
-          log::warn(
-                  "Unable to cancel GATT connection client_if:{} peer:{} "
-                  "is_direct:{}",
-                  p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false);
-        }
+    if (bta_gattc_cb.bg_track[i].cif_set.contains(p_clreg->client_if)) {
+      bta_gattc_mark_bg_conn(p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false);
+      if (!GATT_CancelConnect(p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false)) {
+        log::warn(
+                "Unable to cancel GATT connection client_if:{} peer:{} "
+                "is_direct:{}",
+                p_clreg->client_if, bta_gattc_cb.bg_track[i].remote_bda, false);
       }
     }
   }
@@ -294,36 +232,23 @@ void bta_gattc_deregister(tBTA_GATTC_RCB* p_clreg) {
   }
 
   /* close all CLCB related to this app */
-  if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-    for (auto& p_clcb : bta_gattc_cb.clcb_set) {
-      if (p_clcb->p_rcb != p_clreg) {
-        continue;
-      }
-      p_clreg->dereg_pending = true;
-
-      tBTA_GATTC_DATA gattc_data = {
-              .hdr =
-                      {
-                              .event = BTA_GATTC_API_CLOSE_EVT,
-                              .layer_specific = p_clcb->bta_conn_id,
-                      },
-      };
-      bta_gattc_close(p_clcb.get(), &gattc_data);
+  for (auto& p_clcb : bta_gattc_cb.clcb_set) {
+    if (!p_clcb->in_use || p_clcb->p_rcb != p_clreg) {
+      continue;
     }
-  } else {
-    for (size_t i = 0; i < BTA_GATTC_CLCB_MAX; i++) {
-      if (!bta_gattc_cb.clcb[i].in_use || (bta_gattc_cb.clcb[i].p_rcb != p_clreg)) {
-        continue;
-      }
+    p_clreg->dereg_pending = true;
 
-      p_clreg->dereg_pending = true;
-
-      BT_HDR_RIGID buf;
-      buf.event = BTA_GATTC_API_CLOSE_EVT;
-      buf.layer_specific = bta_gattc_cb.clcb[i].bta_conn_id;
-      bta_gattc_close(&bta_gattc_cb.clcb[i], (tBTA_GATTC_DATA*)&buf);
-    }
+    tBTA_GATTC_DATA gattc_data = {
+            .hdr =
+                    {
+                            .event = BTA_GATTC_API_CLOSE_EVT,
+                            .layer_specific = static_cast<uint16_t>(p_clcb->bta_conn_id),
+                    },
+    };
+    bta_gattc_close(p_clcb.get(), &gattc_data);
   }
+  // deallocated clcbs will not be accessed. Let them be cleaned up.
+  bta_gattc_cleanup_clcb();
 }
 
 /** process connect API request */
@@ -419,8 +344,7 @@ void bta_gattc_open_error(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* /* p_d
 }
 
 void bta_gattc_open_fail(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
-  if (com::android::bluetooth::flags::enumerate_gatt_errors() &&
-      p_data->int_conn.reason == GATT_CONN_TIMEOUT) {
+  if (p_data->int_conn.reason == GATT_CONN_TIMEOUT) {
     log::warn(
             "Connection timed out after 30 seconds. conn_id=0x{:x}. Return "
             "GATT_CONNECTION_TIMEOUT({})",
@@ -446,7 +370,8 @@ void bta_gattc_open(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
   if (!GATT_Connect(p_clcb->p_rcb->client_if, p_data->api_conn.remote_bda,
                     p_data->api_conn.remote_addr_type, BTM_BLE_DIRECT_CONNECTION,
                     p_data->api_conn.transport, p_data->api_conn.opportunistic,
-                    p_data->api_conn.initiating_phys)) {
+                    p_data->api_conn.initiating_phys, p_data->api_conn.preferred_mtu,
+                    p_data->api_conn.prefer_relax_mode)) {
     log::error("Connection open failure");
     bta_gattc_sm_execute(p_clcb, BTA_GATTC_INT_OPEN_FAIL_EVT, p_data);
     return;
@@ -464,7 +389,7 @@ void bta_gattc_open(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
   /* a connected remote device */
   if (GATT_GetConnIdIfConnected(p_clcb->p_rcb->client_if, p_data->api_conn.remote_bda,
                                 &p_clcb->bta_conn_id, p_data->api_conn.transport)) {
-    gattc_data.int_conn.hdr.layer_specific = p_clcb->bta_conn_id;
+    gattc_data.int_conn.hdr.layer_specific = static_cast<uint16_t>(p_clcb->bta_conn_id);
 
     bta_gattc_sm_execute(p_clcb, BTA_GATTC_INT_CONN_EVT, &gattc_data);
   }
@@ -481,15 +406,16 @@ static void bta_gattc_init_bk_conn(const tBTA_GATTC_API_OPEN* p_data, tBTA_GATTC
   }
 
   /* always call open to hold a connection */
-  if (!GATT_Connect(p_data->client_if, p_data->remote_bda, p_data->connection_type,
-                    p_data->transport, false)) {
+  if (!GATT_Connect(p_data->client_if, p_data->remote_bda, BLE_ADDR_PUBLIC, p_data->connection_type,
+                    p_data->transport, false, LE_PHY_1M, p_data->preferred_mtu,
+                    p_data->prefer_relax_mode)) {
     log::error("Unable to connect to remote bd_addr={}", p_data->remote_bda);
     bta_gattc_send_open_cback(p_clreg, GATT_ILLEGAL_PARAMETER, p_data->remote_bda,
                               GATT_INVALID_CONN_ID, BT_TRANSPORT_LE, 0);
     return;
   }
 
-  uint16_t conn_id;
+  tCONN_ID conn_id;
   if (!GATT_GetConnIdIfConnected(p_data->client_if, p_data->remote_bda, &conn_id,
                                  p_data->transport)) {
     log::info("Not a connected remote device yet");
@@ -507,7 +433,7 @@ static void bta_gattc_init_bk_conn(const tBTA_GATTC_API_OPEN* p_data, tBTA_GATTC
   tBTA_GATTC_DATA gattc_data = {
           .hdr =
                   {
-                          .layer_specific = conn_id,
+                          .layer_specific = static_cast<uint16_t>(conn_id),
                   },
   };
 
@@ -569,10 +495,9 @@ void bta_gattc_conn(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
 
   if (p_data != NULL) {
     log::verbose("conn_id=0x{:x}", p_data->hdr.layer_specific);
-    p_clcb->bta_conn_id = p_data->int_conn.hdr.layer_specific;
+    p_clcb->bta_conn_id = static_cast<tCONN_ID>(p_data->int_conn.hdr.layer_specific);
 
-    if (!GATT_GetConnectionInfor(p_data->hdr.layer_specific, &gatt_if, p_clcb->bda,
-                                 &p_clcb->transport)) {
+    if (!GATT_GetConnectionInfor(p_clcb->bta_conn_id, &gatt_if, p_clcb->bda, &p_clcb->transport)) {
       log::warn("Unable to get GATT connection information peer:{}", p_clcb->bda);
     }
   }
@@ -603,39 +528,60 @@ void bta_gattc_conn(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
 
       // Only load the database if we are bonded, since the device cache is
       // meaningless otherwise (as we need to do rediscovery regardless)
-      gatt::Database db = btm_sec_is_a_bonded_dev(p_clcb->bda)
+      gatt::Database db = BTM_IsBonded(p_clcb->bda)
                                   ? bta_gattc_cache_load(p_clcb->p_srcb->server_bda)
                                   : gatt::Database();
       auto robust_caching_support = GetRobustCachingSupport(p_clcb, db);
-      log::info("Connected to {}, robust caching support is {}",
-                p_clcb->bda.ToRedactedStringForLogging(), robust_caching_support);
+      log::info("Connected to {}, robust caching support is {}", p_clcb->bda,
+                robust_caching_support);
 
+      bool discovery_already_in_progress = false;
       if (!db.IsEmpty()) {
-        p_clcb->p_srcb->gatt_database = db;
+        if (!com_android_bluetooth_flags_service_rediscovery_fix()) {
+          p_clcb->p_srcb->gatt_database = db;
+        } else {
+          if (p_clcb->p_srcb->srvc_hdl_chg == false) {
+            log::info("{} conn_id=0x{:x} Will load gatt_database", p_clcb->bda,
+                      p_clcb->bta_conn_id);
+            p_clcb->p_srcb->gatt_database = db;
+          } else {
+            discovery_already_in_progress = true;
+            log::info("{} conn_id=0x{:x} Service discovery in progress, will not load database.",
+                      p_clcb->bda, p_clcb->bta_conn_id);
+            p_clcb->p_srcb->state = BTA_GATTC_SERV_IDLE;
+            p_clcb->state = BTA_GATTC_DISCOVER_ST;
+          }
+        }
       }
 
-      if (db.IsEmpty() || robust_caching_support != RobustCachingSupport::UNSUPPORTED) {
-        // If the peer device is expected to support robust caching, or if we
-        // don't know its services yet, then we should do discovery (which may
-        // short-circuit through a hash match, but might also do the full
-        // discovery).
-        p_clcb->p_srcb->state = BTA_GATTC_SERV_DISC;
+      if (!discovery_already_in_progress) {
+        if (db.IsEmpty() || robust_caching_support != RobustCachingSupport::UNSUPPORTED) {
+          // If the peer device is expected to support robust caching, or if we
+          // don't know its services yet, then we should do discovery (which may
+          // short-circuit through a hash match, but might also do the full
+          // discovery).
+          p_clcb->p_srcb->state = BTA_GATTC_SERV_DISC;
 
-        /* set true to read database hash before service discovery */
-        p_clcb->p_srcb->srvc_hdl_db_hash = true;
+          /* set true to read database hash before service discovery */
+          p_clcb->p_srcb->srvc_hdl_db_hash = true;
 
-        /* cache load failure, start discovery */
-        bta_gattc_start_discover(p_clcb, NULL);
-      } else {
-        p_clcb->p_srcb->state = BTA_GATTC_SERV_IDLE;
-        bta_gattc_reset_discover_st(p_clcb->p_srcb, GATT_SUCCESS);
+          /* cache load failure, start discovery */
+          bta_gattc_start_discover(p_clcb, NULL);
+        } else {
+          if (com_android_bluetooth_flags_initial_conn_params_p1() &&
+              p_clcb->transport == BT_TRANSPORT_LE) {
+            log::info("Using cached database without robust caching.");
+            bluetooth::stack::l2cap::get_interface().L2CA_LockBleConnParamsForServiceDiscovery(
+                    p_clcb->p_srcb->server_bda, false);
+          }
+          p_clcb->p_srcb->state = BTA_GATTC_SERV_IDLE;
+          bta_gattc_reset_discover_st(p_clcb->p_srcb, GATT_SUCCESS);
+        }
       }
     } else { /* cache is building */
       p_clcb->state = BTA_GATTC_DISCOVER_ST;
     }
-  }
-
-  else {
+  } else {
     /* a pending service handle change indication */
     if (p_clcb->p_srcb->srvc_hdl_chg) {
       p_clcb->p_srcb->srvc_hdl_chg = false;
@@ -666,8 +612,9 @@ void bta_gattc_close_fail(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data
   if (p_clcb->p_rcb->p_cback) {
     memset(&cb_data, 0, sizeof(tBTA_GATTC));
     cb_data.close.client_if = p_clcb->p_rcb->client_if;
-    cb_data.close.conn_id = p_data->hdr.layer_specific;
+    cb_data.close.conn_id = static_cast<tCONN_ID>(p_data->hdr.layer_specific);
     cb_data.close.remote_bda = p_clcb->bda;
+    cb_data.close.transport = p_clcb->transport;
     cb_data.close.reason = BTA_GATT_CONN_NONE;
     cb_data.close.status = GATT_ERROR;
 
@@ -688,6 +635,7 @@ void bta_gattc_close(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
                           .status = GATT_SUCCESS,
                           .client_if = p_clcb->p_rcb->client_if,
                           .remote_bda = p_clcb->bda,
+                          .transport = p_clcb->transport,
                           .reason = GATT_CONN_OK,
                   },
   };
@@ -718,7 +666,7 @@ void bta_gattc_close(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
   bta_gattc_clcb_dealloc(p_clcb);
 
   if (p_data->hdr.event == BTA_GATTC_API_CLOSE_EVT) {
-    cb_data.close.status = GATT_Disconnect(p_data->hdr.layer_specific);
+    cb_data.close.status = GATT_Disconnect(static_cast<tCONN_ID>(p_data->hdr.layer_specific));
     cb_data.close.reason = GATT_CONN_TERMINATE_LOCAL_HOST;
     log::debug("Local close event client_if:{} conn_id:{} reason:{}", cb_data.close.client_if,
                cb_data.close.conn_id,
@@ -744,21 +692,12 @@ void bta_gattc_close(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
 
 /** when a SRCB finished discovery, tell all related clcb */
 void bta_gattc_reset_discover_st(tBTA_GATTC_SERV* p_srcb, tGATT_STATUS status) {
-  if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-    for (auto& p_clcb : bta_gattc_cb.clcb_set) {
-      if (p_clcb->p_srcb != p_srcb) {
-        continue;
-      }
-      p_clcb->status = status;
-      bta_gattc_sm_execute(p_clcb.get(), BTA_GATTC_DISCOVER_CMPL_EVT, NULL);
+  for (auto& p_clcb : bta_gattc_cb.clcb_set) {
+    if (p_clcb->p_srcb != p_srcb) {
+      continue;
     }
-  } else {
-    for (size_t i = 0; i < BTA_GATTC_CLCB_MAX; i++) {
-      if (bta_gattc_cb.clcb[i].p_srcb == p_srcb) {
-        bta_gattc_cb.clcb[i].status = status;
-        bta_gattc_sm_execute(&bta_gattc_cb.clcb[i], BTA_GATTC_DISCOVER_CMPL_EVT, NULL);
-      }
-    }
+    p_clcb->status = status;
+    bta_gattc_sm_execute(p_clcb.get(), BTA_GATTC_DISCOVER_CMPL_EVT, NULL);
   }
 }
 
@@ -767,9 +706,8 @@ void bta_gattc_disc_close(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data
   log::verbose("Discovery cancel conn_id=0x{:x}", p_clcb->bta_conn_id);
 
   if (p_clcb->disc_active ||
-      (com::android::bluetooth::flags::gatt_rediscover_on_canceled() &&
-       (p_clcb->request_during_discovery == BTA_GATTC_DISCOVER_REQ_READ_DB_HASH ||
-        p_clcb->request_during_discovery == BTA_GATTC_DISCOVER_REQ_READ_DB_HASH_FOR_SVC_CHG))) {
+      (p_clcb->request_during_discovery == BTA_GATTC_DISCOVER_REQ_READ_DB_HASH ||
+       p_clcb->request_during_discovery == BTA_GATTC_DISCOVER_REQ_READ_DB_HASH_FOR_SVC_CHG)) {
     bta_gattc_reset_discover_st(p_clcb->p_srcb, GATT_ERROR);
   } else {
     p_clcb->state = BTA_GATTC_CONN_ST;
@@ -786,23 +724,17 @@ void bta_gattc_disc_close(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data
 
 /** when a SRCB start discovery, tell all related clcb and set the state */
 static void bta_gattc_set_discover_st(tBTA_GATTC_SERV* p_srcb) {
-  if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-    for (auto& p_clcb : bta_gattc_cb.clcb_set) {
-      if (p_clcb->p_srcb != p_srcb) {
-        continue;
-      }
-      p_clcb->status = GATT_SUCCESS;
-      p_clcb->state = BTA_GATTC_DISCOVER_ST;
-      p_clcb->request_during_discovery = BTA_GATTC_DISCOVER_REQ_NONE;
+  for (auto& p_clcb : bta_gattc_cb.clcb_set) {
+    if (p_clcb->p_srcb != p_srcb) {
+      continue;
     }
-  } else {
-    for (size_t i = 0; i < BTA_GATTC_CLCB_MAX; i++) {
-      if (bta_gattc_cb.clcb[i].p_srcb == p_srcb) {
-        bta_gattc_cb.clcb[i].status = GATT_SUCCESS;
-        bta_gattc_cb.clcb[i].state = BTA_GATTC_DISCOVER_ST;
-        bta_gattc_cb.clcb[i].request_during_discovery = BTA_GATTC_DISCOVER_REQ_NONE;
-      }
+    if (p_clcb->state == BTA_GATTC_DISCOVER_ST) {
+      /* do not reset state if already discovering */
+      break;
     }
+    p_clcb->status = GATT_SUCCESS;
+    p_clcb->state = BTA_GATTC_DISCOVER_ST;
+    p_clcb->request_during_discovery = BTA_GATTC_DISCOVER_REQ_NONE;
   }
 }
 
@@ -838,7 +770,8 @@ void bta_gattc_cfg_mtu(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
       bta_gattc_send_mtu_response(p_clcb, p_data, current_mtu);
       return;
     case MTU_EXCHANGE_IN_PROGRESS:
-      log::info("Enqueue MTU Request  - waiting for response on p_clcb {}", fmt::ptr(p_clcb));
+      log::info("Enqueue MTU Request  - waiting for response on p_clcb {}",
+                std::format_ptr(p_clcb));
       /* MTU request is in progress and this one will not be sent to remote
        * device. Just push back on the queue and response will be sent up to
        * the upper layer when MTU Exchange will be completed.
@@ -871,7 +804,8 @@ void bta_gattc_cfg_mtu(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
 
 void bta_gattc_start_discover_internal(tBTA_GATTC_CLCB* p_clcb) {
   if (p_clcb->transport == BT_TRANSPORT_LE) {
-    L2CA_LockBleConnParamsForServiceDiscovery(p_clcb->p_srcb->server_bda, true);
+    bluetooth::stack::l2cap::get_interface().L2CA_LockBleConnParamsForServiceDiscovery(
+            p_clcb->p_srcb->server_bda, true);
   }
 
   bta_gattc_init_cache(p_clcb->p_srcb);
@@ -930,9 +864,8 @@ void bta_gattc_start_discover(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* /*
     }
 
     bta_gattc_continue_with_version_and_cache_known(p_clcb, cache_support, is_svc_chg);
-  }
-  /* pending operation, wait until it finishes */
-  else {
+  } else {
+    /* pending operation, wait until it finishes */
     p_clcb->auto_update = BTA_GATTC_DISC_WAITING;
 
     if (p_clcb->p_srcb->state == BTA_GATTC_SERV_IDLE) {
@@ -947,7 +880,7 @@ void bta_gattc_continue_discovery_if_needed(const RawAddress& bd_addr, uint16_t 
     return;
   }
 
-  uint16_t conn_id = p_srcb->blocked_conn_id;
+  tCONN_ID conn_id = p_srcb->blocked_conn_id;
 
   p_srcb->disc_blocked_waiting_on_version = false;
   p_srcb->blocked_conn_id = 0;
@@ -971,7 +904,7 @@ void bta_gattc_continue_with_version_and_cache_known(tBTA_GATTC_CLCB* p_clcb,
                                                      RobustCachingSupport cache_support,
                                                      bool is_svc_chg) {
   if (cache_support == RobustCachingSupport::UNSUPPORTED ||
-      (com::android::bluetooth::flags::skip_unknown_robust_caching() &&
+      (com_android_bluetooth_flags_skip_unknown_robust_caching() &&
        cache_support == RobustCachingSupport::UNKNOWN)) {
     // Skip initial DB hash read if no DB hash is known, or if
     // we have strong reason (due to interop,
@@ -995,7 +928,8 @@ void bta_gattc_disc_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* /* p_da
   log::verbose("conn_id=0x{:x}", p_clcb->bta_conn_id);
 
   if (p_clcb->transport == BT_TRANSPORT_LE) {
-    L2CA_LockBleConnParamsForServiceDiscovery(p_clcb->p_srcb->server_bda, false);
+    bluetooth::stack::l2cap::get_interface().L2CA_LockBleConnParamsForServiceDiscovery(
+            p_clcb->p_srcb->server_bda, false);
   }
   p_clcb->p_srcb->state = BTA_GATTC_SERV_IDLE;
   p_clcb->disc_active = false;
@@ -1018,12 +952,12 @@ void bta_gattc_disc_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* /* p_da
     /* start discovery again */
     p_clcb->auto_update = BTA_GATTC_REQ_WAITING;
     bta_gattc_sm_execute(p_clcb, BTA_GATTC_INT_DISCOVER_EVT, NULL);
-  }
-  /* get any queued command to proceed */
-  else if (p_q_cmd != NULL) {
+  } else if (p_q_cmd != NULL) {
+    /* get any queued command to proceed */
     p_clcb->p_q_cmd = NULL;
     /* execute pending operation of link block still present */
-    if (L2CA_IsLinkEstablished(p_clcb->p_srcb->server_bda, p_clcb->transport)) {
+    if (bluetooth::stack::l2cap::get_interface().L2CA_IsLinkEstablished(p_clcb->p_srcb->server_bda,
+                                                                        p_clcb->transport)) {
       bta_gattc_sm_execute(p_clcb, p_q_cmd->hdr.event, p_q_cmd);
     }
     /* if the command executed requeued the cmd, we don't
@@ -1033,7 +967,11 @@ void bta_gattc_disc_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* /* p_da
     if (!bta_gattc_is_data_queued(p_clcb, p_q_cmd)) {
       osi_free_and_reset((void**)&p_q_cmd);
     }
-  } else {
+  } else if (!com_android_bluetooth_flags_continue_queued_command_after_discovery()) {
+    bta_gattc_continue(p_clcb);
+  }
+  if (com_android_bluetooth_flags_continue_queued_command_after_discovery() &&
+      p_clcb->p_q_cmd == nullptr) {
     bta_gattc_continue(p_clcb);
   }
 
@@ -1175,8 +1113,8 @@ void bta_gattc_execute(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
 /** send handle value confirmation */
 void bta_gattc_confirm(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
   uint16_t cid = p_data->api_confirm.cid;
-
-  if (GATTC_SendHandleValueConfirm(p_data->api_confirm.hdr.layer_specific, cid) != GATT_SUCCESS) {
+  auto conn_id = static_cast<tCONN_ID>(p_data->api_confirm.hdr.layer_specific);
+  if (GATTC_SendHandleValueConfirm(conn_id, cid) != GATT_SUCCESS) {
     log::error("to cid=0x{:x} failed", cid);
   } else {
     /* if over BR_EDR, inform PM for mode change */
@@ -1264,25 +1202,28 @@ static void bta_gattc_exec_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_OP_CMP
 
 /** configure MTU operation complete */
 static void bta_gattc_cfg_mtu_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_OP_CMPL* p_data) {
-  GATT_CONFIGURE_MTU_OP_CB cb = p_clcb->p_q_cmd->api_mtu.mtu_cb;
-  void* my_cb_data = p_clcb->p_q_cmd->api_mtu.mtu_cb_data;
   tBTA_GATTC cb_data;
 
-  osi_free_and_reset((void**)&p_clcb->p_q_cmd);
+  p_clcb->status = p_data->status;
+  if (p_clcb->p_q_cmd) {
+    GATT_CONFIGURE_MTU_OP_CB cb = p_clcb->p_q_cmd->api_mtu.mtu_cb;
+    void* my_cb_data = p_clcb->p_q_cmd->api_mtu.mtu_cb_data;
 
-  if (p_data->p_cmpl && p_data->status == GATT_SUCCESS) {
-    p_clcb->p_srcb->mtu = p_data->p_cmpl->mtu;
+    osi_free_and_reset((void**)&p_clcb->p_q_cmd);
+
+    if (p_data->p_cmpl && p_data->status == GATT_SUCCESS) {
+      p_clcb->p_srcb->mtu = p_data->p_cmpl->mtu;
+    }
+
+    if (cb) {
+      cb(p_clcb->bta_conn_id, p_data->status, my_cb_data);
+    }
   }
 
   /* configure MTU complete, callback */
-  p_clcb->status = p_data->status;
   cb_data.cfg_mtu.conn_id = p_clcb->bta_conn_id;
   cb_data.cfg_mtu.status = p_data->status;
   cb_data.cfg_mtu.mtu = p_clcb->p_srcb->mtu;
-
-  if (cb) {
-    cb(p_clcb->bta_conn_id, p_data->status, my_cb_data);
-  }
 
   (*p_clcb->p_rcb->p_cback)(BTA_GATTC_CFG_MTU_EVT, &cb_data);
 }
@@ -1290,10 +1231,13 @@ static void bta_gattc_cfg_mtu_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_OP_
 /** operation completed */
 void bta_gattc_op_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
   if (p_clcb->p_q_cmd == NULL) {
+    if (p_data->op_cmpl.op_code == GATTC_OPTYPE_CONFIG) {
+      bta_gattc_cfg_mtu_cmpl(p_clcb, &p_data->op_cmpl);
+      return;
+    }
     log::error("No pending command gatt client command");
     return;
   }
-
   const tGATTC_OPTYPE op = p_data->op_cmpl.op_code;
   switch (op) {
     case GATTC_OPTYPE_READ:
@@ -1348,11 +1292,10 @@ void bta_gattc_op_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
     /* If there are more clients waiting for the MTU results on the same device,
      * lets trigger them now.
      */
-
     auto outstanding_conn_ids = GATTC_GetAndRemoveListOfConnIdsWaitingForMtuRequest(p_clcb->bda);
     for (auto conn_id : outstanding_conn_ids) {
       tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
-      log::debug("Continue MTU request clcb {}", fmt::ptr(p_clcb));
+      log::debug("Continue MTU request clcb {}", std::format_ptr(p_clcb));
       if (p_clcb) {
         log::debug("Continue MTU request for client conn_id=0x{:04x}", conn_id);
         bta_gattc_continue(p_clcb);
@@ -1388,12 +1331,28 @@ void bta_gattc_op_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
 void bta_gattc_search(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_DATA* p_data) {
   tGATT_STATUS status = GATT_INTERNAL_ERROR;
   tBTA_GATTC cb_data;
-  log::verbose("conn_id=0x{:x}", p_clcb->bta_conn_id);
+  log::verbose("conn_id=0x{:x} {}", p_clcb->bta_conn_id, p_clcb->p_srcb->server_bda);
   if (p_clcb->p_srcb && !p_clcb->p_srcb->gatt_database.IsEmpty()) {
     status = GATT_SUCCESS;
     /* search the local cache of a server device */
     bta_gattc_search_service(p_clcb, p_data->api_search.p_srvc_uuid);
   }
+
+  if (p_clcb->p_srcb && p_clcb->p_srcb->gatt_database.IsEmpty() &&
+      com_android_bluetooth_flags_service_rediscovery_fix() &&
+      (p_clcb->p_srcb->srvc_hdl_chg == true || p_clcb->p_srcb->state == BTA_GATTC_SERV_DISC ||
+       p_clcb->p_srcb->state == BTA_GATTC_SERV_DISC_ACT)) {
+    /* Service discovery to device is scheduled. Do not return failure. Client will be notified when
+     * the service discovery finishes, and should retry service search then */
+    log::info(
+            "conn_id=0x{:x} {} service discovery scheduled or in progress. Not sending search "
+            "callback yet",
+            p_clcb->bta_conn_id, p_clcb->p_srcb->server_bda);
+    bta_gattc_enqueue(p_clcb, p_data);
+    p_clcb->state = BTA_GATTC_DISCOVER_ST;
+    return;
+  }
+
   cb_data.search_cmpl.status = status;
   cb_data.search_cmpl.conn_id = p_clcb->bta_conn_id;
 
@@ -1423,12 +1382,8 @@ static void bta_gattc_deregister_cmpl(tBTA_GATTC_RCB* p_clreg) {
   memset(&cb_data, 0, sizeof(tBTA_GATTC));
 
   GATT_Deregister(p_clreg->client_if);
-  if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-    if (bta_gattc_cb.cl_rcb_map.erase(p_clreg->client_if) == 0) {
-      log::warn("deregistered unknown rcb client_if={}", p_clreg->client_if);
-    }
-  } else {
-    memset(p_clreg, 0, sizeof(tBTA_GATTC_RCB));
+  if (bta_gattc_cb.cl_rcb_map.erase(p_clreg->client_if) == 0) {
+    log::warn("deregistered unknown rcb client_if={}", p_clreg->client_if);
   }
 
   cb_data.reg_oper.client_if = client_if;
@@ -1444,24 +1399,24 @@ static void bta_gattc_deregister_cmpl(tBTA_GATTC_RCB* p_clreg) {
 }
 
 /** callback functions to GATT client stack */
-static void bta_gattc_conn_cback(tGATT_IF gattc_if, const RawAddress& bdaddr, uint16_t conn_id,
+static void bta_gattc_conn_cback(tGATT_IF gattc_if, const RawAddress& bdaddr, tCONN_ID conn_id,
                                  bool connected, tGATT_DISCONN_REASON reason,
                                  tBT_TRANSPORT transport) {
   if (connected) {
     log::info("Connected client_if:{} addr:{}, transport:{} reason:{}", gattc_if, bdaddr,
               bt_transport_text(transport), gatt_disconnection_reason_text(reason));
-    btif_debug_conn_state(bdaddr, BTIF_DEBUG_CONNECTED, GATT_CONN_OK);
+    btif_debug_conn_state(bdaddr, BTIF_DEBUG_CONNECTED, reason);
   } else {
     log::info("Disconnected att_id:{} addr:{}, transport:{} reason:{}", gattc_if, bdaddr,
               bt_transport_text(transport), gatt_disconnection_reason_text(reason));
-    btif_debug_conn_state(bdaddr, BTIF_DEBUG_DISCONNECTED, GATT_CONN_OK);
+    btif_debug_conn_state(bdaddr, BTIF_DEBUG_DISCONNECTED, reason);
   }
 
   tBTA_GATTC_DATA* p_buf = (tBTA_GATTC_DATA*)osi_calloc(sizeof(tBTA_GATTC_DATA));
   p_buf->int_conn.hdr.event = connected ? BTA_GATTC_INT_CONN_EVT : BTA_GATTC_INT_DISCONN_EVT;
-  p_buf->int_conn.hdr.layer_specific = conn_id;
+  p_buf->int_conn.hdr.layer_specific = static_cast<uint16_t>(conn_id);
   p_buf->int_conn.client_if = gattc_if;
-  p_buf->int_conn.role = L2CA_GetBleConnRole(bdaddr);
+  p_buf->int_conn.role = bluetooth::stack::l2cap::get_interface().L2CA_GetBleConnRole(bdaddr);
   p_buf->int_conn.reason = reason;
   p_buf->int_conn.transport = transport;
   p_buf->int_conn.remote_bda = bdaddr;
@@ -1491,19 +1446,11 @@ void bta_gattc_process_api_refresh(const RawAddress& remote_bda) {
     if (p_srvc_cb->connected && p_srvc_cb->num_clcb != 0) {
       bool found = false;
       tBTA_GATTC_CLCB* p_clcb = &bta_gattc_cb.clcb[0];
-      if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-        for (auto& p_clcb_i : bta_gattc_cb.clcb_set) {
-          if (p_clcb_i->p_srcb == p_srvc_cb) {
-            found = true;
-            break;
-          }
-        }
-      } else {
-        for (size_t i = 0; i < BTA_GATTC_CLCB_MAX; i++, p_clcb++) {
-          if (p_clcb->in_use && p_clcb->p_srcb == p_srvc_cb) {
-            found = true;
-            break;
-          }
+      for (auto& p_clcb_i : bta_gattc_cb.clcb_set) {
+        if (p_clcb_i->in_use && p_clcb_i->p_srcb == p_srvc_cb) {
+          p_clcb = p_clcb_i.get();
+          found = true;
+          break;
         }
       }
       if (found) {
@@ -1521,13 +1468,14 @@ void bta_gattc_process_api_refresh(const RawAddress& remote_bda) {
 }
 
 /** process service change indication */
-static bool bta_gattc_process_srvc_chg_ind(uint16_t conn_id, tBTA_GATTC_RCB* p_clrcb,
+static bool bta_gattc_process_srvc_chg_ind(tCONN_ID conn_id, tBTA_GATTC_RCB* p_clrcb,
                                            tBTA_GATTC_SERV* p_srcb, tBTA_GATTC_CLCB* p_clcb,
                                            tBTA_GATTC_NOTIFY* p_notify, tGATT_VALUE* att_value) {
   Uuid gattp_uuid = Uuid::From16Bit(UUID_SERVCLASS_GATT_SERVER);
   Uuid srvc_chg_uuid = Uuid::From16Bit(GATT_UUID_GATT_SRV_CHGD);
 
-  if (p_srcb->gatt_database.IsEmpty() && p_srcb->state == BTA_GATTC_SERV_IDLE) {
+  if (p_srcb->gatt_database.IsEmpty() && p_srcb->state == BTA_GATTC_SERV_IDLE &&
+      (!com_android_bluetooth_flags_service_rediscovery_fix() || p_srcb->update_count == 0)) {
     gatt::Database db = bta_gattc_cache_load(p_srcb->server_bda);
     if (!db.IsEmpty()) {
       p_srcb->gatt_database = db;
@@ -1552,7 +1500,8 @@ static bool bta_gattc_process_srvc_chg_ind(uint16_t conn_id, tBTA_GATTC_RCB* p_c
   uint16_t s_handle = ((uint16_t)(*(p)) + (((uint16_t)(*(p + 1))) << 8));
   uint16_t e_handle = ((uint16_t)(*(p + 2)) + (((uint16_t)(*(p + 3))) << 8));
 
-  log::error("service changed s_handle=0x{:x}, e_handle=0x{:x}", s_handle, e_handle);
+  log::info("{} service changed s_handle=0x{:x}, e_handle=0x{:x}", p_srcb->server_bda, s_handle,
+            e_handle);
 
   /* mark service handle change pending */
   p_srcb->srvc_hdl_chg = true;
@@ -1561,25 +1510,36 @@ static bool bta_gattc_process_srvc_chg_ind(uint16_t conn_id, tBTA_GATTC_RCB* p_c
   /* service change indication all received, do discovery update */
   if (++p_srcb->update_count == bta_gattc_num_reg_app()) {
     /* not an opened connection; or connection busy */
+    /**
+     * Iterate through all clcbs in order to find and reuse a discovering client.
+     * If a discovering client is not found, an available clcb will be used to start discovery.
+     */
     /* search for first available clcb and start discovery */
     if (p_clcb == NULL || (p_clcb && p_clcb->p_q_cmd != NULL)) {
-      if (com::android::bluetooth::flags::gatt_client_dynamic_allocation()) {
-        for (auto& p_clcb_i : bta_gattc_cb.clcb_set) {
-          if (p_clcb_i->p_srcb == p_srcb && p_clcb_i->p_q_cmd == NULL) {
-            p_clcb = p_clcb_i.get();
-            break;
-          }
-        }
-      } else {
-        for (size_t i = 0; i < BTA_GATTC_CLCB_MAX; i++) {
-          if (bta_gattc_cb.clcb[i].in_use && bta_gattc_cb.clcb[i].p_srcb == p_srcb &&
-              bta_gattc_cb.clcb[i].p_q_cmd == NULL) {
-            p_clcb = &bta_gattc_cb.clcb[i];
+      for (auto& p_clcb_i : bta_gattc_cb.clcb_set) {
+        if (p_clcb_i->in_use && p_clcb_i->p_srcb == p_srcb && p_clcb_i->p_q_cmd == NULL) {
+          p_clcb = p_clcb_i.get();
+          if (p_clcb_i->disc_active) {
+            log::info("will reuse disc_active client to ", p_srcb->server_bda);
             break;
           }
         }
       }
     }
+    // Use a busy CLCB to start discovery if no CLCB is available, this will be queued.
+    if (com_android_bluetooth_flags_start_discover_service_changed() && p_clcb == NULL) {
+      for (auto& p_clcb_i : bta_gattc_cb.clcb_set) {
+        if (p_clcb_i->in_use && p_clcb_i->p_srcb == p_srcb) {
+          log::info("will use busy client to {}", p_srcb->server_bda);
+          p_clcb = p_clcb_i.get();
+          if (com_android_bluetooth_flags_service_rediscovery_fix()) {
+            bta_gattc_init_cache(p_clcb->p_srcb);
+          }
+          break;
+        }
+      }
+    }
+
     /* send confirmation here if this is an indication, it should always be */
     if (GATTC_SendHandleValueConfirm(conn_id, p_notify->cid) != GATT_SUCCESS) {
       log::warn("Unable to send GATT client handle value confirmation conn_id:{} cid:{}", conn_id,
@@ -1591,10 +1551,16 @@ static bool bta_gattc_process_srvc_chg_ind(uint16_t conn_id, tBTA_GATTC_RCB* p_c
       /* request read db hash first */
       p_srcb->srvc_hdl_db_hash = true;
       bta_gattc_sm_execute(p_clcb, BTA_GATTC_INT_DISCOVER_EVT, NULL);
+    } else {
+      log::warn("No clcb is available to handle service change indication");
+      // To respond to the next service change indication
+      if (com_android_bluetooth_flags_reset_service_change_ind_counter()) {
+        p_srcb->update_count = 0;
+      }
     }
   }
 
-  /* notify applicationf or service change */
+  /* notify application or service change */
   if (p_clrcb->p_cback) {
     tBTA_GATTC bta_gattc = {.service_changed = {
                                     .remote_bda = p_srcb->server_bda,
@@ -1628,7 +1594,7 @@ static void bta_gattc_proc_other_indication(tBTA_GATTC_CLCB* p_clcb, uint8_t op,
 }
 
 /** process indication/notification */
-static void bta_gattc_process_indicate(uint16_t conn_id, tGATTC_OPTYPE op,
+static void bta_gattc_process_indicate(tCONN_ID conn_id, tGATTC_OPTYPE op,
                                        tGATT_CL_COMPLETE* p_data) {
   uint16_t handle = p_data->att_value.handle;
   tBTA_GATTC_NOTIFY notify;
@@ -1702,9 +1668,8 @@ static void bta_gattc_process_indicate(uint16_t conn_id, tGATTC_OPTYPE op,
     if (p_clcb != NULL) {
       bta_gattc_proc_other_indication(p_clcb, op, p_data, &notify);
     }
-  }
-  /* no one intersted and need ack? */
-  else if (op == GATTC_OPTYPE_INDICATION) {
+  } else if (op == GATTC_OPTYPE_INDICATION) {
+    /* no one interested and need ack? */
     log::verbose("no one interested, ack now");
     if (GATTC_SendHandleValueConfirm(conn_id, p_data->cid) != GATT_SUCCESS) {
       log::warn("Unable to send GATT client handle value confirmation conn_id:{} cid:{}", conn_id,
@@ -1714,7 +1679,7 @@ static void bta_gattc_process_indicate(uint16_t conn_id, tGATTC_OPTYPE op,
 }
 
 /** client operation complete callback register with BTE GATT */
-static void bta_gattc_cmpl_cback(uint16_t conn_id, tGATTC_OPTYPE op, tGATT_STATUS status,
+static void bta_gattc_cmpl_cback(tCONN_ID conn_id, tGATTC_OPTYPE op, tGATT_STATUS status,
                                  tGATT_CL_COMPLETE* p_data) {
   log::verbose("conn_id:{} op:{} status:{}", conn_id, op, status);
 
@@ -1740,13 +1705,13 @@ static void bta_gattc_cmpl_cback(uint16_t conn_id, tGATTC_OPTYPE op, tGATT_STATU
 }
 
 /** client operation complete send message */
-void bta_gattc_cmpl_sendmsg(uint16_t conn_id, tGATTC_OPTYPE op, tGATT_STATUS status,
+void bta_gattc_cmpl_sendmsg(tCONN_ID conn_id, tGATTC_OPTYPE op, tGATT_STATUS status,
                             tGATT_CL_COMPLETE* p_data) {
   const size_t len = sizeof(tBTA_GATTC_OP_CMPL) + sizeof(tGATT_CL_COMPLETE);
   tBTA_GATTC_OP_CMPL* p_buf = (tBTA_GATTC_OP_CMPL*)osi_calloc(len);
 
   p_buf->hdr.event = BTA_GATTC_OP_CMPL_EVT;
-  p_buf->hdr.layer_specific = conn_id;
+  p_buf->hdr.layer_specific = static_cast<uint16_t>(conn_id);
   p_buf->status = status;
   p_buf->op_code = op;
 
@@ -1759,7 +1724,7 @@ void bta_gattc_cmpl_sendmsg(uint16_t conn_id, tGATTC_OPTYPE op, tGATT_STATUS sta
 }
 
 /** congestion callback for BTA GATT client */
-static void bta_gattc_cong_cback(uint16_t conn_id, bool congested) {
+static void bta_gattc_cong_cback(tCONN_ID conn_id, bool congested) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
   if (!p_clcb || !p_clcb->p_rcb->p_cback) {
     return;
@@ -1772,7 +1737,7 @@ static void bta_gattc_cong_cback(uint16_t conn_id, bool congested) {
   (*p_clcb->p_rcb->p_cback)(BTA_GATTC_CONGEST_EVT, &cb_data);
 }
 
-static void bta_gattc_phy_update_cback(tGATT_IF gatt_if, uint16_t conn_id, uint8_t tx_phy,
+static void bta_gattc_phy_update_cback(tGATT_IF gatt_if, tCONN_ID conn_id, uint8_t tx_phy,
                                        uint8_t rx_phy, tGATT_STATUS status) {
   tBTA_GATTC_RCB* p_clreg = bta_gattc_cl_get_regcb(gatt_if);
 
@@ -1790,7 +1755,7 @@ static void bta_gattc_phy_update_cback(tGATT_IF gatt_if, uint16_t conn_id, uint8
   (*p_clreg->p_cback)(BTA_GATTC_PHY_UPDATE_EVT, &cb_data);
 }
 
-static void bta_gattc_conn_update_cback(tGATT_IF gatt_if, uint16_t conn_id, uint16_t interval,
+static void bta_gattc_conn_update_cback(tGATT_IF gatt_if, tCONN_ID conn_id, uint16_t interval,
                                         uint16_t latency, uint16_t timeout, tGATT_STATUS status) {
   tBTA_GATTC_RCB* p_clreg = bta_gattc_cl_get_regcb(gatt_if);
 
@@ -1808,7 +1773,7 @@ static void bta_gattc_conn_update_cback(tGATT_IF gatt_if, uint16_t conn_id, uint
   (*p_clreg->p_cback)(BTA_GATTC_CONN_UPDATE_EVT, &cb_data);
 }
 
-static void bta_gattc_subrate_chg_cback(tGATT_IF gatt_if, uint16_t conn_id, uint16_t subrate_factor,
+static void bta_gattc_subrate_chg_cback(tGATT_IF gatt_if, tCONN_ID conn_id, uint16_t subrate_factor,
                                         uint16_t latency, uint16_t cont_num, uint16_t timeout,
                                         tGATT_STATUS status) {
   tBTA_GATTC_RCB* p_clreg = bta_gattc_cl_get_regcb(gatt_if);

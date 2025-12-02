@@ -36,12 +36,10 @@ import static java.util.Objects.requireNonNull;
 
 import android.annotation.SuppressLint;
 import android.app.NotificationManager;
-import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothProtoEnums;
 import android.bluetooth.BluetoothSocket;
-import android.bluetooth.BluetoothUtils;
 import android.bluetooth.BluetoothUuid;
 import android.bluetooth.SdpOppOpsRecord;
 import android.content.BroadcastReceiver;
@@ -62,8 +60,8 @@ import com.android.bluetooth.BluetoothMethodProxy;
 import com.android.bluetooth.BluetoothObexTransport;
 import com.android.bluetooth.BluetoothStatsLog;
 import com.android.bluetooth.Utils;
+import com.android.bluetooth.btservice.AdapterService;
 import com.android.bluetooth.content_profiles.ContentProfileErrorReportUtils;
-import com.android.bluetooth.flags.Flags;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.obex.ObexTransport;
 
@@ -73,12 +71,10 @@ import java.io.IOException;
 // Next tag value for ContentProfileErrorReportUtils.report(): 24
 @SuppressLint("AndroidFrameworkRequiresPermission")
 public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatchListener {
-    private static final String TAG = "BtOppTransfer";
+    private static final String TAG = BluetoothOppTransfer.class.getSimpleName();
 
     @VisibleForTesting static final int TRANSPORT_ERROR = 10;
-
     @VisibleForTesting static final int TRANSPORT_CONNECTED = 11;
-
     @VisibleForTesting static final int SOCKET_ERROR_RETRY = 13;
 
     private static final String SOCKET_LINK_KEY_ERROR = "Invalid exchange";
@@ -86,23 +82,15 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
     private static final Object INSTANCE_LOCK = new Object();
 
     private final Context mContext;
-
-    private BluetoothAdapter mAdapter;
+    private final BluetoothOppBatch mBatch;
+    private final AdapterService mAdapterService;
 
     @VisibleForTesting BluetoothDevice mDevice;
-
-    private final BluetoothOppBatch mBatch;
-
     private BluetoothOppObexSession mSession;
-
     @VisibleForTesting BluetoothOppShareInfo mCurrentShare;
-
     private ObexTransport mTransport;
-
     private HandlerThread mHandlerThread;
-
     @VisibleForTesting EventHandler mSessionHandler;
-
     private long mTimestamp;
 
     @VisibleForTesting
@@ -126,7 +114,7 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                     Log.e(
                             TAG,
                             "device : "
-                                    + BluetoothUtils.toAnonymizedAddress(getBrEdrAddress(device))
+                                    + device
                                     + " mBatch :"
                                     + mBatch
                                     + " mCurrentShare :"
@@ -143,7 +131,7 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                     Log.v(
                             TAG,
                             "Device :"
-                                    + BluetoothUtils.toAnonymizedAddress(getBrEdrAddress(device))
+                                    + device
                                     + "- OPP device: "
                                     + mBatch.mDestination
                                     + " \n mCurrentShare.mConfirm == "
@@ -169,7 +157,7 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                             BluetoothStatsLog
                                     .BLUETOOTH_CONTENT_PROFILE_ERROR_REPORTED__TYPE__EXCEPTION,
                             2);
-                    e.printStackTrace();
+                    Log.e(TAG, e.toString() + "\n" + Log.getStackTraceString(new Throwable()));
                 }
             } else if (action.equals(BluetoothDevice.ACTION_SDP_RECORD)) {
                 ParcelUuid uuid = intent.getParcelableExtra(BluetoothDevice.EXTRA_UUID);
@@ -190,8 +178,9 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                                 3);
                         return;
                     }
-                    String deviceIdentityAddress = getBrEdrAddress(device);
-                    String transferDeviceIdentityAddress = getBrEdrAddress(mDevice);
+                    String deviceIdentityAddress = Utils.getBrEdrAddress(device, mAdapterService);
+                    String transferDeviceIdentityAddress =
+                            Utils.getBrEdrAddress(mDevice, mAdapterService);
                     if (deviceIdentityAddress == null
                             || transferDeviceIdentityAddress == null
                             || !deviceIdentityAddress.equalsIgnoreCase(
@@ -231,19 +220,19 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
 
     private OppConnectionReceiver mBluetoothReceiver;
 
-    public BluetoothOppTransfer(
-            Context context, BluetoothOppBatch batch, BluetoothOppObexSession session) {
-
-        mContext = context;
-        mBatch = requireNonNull(batch);
-        mSession = session;
-
-        mBatch.registerListener(this);
-        mAdapter = BluetoothAdapter.getDefaultAdapter();
+    public BluetoothOppTransfer(AdapterService adapterService, BluetoothOppBatch batch) {
+        this(adapterService, batch, null);
     }
 
-    public BluetoothOppTransfer(Context context, BluetoothOppBatch batch) {
-        this(context, batch, null);
+    public BluetoothOppTransfer(
+            AdapterService adapterService,
+            BluetoothOppBatch batch,
+            BluetoothOppObexSession session) {
+        mAdapterService = requireNonNull(adapterService);
+        mContext = adapterService;
+        mBatch = requireNonNull(batch);
+        mSession = session;
+        mBatch.registerListener(this);
     }
 
     public int getBatchId() {
@@ -262,14 +251,14 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
         @Override
         public void handleMessage(Message msg) {
             switch (msg.what) {
-                case SOCKET_ERROR_RETRY:
+                case SOCKET_ERROR_RETRY -> {
                     BluetoothDevice device = (BluetoothDevice) msg.obj;
                     synchronized (INSTANCE_LOCK) {
                         mConnectThread = new SocketConnectThread(device, true);
                         mConnectThread.start();
                     }
-                    break;
-                case TRANSPORT_ERROR:
+                }
+                case TRANSPORT_ERROR -> {
                     /*
                      * RFCOMM connect fail is for outbound share only! Mark batch
                      * failed, and all shares in batch failed
@@ -280,9 +269,8 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                     }
                     markBatchFailed(BluetoothShare.STATUS_CONNECTION_ERROR);
                     mBatch.mStatus = Constants.BATCH_STATUS_FAILED;
-
-                    break;
-                case TRANSPORT_CONNECTED:
+                }
+                case TRANSPORT_CONNECTED -> {
                     /*
                      * RFCOMM connected is for outbound share only! Create
                      * BluetoothOppObexClientSession and start it
@@ -293,9 +281,8 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                     }
                     mTransport = (ObexTransport) msg.obj;
                     startObexSession();
-
-                    break;
-                case BluetoothOppObexSession.MSG_SHARE_COMPLETE:
+                }
+                case BluetoothOppObexSession.MSG_SHARE_COMPLETE -> {
                     /*
                      * Put next share if available,or finish the transfer.
                      * For outbound session, call session.addShare() to send next file,
@@ -323,8 +310,8 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                             mSession.stop();
                         }
                     }
-                    break;
-                case BluetoothOppObexSession.MSG_SESSION_COMPLETE:
+                }
+                case BluetoothOppObexSession.MSG_SESSION_COMPLETE -> {
                     /*
                      * Handle session completed status Set batch status to
                      * finished
@@ -337,9 +324,8 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                      * trigger content provider again to know batch status change
                      */
                     tickShareStatus(info1);
-                    break;
-
-                case BluetoothOppObexSession.MSG_SESSION_ERROR:
+                }
+                case BluetoothOppObexSession.MSG_SESSION_ERROR -> {
                     /* Handle the error state of an Obex session */
                     Log.v(TAG, "receive MSG_SESSION_ERROR for batch " + mBatch.mId);
                     cleanUp();
@@ -358,12 +344,10 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                                 BluetoothStatsLog
                                         .BLUETOOTH_CONTENT_PROFILE_ERROR_REPORTED__TYPE__EXCEPTION,
                                 6);
-                        Log.e(TAG, "Exception while handling MSG_SESSION_ERROR");
-                        e.printStackTrace();
+                        Log.e(TAG, e.toString() + "\n" + Log.getStackTraceString(new Throwable()));
                     }
-                    break;
-
-                case BluetoothOppObexSession.MSG_SHARE_INTERRUPTED:
+                }
+                case BluetoothOppObexSession.MSG_SHARE_INTERRUPTED -> {
                     Log.v(TAG, "receive MSG_SHARE_INTERRUPTED for batch " + mBatch.mId);
                     BluetoothOppShareInfo info3 = (BluetoothOppShareInfo) msg.obj;
                     if (mBatch.mDirection == BluetoothShare.DIRECTION_OUTBOUND) {
@@ -391,9 +375,8 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                         }
                         tickShareStatus(mCurrentShare);
                     }
-                    break;
-
-                case BluetoothOppObexSession.MSG_CONNECT_TIMEOUT:
+                }
+                case BluetoothOppObexSession.MSG_CONNECT_TIMEOUT -> {
                     Log.v(TAG, "receive MSG_CONNECT_TIMEOUT for batch " + mBatch.mId);
                     /* for outbound transfer, the block point is BluetoothSocket.write()
                      * The only way to unblock is to tear down lower transport
@@ -431,7 +414,8 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
 
                         markShareTimeout(mCurrentShare);
                     }
-                    break;
+                }
+                default -> {} // Nothing to do
             }
         }
     }
@@ -535,23 +519,7 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
 
     /** Start the transfer */
     public void start() {
-        /* check Bluetooth enable status */
-        /*
-         * normally it's impossible to reach here if BT is disabled. Just check
-         * for safety
-         */
-        if (!BluetoothMethodProxy.getInstance().bluetoothAdapterIsEnabled(mAdapter)) {
-            Log.e(TAG, "Can't start transfer when Bluetooth is disabled for " + mBatch.mId);
-            ContentProfileErrorReportUtils.report(
-                    BluetoothProfile.OPP,
-                    BluetoothProtoEnums.BLUETOOTH_OPP_TRANSFER,
-                    BluetoothStatsLog.BLUETOOTH_CONTENT_PROFILE_ERROR_REPORTED__TYPE__LOG_ERROR,
-                    10);
-            markBatchFailed(BluetoothShare.STATUS_UNKNOWN_ERROR);
-            mBatch.mStatus = Constants.BATCH_STATUS_FAILED;
-            return;
-        }
-        registerConnectionreceiver();
+        registerConnectionReceiver();
         if (mHandlerThread == null) {
             Log.v(TAG, "Create handler thread for batch " + mBatch.mId);
             mHandlerThread =
@@ -656,7 +624,7 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
         processCurrentShare();
     }
 
-    private void registerConnectionreceiver() {
+    private void registerConnectionReceiver() {
         /*
          * OBEX channel need to be monitored for unexpected ACL disconnection
          * such as Remote Battery removal
@@ -693,6 +661,7 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
     }
 
     /** Set transfer confirmed status. It should only be called for inbound transfer */
+    @SuppressWarnings("SynchronizeOnNonFinalField")
     public void confirmStatusChanged() {
         /* unblock server session */
         final Thread notifyThread =
@@ -804,13 +773,10 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                                 + (System.currentTimeMillis() - mTimestamp)
                                 + " ms");
                 BluetoothObexTransport transport;
-                transport = new BluetoothObexTransport(mBtSocket);
-
-                BluetoothOppPreference.getInstance(mContext)
-                        .setName(mDevice, Utils.getName(mDevice));
-
+                transport = new BluetoothObexTransport(mAdapterService, mBtSocket);
+                BluetoothOppPreference.getInstance(mAdapterService)
+                        .setName(mDevice, mAdapterService.getRemoteName(mDevice));
                 Log.v(TAG, "Send transport message " + transport.toString());
-
                 mSessionHandler.obtainMessage(TRANSPORT_CONNECTED, transport).sendToTarget();
             } catch (IOException e) {
                 ContentProfileErrorReportUtils.report(
@@ -853,29 +819,17 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
             mSdpInitiated = false;
 
             /* Use BluetoothSocket to connect */
-            try {
-                if (mIsInterrupted) {
-                    Log.e(TAG, "btSocket connect interrupted ");
-                    ContentProfileErrorReportUtils.report(
-                            BluetoothProfile.OPP,
-                            BluetoothProtoEnums.BLUETOOTH_OPP_TRANSFER,
-                            BluetoothStatsLog
-                                    .BLUETOOTH_CONTENT_PROFILE_ERROR_REPORTED__TYPE__LOG_ERROR,
-                            18);
-                    markConnectionFailed(mBtSocket);
-                    return;
-                } else {
-                    mBtSocket = mDevice.createInsecureL2capSocket(mL2cChannel);
-                }
-            } catch (IOException e1) {
+            if (mIsInterrupted) {
+                Log.e(TAG, "btSocket connect interrupted ");
                 ContentProfileErrorReportUtils.report(
                         BluetoothProfile.OPP,
                         BluetoothProtoEnums.BLUETOOTH_OPP_TRANSFER,
-                        BluetoothStatsLog.BLUETOOTH_CONTENT_PROFILE_ERROR_REPORTED__TYPE__EXCEPTION,
-                        19);
-                Log.e(TAG, "L2cap socket create error", e1);
-                connectRfcommSocket();
+                        BluetoothStatsLog.BLUETOOTH_CONTENT_PROFILE_ERROR_REPORTED__TYPE__LOG_ERROR,
+                        18);
+                markConnectionFailed(mBtSocket);
                 return;
+            } else {
+                mBtSocket = mDevice.createInsecureL2capSocket(mL2cChannel);
             }
             try {
                 mBtSocket.connect();
@@ -885,9 +839,9 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                                 + (System.currentTimeMillis() - mTimestamp)
                                 + " ms");
                 BluetoothObexTransport transport;
-                transport = new BluetoothObexTransport(mBtSocket);
-                BluetoothOppPreference.getInstance(mContext)
-                        .setName(mDevice, Utils.getName(mDevice));
+                transport = new BluetoothObexTransport(mAdapterService, mBtSocket);
+                BluetoothOppPreference.getInstance(mAdapterService)
+                        .setName(mDevice, mAdapterService.getRemoteName(mDevice));
                 Log.v(TAG, "Send transport message " + transport.toString());
                 mSessionHandler.obtainMessage(TRANSPORT_CONNECTED, transport).sendToTarget();
             } catch (IOException e) {
@@ -1014,16 +968,8 @@ public class BluetoothOppTransfer implements BluetoothOppBatch.BluetoothOppBatch
                         BluetoothProtoEnums.BLUETOOTH_OPP_TRANSFER,
                         BluetoothStatsLog.BLUETOOTH_CONTENT_PROFILE_ERROR_REPORTED__TYPE__EXCEPTION,
                         23);
-                Log.e(TAG, "Exception:unregisterReceiver");
-                e.printStackTrace();
+                Log.e(TAG, e.toString() + "\n" + Log.getStackTraceString(new Throwable()));
             }
         }
-    }
-
-    private String getBrEdrAddress(BluetoothDevice device) {
-        if (Flags.identityAddressNullIfNotKnown()) {
-            return Utils.getBrEdrAddress(device);
-        }
-        return device.getIdentityAddress();
     }
 }

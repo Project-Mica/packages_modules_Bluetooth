@@ -15,10 +15,11 @@
  */
 
 #pragma once
+#include <bluetooth/types/address.h>
+
 #include "bta/include/bta_av_api.h"
 #include "stack/include/a2dp_codec_api.h"
 #include "stack/include/bt_types.h"
-#include "types/raw_address.h"
 
 // Macro to retrieve the number of elements in a statically allocated array
 #define BTA_AV_CO_NUM_ELEMENTS(__a) (sizeof(__a) / sizeof((__a)[0]))
@@ -134,10 +135,8 @@ public:
   /**
    * Inits the cache with the appropriate data.
    * @param codec_priorities codec priorities.
-   * @param supported_codecs supported codecs by the stack.
    */
-  void Init(const std::vector<btav_a2dp_codec_config_t>& codec_priorities,
-            std::vector<btav_a2dp_codec_info_t>* supported_codecs);
+  void Init(const std::vector<btav_a2dp_codec_config_t>& codec_priorities);
 
   /**
    * Resets the cache and the peer data.

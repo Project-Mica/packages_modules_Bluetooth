@@ -24,6 +24,7 @@
 
 #include <cstdint>
 
+#include "stack/include/hfp_msbc_decoder.h"
 #include "test/common/mock_functions.h"
 
 // Original usings

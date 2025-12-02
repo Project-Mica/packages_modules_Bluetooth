@@ -17,12 +17,13 @@
 
 #pragma once
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/hci_role.h>
+
 #include <cstdint>
 
 #include "stack/include/hci_error_code.h"
-#include "types/ble_address_with_type.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
 
 // This header contains functions for HCI-LinkManagement to invoke
 
@@ -46,9 +47,6 @@ void l2cble_process_data_length_change_event(uint16_t handle, uint16_t tx_data_l
 void l2cble_notify_le_connection(const RawAddress& bda);
 
 void l2cble_use_preferred_conn_params(const RawAddress& bda);
-
-void l2cble_process_rc_param_request_evt(uint16_t handle, uint16_t int_min, uint16_t int_max,
-                                         uint16_t latency, uint16_t timeout);
 
 // Invoked when HCI mode is changed to HCI_MODE_ACTIVE or HCI_MODE_SNIFF
 void l2c_OnHciModeChangeSendPendingPackets(RawAddress remote);

@@ -19,13 +19,26 @@
 #include <base/functional/callback.h>
 #include <base/strings/string_number_conversions.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/bt_transport.h>
+#include <bluetooth/types/uuid.h>
+#include <com_android_bluetooth_flags.h>
 #include <hardware/bt_gatt_types.h>
 #include <hardware/bt_has.h>
+#include <stdio.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <sstream>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "bta_csis_api.h"
@@ -33,13 +46,22 @@
 #include "bta_gatt_queue.h"
 #include "bta_has_api.h"
 #include "bta_le_audio_uuids.h"
+#include "btif/include/btif_profile_storage.h"
+#include "btm_ble_api_types.h"
 #include "btm_sec.h"
+#include "btm_sec_api_types.h"
+#include "btm_status.h"
 #include "gap_api.h"
+#include "gatt/database.h"
 #include "gatt_api.h"
+#include "gattdefs.h"
+#include "has_ctp.h"
+#include "has_journal.h"
+#include "has_preset.h"
 #include "has_types.h"
-#include "internal_include/bt_trace.h"
-#include "os/log.h"
+#include "osi/include/alarm.h"
 #include "osi/include/properties.h"
+#include "stack/gatt/gatt_int.h"
 #include "stack/include/bt_types.h"
 
 using base::Closure;
@@ -47,8 +69,6 @@ using bluetooth::Uuid;
 using bluetooth::csis::CsisClient;
 using bluetooth::has::ConnectionState;
 using bluetooth::has::ErrorCode;
-using bluetooth::has::kFeatureBitPresetSynchronizationSupported;
-using bluetooth::has::kHasPresetIndexInvalid;
 using bluetooth::has::PresetInfo;
 using bluetooth::has::PresetInfoReason;
 using bluetooth::le_audio::has::HasClient;
@@ -59,8 +79,6 @@ using bluetooth::le_audio::has::HasDevice;
 using bluetooth::le_audio::has::HasGattOpContext;
 using bluetooth::le_audio::has::HasJournalRecord;
 using bluetooth::le_audio::has::HasPreset;
-using bluetooth::le_audio::has::kControlPointMandatoryOpcodesBitmask;
-using bluetooth::le_audio::has::kControlPointSynchronizedOpcodesBitmask;
 using bluetooth::le_audio::has::kUuidActivePresetIndex;
 using bluetooth::le_audio::has::kUuidHearingAccessService;
 using bluetooth::le_audio::has::kUuidHearingAidFeatures;
@@ -68,21 +86,6 @@ using bluetooth::le_audio::has::kUuidHearingAidPresetControlPoint;
 using bluetooth::le_audio::has::PresetCtpChangeId;
 using bluetooth::le_audio::has::PresetCtpOpcode;
 using namespace bluetooth;
-
-void btif_storage_add_leaudio_has_device(const RawAddress& address,
-                                         std::vector<uint8_t> presets_bin, uint8_t features,
-                                         uint8_t active_preset);
-bool btif_storage_get_leaudio_has_presets(const RawAddress& address,
-                                          std::vector<uint8_t>& presets_bin,
-                                          uint8_t& active_preset);
-void btif_storage_set_leaudio_has_presets(const RawAddress& address,
-                                          std::vector<uint8_t> presets_bin);
-bool btif_storage_get_leaudio_has_features(const RawAddress& address, uint8_t& features);
-void btif_storage_set_leaudio_has_features(const RawAddress& address, uint8_t features);
-void btif_storage_set_leaudio_has_active_preset(const RawAddress& address, uint8_t active_preset);
-void btif_storage_remove_leaudio_has(const RawAddress& address);
-
-bool gatt_profile_get_eatt_support(const RawAddress& remote_bda);
 
 namespace {
 class HasClientImpl;
@@ -122,6 +125,7 @@ public:
   HasClientImpl(bluetooth::has::HasClientCallbacks* callbacks, base::Closure initCb)
       : gatt_if_(0), callbacks_(callbacks) {
     BTA_GATTC_AppRegister(
+            "has",
             [](tBTA_GATTC_EVT event, tBTA_GATTC* p_data) {
               if (instance && p_data) {
                 instance->GattcCallback(event, p_data);
@@ -147,37 +151,21 @@ public:
   void Connect(const RawAddress& address) override {
     log::info("{}", address);
 
-    if (!BTM_IsLinkKeyKnown(address, BT_TRANSPORT_LE)) {
+    if (!BTM_IsBonded(address, BT_TRANSPORT_LE)) {
       log::error("Connecting  {} when not bonded", address);
       callbacks_->OnConnectionState(ConnectionState::DISCONNECTED, address);
       return;
     }
 
-    std::vector<RawAddress> addresses = {address};
-    auto csis_api = CsisClient::Get();
-    if (csis_api != nullptr) {
-      // Connect entire CAS set of devices
-      auto group_id =
-              csis_api->GetGroupId(address, bluetooth::Uuid::From16Bit(UUID_COMMON_AUDIO_SERVICE));
-      addresses = csis_api->GetDeviceList(group_id);
-    }
+    auto device = std::find_if(devices_.begin(), devices_.end(), HasDevice::MatchAddress(address));
+    if (device == devices_.end()) {
+      devices_.emplace_back(address, true);
+      BTA_GATTC_Open(gatt_if_, address, BTM_BLE_DIRECT_CONNECTION, false);
 
-    if (addresses.empty()) {
-      log::warn("{} is not part of any set", address);
-      addresses = {address};
-    }
-
-    for (auto const& addr : addresses) {
-      auto device = std::find_if(devices_.begin(), devices_.end(), HasDevice::MatchAddress(addr));
-      if (device == devices_.end()) {
-        devices_.emplace_back(addr, true);
-        BTA_GATTC_Open(gatt_if_, addr, BTM_BLE_DIRECT_CONNECTION, false);
-
-      } else {
-        device->is_connecting_actively = true;
-        if (!device->IsConnected()) {
-          BTA_GATTC_Open(gatt_if_, addr, BTM_BLE_DIRECT_CONNECTION, false);
-        }
+    } else {
+      device->is_connecting_actively = true;
+      if (!device->IsConnected()) {
+        BTA_GATTC_Open(gatt_if_, address, BTM_BLE_DIRECT_CONNECTION, false);
       }
     }
   }
@@ -202,44 +190,30 @@ public:
   void Disconnect(const RawAddress& address) override {
     log::debug("{}", address);
 
-    std::vector<RawAddress> addresses = {address};
-    auto csis_api = CsisClient::Get();
-    if (csis_api != nullptr) {
-      // Disconnect entire CAS set of devices
-      auto group_id =
-              csis_api->GetGroupId(address, bluetooth::Uuid::From16Bit(UUID_COMMON_AUDIO_SERVICE));
-      addresses = csis_api->GetDeviceList(group_id);
+    auto device = std::find_if(devices_.begin(), devices_.end(), HasDevice::MatchAddress(address));
+    if (device == devices_.end()) {
+      log::warn("Device not connected to profile{}", address);
+      return;
     }
 
-    if (addresses.empty()) {
-      log::warn("{} is not part of any set", address);
-      addresses = {address};
-    }
+    auto conn_id = device->conn_id;
+    auto is_connecting_actively = device->is_connecting_actively;
 
-    for (auto const& addr : addresses) {
-      auto device = std::find_if(devices_.begin(), devices_.end(), HasDevice::MatchAddress(addr));
-      if (device == devices_.end()) {
-        log::warn("Device not connected to profile{}", addr);
-        return;
-      }
+    DoDisconnectCleanUp(*device);
+    devices_.erase(device);
 
-      auto conn_id = device->conn_id;
-      auto is_connecting_actively = device->is_connecting_actively;
-      devices_.erase(device);
-
-      if (conn_id != GATT_INVALID_CONN_ID) {
-        BTA_GATTC_Close(conn_id);
-        callbacks_->OnConnectionState(ConnectionState::DISCONNECTED, addr);
+    if (conn_id != GATT_INVALID_CONN_ID) {
+      BTA_GATTC_Close(conn_id);
+      callbacks_->OnConnectionState(ConnectionState::DISCONNECTED, address);
+    } else {
+      /* Removes active connection. */
+      if (is_connecting_actively) {
+        BTA_GATTC_CancelOpen(gatt_if_, address, true);
+        callbacks_->OnConnectionState(ConnectionState::DISCONNECTED, address);
       } else {
-        /* Removes active connection. */
-        if (is_connecting_actively) {
-          BTA_GATTC_CancelOpen(gatt_if_, addr, true);
-          callbacks_->OnConnectionState(ConnectionState::DISCONNECTED, addr);
-        }
+        /* Removes all registrations for connection. */
+        BTA_GATTC_CancelOpen(gatt_if_, address, false);
       }
-
-      /* Removes all registrations for connection. */
-      BTA_GATTC_CancelOpen(0, addr, false);
     }
   }
 
@@ -284,7 +258,7 @@ public:
 
   void EnqueueCtpOp(HasCtpOp op) { pending_operations_.push_back(op); }
 
-  void OnHasActivePresetCycleStatus(uint16_t conn_id, tGATT_STATUS status, void* user_data) {
+  void OnHasActivePresetCycleStatus(tCONN_ID conn_id, tGATT_STATUS status, void* user_data) {
     log::debug("status: {}", status);
 
     auto device = GetDevice(conn_id);
@@ -317,10 +291,12 @@ public:
     if (status == GATT_DATABASE_OUT_OF_SYNC) {
       log::info("Database out of sync for {}", device->addr);
       ClearDeviceInformationAndStartSearch(device);
+    } else {
+      log::warn("{}: operation was not a success: status={}", device->addr, status);
     }
   }
 
-  void OnHasPresetNameSetStatus(uint16_t conn_id, tGATT_STATUS status, void* user_data) {
+  void OnHasPresetNameSetStatus(tCONN_ID conn_id, tGATT_STATUS status, void* user_data) {
     auto device = GetDevice(conn_id);
     if (!device) {
       log::warn("Device not connected to profile, conn_id={}", conn_id);
@@ -351,10 +327,12 @@ public:
     if (status == GATT_DATABASE_OUT_OF_SYNC) {
       log::info("Database out of sync for {}", device->addr);
       ClearDeviceInformationAndStartSearch(device);
+    } else {
+      log::warn("{}: operation was not a success: status={}", device->addr, status);
     }
   }
 
-  void OnHasPresetNameGetStatus(uint16_t conn_id, tGATT_STATUS status, void* user_data) {
+  void OnHasPresetNameGetStatus(tCONN_ID conn_id, tGATT_STATUS status, void* user_data) {
     auto device = GetDevice(conn_id);
     if (!device) {
       log::warn("Device not connected to profile, conn_id={}", conn_id);
@@ -384,12 +362,12 @@ public:
       log::info("Database out of sync for {}", device->addr);
       ClearDeviceInformationAndStartSearch(device);
     } else {
-      log::error("Devices {}: Control point not usable. Disconnecting!", device->addr);
-      BTA_GATTC_Close(device->conn_id);
+      log::error("{}: Control point not usable, status={}. Disconnecting!", device->addr, status);
+      CleanAndDisconnectByConnId(conn_id);
     }
   }
 
-  void OnHasPresetIndexOperation(uint16_t conn_id, tGATT_STATUS status, void* user_data) {
+  void OnHasPresetIndexOperation(tCONN_ID conn_id, tGATT_STATUS status, void* user_data) {
     log::debug("");
 
     auto device = GetDevice(conn_id);
@@ -430,8 +408,8 @@ public:
       log::info("Database out of sync for {}", device->addr);
       ClearDeviceInformationAndStartSearch(device);
     } else {
-      log::error("Devices {}: Control point not usable. Disconnecting!", device->addr);
-      BTA_GATTC_Close(device->conn_id);
+      log::error("{}: Control point not usable, status={}. Disconnecting!", device->addr, status);
+      CleanAndDisconnectByConnId(conn_id);
     }
   }
 
@@ -470,8 +448,8 @@ public:
     EnqueueCtpOp(operation);
     BtaGattQueue::WriteCharacteristic(
             device->conn_id, device->cp_handle, operation.ToCharacteristicValue(), GATT_WRITE,
-            [](uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
-               const uint8_t* value, void* user_data) {
+            [](tCONN_ID conn_id, tGATT_STATUS status, uint16_t /*handle*/, uint16_t /*len*/,
+               const uint8_t* /*value*/, void* user_data) {
               if (instance) {
                 instance->OnHasPresetNameGetStatus(conn_id, status, user_data);
               }
@@ -570,8 +548,8 @@ public:
     EnqueueCtpOp(operation);
     BtaGattQueue::WriteCharacteristic(
             device.conn_id, device.cp_handle, operation.ToCharacteristicValue(), GATT_WRITE,
-            [](uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
-               const uint8_t* value, void* user_data) {
+            [](tCONN_ID conn_id, tGATT_STATUS status, uint16_t /*handle*/, uint16_t /*len*/,
+               const uint8_t* /*value*/, void* user_data) {
               if (instance) {
                 instance->OnHasPresetIndexOperation(conn_id, status, user_data);
               }
@@ -730,8 +708,8 @@ public:
     EnqueueCtpOp(operation);
     BtaGattQueue::WriteCharacteristic(
             device.conn_id, device.cp_handle, operation.ToCharacteristicValue(), GATT_WRITE,
-            [](uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
-               const uint8_t* value, void* user_data) {
+            [](tCONN_ID conn_id, tGATT_STATUS status, uint16_t /*handle*/, uint16_t /*len*/,
+               const uint8_t* /*value*/, void* user_data) {
               if (instance) {
                 instance->OnHasActivePresetCycleStatus(conn_id, status, user_data);
               }
@@ -790,8 +768,8 @@ public:
     EnqueueCtpOp(operation);
     BtaGattQueue::WriteCharacteristic(
             device.conn_id, device.cp_handle, operation.ToCharacteristicValue(), GATT_WRITE,
-            [](uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
-               const uint8_t* value, void* user_data) {
+            [](tCONN_ID conn_id, tGATT_STATUS status, uint16_t /*handle*/, uint16_t /*len*/,
+               const uint8_t* /*value*/, void* user_data) {
               if (instance) {
                 instance->OnHasPresetNameSetStatus(conn_id, status, user_data);
               }
@@ -918,7 +896,7 @@ public:
       return;
     }
 
-    log::debug("preset idx: {}", preset_index);
+    log::debug("{}: preset idx: {}", address, preset_index);
 
     /* Due to mandatory control point notifications or indications, preset
      * details are always up to date. However we have to be able to do the
@@ -940,6 +918,20 @@ public:
     } else {
       CpPresetIndexOperation(HasCtpOp(address, PresetCtpOpcode::READ_PRESETS, preset_index));
     }
+  }
+
+  void GetAllPresetInfo(const RawAddress& address) override {
+    auto device = std::find_if(devices_.begin(), devices_.end(), HasDevice::MatchAddress(address));
+    if (device == devices_.end()) {
+      log::warn("Device not connected to profile{}", address);
+      return;
+    }
+
+    log::debug("{}", address);
+
+    CpReadAllPresetsOperation(HasCtpOp(device->addr, PresetCtpOpcode::READ_PRESETS,
+                                       bluetooth::le_audio::has::kStartPresetIndex,
+                                       bluetooth::le_audio::has::kMaxNumOfPresets));
   }
 
   void SetPresetName(std::variant<RawAddress, int> addr_or_group_id, uint8_t preset_index,
@@ -980,12 +972,15 @@ public:
     dprintf(fd, "%s", stream.str().c_str());
   }
 
-  void OnGroupOpCoordinatorTimeout(void* p) {
-    log::error(
-            "Coordinated operation timeout:  not all the devices notified their "
-            "state change on time.");
+  void OnGroupOpCoordinatorTimeout(void* /*p*/) {
+    log::error("Not all the devices notified their state change on time.");
 
-    /* Clear pending group operations */
+    if (com_android_bluetooth_flags_synchronize_preset_can_timeout()) {
+      for (auto op : pending_group_operation_timeouts_) {
+        callbacks_->OnActivePresetSelectError(op.second.operation.addr_or_group,
+                                              ErrorCode::TIMEOUT);
+      }
+    }
     pending_group_operation_timeouts_.clear();
     HasCtpGroupOpCoordinator::Cleanup();
   }
@@ -1065,7 +1060,7 @@ private:
     }
   }
 
-  void OnGattWriteCcc(uint16_t conn_id, tGATT_STATUS status, uint16_t handle, void* user_data) {
+  void OnGattWriteCcc(tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle, void* user_data) {
     log::debug("handle=0x{:x}", handle);
 
     auto device = GetDevice(conn_id);
@@ -1093,13 +1088,13 @@ private:
       /* Both of these CCC are mandatory */
       if (enabling_ntf && (status != GATT_SUCCESS)) {
         log::error("Failed to register for notifications on handle=0x{:x}", handle);
-        BTA_GATTC_Close(conn_id);
+        CleanAndDisconnectByConnId(conn_id);
         return;
       }
     }
   }
 
-  void OnHasNotification(uint16_t conn_id, uint16_t handle, uint16_t len, const uint8_t* value) {
+  void OnHasNotification(tCONN_ID conn_id, uint16_t handle, uint16_t len, const uint8_t* value) {
     auto device = GetDevice(conn_id);
     if (!device) {
       log::warn("Skipping unknown device, conn_id=0x{:x}", conn_id);
@@ -1118,14 +1113,14 @@ private:
   }
 
   /* Gets the device from variant, possibly searching by conn_id */
-  HasDevice* GetDevice(std::variant<uint16_t, HasDevice*> conn_id_device_variant) {
+  HasDevice* GetDevice(std::variant<tCONN_ID, HasDevice*> conn_id_device_variant) {
     HasDevice* device = nullptr;
 
     if (std::holds_alternative<HasDevice*>(conn_id_device_variant)) {
       device = std::get<HasDevice*>(conn_id_device_variant);
     } else {
       auto it = std::find_if(devices_.begin(), devices_.end(),
-                             HasDevice::MatchConnId(std::get<uint16_t>(conn_id_device_variant)));
+                             HasDevice::MatchConnId(std::get<tCONN_ID>(conn_id_device_variant)));
       if (it != devices_.end()) {
         device = &(*it);
       }
@@ -1134,9 +1129,9 @@ private:
     return device;
   }
 
-  void OnHasFeaturesValue(std::variant<uint16_t, HasDevice*> conn_id_device_variant,
+  void OnHasFeaturesValue(std::variant<tCONN_ID, HasDevice*> conn_id_device_variant,
                           tGATT_STATUS status, uint16_t handle, uint16_t len, const uint8_t* value,
-                          void* user_data = nullptr) {
+                          void* /*user_data*/ = nullptr) {
     log::debug("");
 
     auto device = GetDevice(conn_id_device_variant);
@@ -1145,20 +1140,22 @@ private:
       return;
     }
 
+    tCONN_ID conn_id = device->conn_id;
+
     if (status != GATT_SUCCESS) {
       if (status == GATT_DATABASE_OUT_OF_SYNC) {
         log::info("Database out of sync for {}", device->addr);
         ClearDeviceInformationAndStartSearch(device);
       } else {
         log::error("Could not read characteristic at handle=0x{:04x}", handle);
-        BTA_GATTC_Close(device->conn_id);
+        CleanAndDisconnectByConnId(conn_id);
       }
       return;
     }
 
     if (len != 1) {
       log::error("Invalid features value length={} at handle=0x{:x}", len, handle);
-      BTA_GATTC_Close(device->conn_id);
+      CleanAndDisconnectByConnId(conn_id);
       return;
     }
 
@@ -1318,65 +1315,67 @@ private:
       device.ctp_notifications_.pop_front();
     }
 
-    if (device.isGattServiceValid()) {
-      /* Update preset values in the storage */
-      std::vector<uint8_t> presets_bin;
-      if (device.SerializePresets(presets_bin)) {
-        btif_storage_set_leaudio_has_presets(device.addr, presets_bin);
+    if (!device.isGattServiceValid()) {
+      return;
+    }
+    /* Update preset values in the storage */
+    std::vector<uint8_t> presets_bin;
+    if (device.SerializePresets(presets_bin)) {
+      btif_storage_set_leaudio_has_presets(device.addr, presets_bin);
+    }
+
+    /* Check for the matching coordinated group op. to use group callbacks */
+    for (auto it = pending_group_operation_timeouts_.rbegin();
+         it != pending_group_operation_timeouts_.rend(); ++it) {
+      auto& group_op_coordinator = it->second;
+
+      /* Here we interested only in valid preset name changes */
+      if (!((group_op_coordinator.operation.opcode == PresetCtpOpcode::WRITE_PRESET_NAME) &&
+            group_op_coordinator.operation.name.has_value())) {
+        continue;
       }
 
-      /* Check for the matching coordinated group op. to use group callbacks */
-      for (auto it = pending_group_operation_timeouts_.rbegin();
-           it != pending_group_operation_timeouts_.rend(); ++it) {
-        auto& group_op_coordinator = it->second;
-
-        /* Here we interested only in valid preset name changes */
-        if (!((group_op_coordinator.operation.opcode == PresetCtpOpcode::WRITE_PRESET_NAME) &&
-              group_op_coordinator.operation.name.has_value())) {
-          continue;
-        }
-
-        /* Match preset update results with the triggering operation */
-        auto renamed_preset_info = std::find_if(
-                updated_infos.begin(), updated_infos.end(),
-                [&group_op_coordinator](const auto& info) {
-                  return group_op_coordinator.operation.name.value() == info.preset_name;
-                });
-        if (renamed_preset_info == updated_infos.end()) {
-          continue;
-        }
-
-        if (group_op_coordinator.SetCompleted(device.addr)) {
-          group_op_coordinator.preset_info_verification_list.push_back(*renamed_preset_info);
-
-          /* Call the proper group operation completion callback */
-          if (group_op_coordinator.IsFullyCompleted()) {
-            callbacks_->OnPresetInfo(group_op_coordinator.operation.GetGroupId(),
-                                     PresetInfoReason::PRESET_INFO_UPDATE, {*renamed_preset_info});
-            pending_group_operation_timeouts_.erase(it->first);
-          }
-
-          /* Erase it from the 'updated_infos' since later we'll be sending
-           * this as a group callback when the other device completes the
-           * coordinated group name change.
-           *
-           * WARNING: There might an issue with callbacks call reordering due to
-           *  some of them being kept for group callbacks called later, when all
-           *  the grouped devices complete the coordinated group rename
-           *  operation. In most cases this should not be a major problem.
-           */
-          updated_infos.erase(renamed_preset_info);
-          break;
-        }
+      /* Match preset update results with the triggering operation */
+      auto renamed_preset_info =
+              std::find_if(updated_infos.begin(), updated_infos.end(),
+                           [&group_op_coordinator](const auto& info) {
+                             return group_op_coordinator.operation.name.value() == info.preset_name;
+                           });
+      if (renamed_preset_info == updated_infos.end()) {
+        continue;
       }
 
-      if (!updated_infos.empty()) {
-        callbacks_->OnPresetInfo(device.addr, PresetInfoReason::PRESET_INFO_UPDATE, updated_infos);
+      if (!group_op_coordinator.SetCompleted(device.addr)) {
+        continue;
+      }
+      group_op_coordinator.preset_info_verification_list.push_back(*renamed_preset_info);
+
+      /* Call the proper group operation completion callback */
+      if (group_op_coordinator.IsFullyCompleted()) {
+        callbacks_->OnPresetInfo(group_op_coordinator.operation.GetGroupId(),
+                                 PresetInfoReason::PRESET_INFO_UPDATE, {*renamed_preset_info});
+        pending_group_operation_timeouts_.erase(it->first);
       }
 
-      if (!deleted_infos.empty()) {
-        callbacks_->OnPresetInfo(device.addr, PresetInfoReason::PRESET_DELETED, deleted_infos);
-      }
+      /* Erase it from the 'updated_infos' since later we'll be sending
+       * this as a group callback when the other device completes the
+       * coordinated group name change.
+       *
+       * WARNING: There might an issue with callbacks call reordering due to
+       *  some of them being kept for group callbacks called later, when all
+       *  the grouped devices complete the coordinated group rename
+       *  operation. In most cases this should not be a major problem.
+       */
+      updated_infos.erase(renamed_preset_info);
+      break;
+    }
+
+    if (!updated_infos.empty()) {
+      callbacks_->OnPresetInfo(device.addr, PresetInfoReason::PRESET_INFO_UPDATE, updated_infos);
+    }
+
+    if (!deleted_infos.empty()) {
+      callbacks_->OnPresetInfo(device.addr, PresetInfoReason::PRESET_DELETED, deleted_infos);
     }
   }
 
@@ -1393,6 +1392,12 @@ private:
         break;
       }
 
+      if (!device.has_presets.contains(nt.index)) {
+        log::error("Unknown preset. Notification is discarded: {}", nt);
+        device.has_journal_.Append(HasJournalRecord(nt));
+        device.ctp_notifications_.pop_front();
+        continue;
+      }
       auto preset = device.has_presets.extract(nt.index).value();
       auto new_props = preset.GetProperties();
 
@@ -1515,9 +1520,11 @@ private:
 
   void OnHasCtpValueNotification(HasDevice* device, uint16_t len, const uint8_t* value) {
     auto ntf_opt = HasCtpNtf::FromCharacteristicValue(len, value);
+    tCONN_ID conn_id = device->conn_id;
+
     if (!ntf_opt.has_value()) {
       log::error("Unhandled notification for device: {}", *device);
-      BTA_GATTC_Close(device->conn_id);
+      CleanAndDisconnectByConnId(conn_id);
       return;
     }
 
@@ -1530,9 +1537,9 @@ private:
     }
   }
 
-  void OnHasActivePresetValue(std::variant<uint16_t, HasDevice*> conn_id_device_variant,
+  void OnHasActivePresetValue(std::variant<tCONN_ID, HasDevice*> conn_id_device_variant,
                               tGATT_STATUS status, uint16_t handle, uint16_t len,
-                              const uint8_t* value, void* user_data = nullptr) {
+                              const uint8_t* value, void* /*user_data*/ = nullptr) {
     log::debug("");
 
     auto device = GetDevice(conn_id_device_variant);
@@ -1541,25 +1548,36 @@ private:
       return;
     }
 
+    tCONN_ID conn_id = device->conn_id;
+
     if (status != GATT_SUCCESS) {
       if (status == GATT_DATABASE_OUT_OF_SYNC) {
         log::info("Database out of sync for {}", device->addr);
         ClearDeviceInformationAndStartSearch(device);
       } else {
         log::error("Could not read characteristic at handle=0x{:04x}", handle);
-        BTA_GATTC_Close(device->conn_id);
+        CleanAndDisconnectByConnId(conn_id);
+        return;
       }
     }
 
     if (len != 1) {
       log::error("Invalid preset value length={} at handle=0x{:x}", len, handle);
-      BTA_GATTC_Close(device->conn_id);
+      CleanAndDisconnectByConnId(conn_id);
       return;
     }
 
     /* Get the active preset value */
     auto* pp = value;
-    STREAM_TO_UINT8(device->currently_active_preset, pp);
+    uint8_t active_preset_index;
+    STREAM_TO_UINT8(active_preset_index, pp);
+    if (active_preset_index != 0 && device->isGattServiceValid() &&
+        !device->has_presets.contains(active_preset_index)) {
+      log::error("Unknown preset {}. Active preset change is discarded", active_preset_index);
+      device->has_journal_.Append(HasJournalRecord(active_preset_index, false));
+      return;
+    }
+    device->currently_active_preset = active_preset_index;
 
     if (device->isGattServiceValid()) {
       btif_storage_set_leaudio_has_active_preset(device->addr, device->currently_active_preset);
@@ -1571,46 +1589,88 @@ private:
     /* If svc not marked valid, this might be the last validation step. */
     MarkDeviceValidIfInInitialDiscovery(*device);
 
-    if (device->isGattServiceValid()) {
-      if (!pending_group_operation_timeouts_.empty()) {
-        for (auto it = pending_group_operation_timeouts_.rbegin();
-             it != pending_group_operation_timeouts_.rend(); ++it) {
-          auto& group_op_coordinator = it->second;
+    if (!device->isGattServiceValid()) {
+      return;
+    }
+    // Always report the current active preset to upper layer to reflect the remote state.
+    // Android may not always be aware of the origin of the changes and shouldn't delay the event
+    if (com_android_bluetooth_flags_synchronize_preset_can_timeout()) {
+      callbacks_->OnActivePresetSelected(device->addr, device->currently_active_preset);
+    }
+    if (pending_group_operation_timeouts_.empty()) {
+      if (!com_android_bluetooth_flags_synchronize_preset_can_timeout()) {
+        callbacks_->OnActivePresetSelected(device->addr, device->currently_active_preset);
+      }
+      return;
+    }
 
-          bool matches = false;
-          switch (group_op_coordinator.operation.opcode) {
-            case PresetCtpOpcode::SET_ACTIVE_PRESET:
-              [[fallthrough]];
-            case PresetCtpOpcode::SET_NEXT_PRESET:
-              [[fallthrough]];
-            case PresetCtpOpcode::SET_PREV_PRESET:
-              [[fallthrough]];
-            case PresetCtpOpcode::SET_ACTIVE_PRESET_SYNC:
-              [[fallthrough]];
-            case PresetCtpOpcode::SET_NEXT_PRESET_SYNC:
-              [[fallthrough]];
-            case PresetCtpOpcode::SET_PREV_PRESET_SYNC: {
-              if (group_op_coordinator.SetCompleted(device->addr)) {
-                matches = true;
-                break;
-              }
-            } break;
-            default:
-              /* Ignore */
+    if (com_android_bluetooth_flags_hap_safely_erase_pending_operation_timeout()) {
+      for (auto it = pending_group_operation_timeouts_.rbegin();
+           it != pending_group_operation_timeouts_.rend();) {
+        auto& group_op_coordinator = it->second;
+
+        bool matches = false;
+        switch (group_op_coordinator.operation.opcode) {
+          case PresetCtpOpcode::SET_ACTIVE_PRESET:
+          case PresetCtpOpcode::SET_NEXT_PRESET:
+          case PresetCtpOpcode::SET_PREV_PRESET:
+          case PresetCtpOpcode::SET_ACTIVE_PRESET_SYNC:
+          case PresetCtpOpcode::SET_NEXT_PRESET_SYNC:
+          case PresetCtpOpcode::SET_PREV_PRESET_SYNC: {
+            if (group_op_coordinator.SetCompleted(device->addr)) {
+              matches = true;
               break;
+            }
+          } break;
+          default:
+            /* Ignore */
+            break;
+        }
+        if (group_op_coordinator.IsFullyCompleted()) {
+          if (!com_android_bluetooth_flags_synchronize_preset_can_timeout()) {
+            callbacks_->OnActivePresetSelectedForGroup(group_op_coordinator.operation.GetGroupId(),
+                                                       device->currently_active_preset);
           }
-          if (group_op_coordinator.IsFullyCompleted()) {
-            callbacks_->OnActivePresetSelected(group_op_coordinator.operation.GetGroupId(),
-                                               device->currently_active_preset);
-            pending_group_operation_timeouts_.erase(it->first);
-          }
-          if (matches) {
+          it = decltype(it)(pending_group_operation_timeouts_.erase(std::next(it).base()));
+        } else {
+          ++it;
+        }
+        if (matches) {
+          break;
+        }
+      }
+      return;
+    }
+    for (auto it = pending_group_operation_timeouts_.rbegin();
+         it != pending_group_operation_timeouts_.rend(); ++it) {
+      auto& group_op_coordinator = it->second;
+
+      bool matches = false;
+      switch (group_op_coordinator.operation.opcode) {
+        case PresetCtpOpcode::SET_ACTIVE_PRESET:
+        case PresetCtpOpcode::SET_NEXT_PRESET:
+        case PresetCtpOpcode::SET_PREV_PRESET:
+        case PresetCtpOpcode::SET_ACTIVE_PRESET_SYNC:
+        case PresetCtpOpcode::SET_NEXT_PRESET_SYNC:
+        case PresetCtpOpcode::SET_PREV_PRESET_SYNC: {
+          if (group_op_coordinator.SetCompleted(device->addr)) {
+            matches = true;
             break;
           }
+        } break;
+        default:
+          /* Ignore */
+          break;
+      }
+      if (group_op_coordinator.IsFullyCompleted()) {
+        if (!com_android_bluetooth_flags_synchronize_preset_can_timeout()) {
+          callbacks_->OnActivePresetSelectedForGroup(group_op_coordinator.operation.GetGroupId(),
+                                                     device->currently_active_preset);
         }
-
-      } else {
-        callbacks_->OnActivePresetSelected(device->addr, device->currently_active_preset);
+        pending_group_operation_timeouts_.erase(it->first);
+      }
+      if (matches) {
+        break;
       }
     }
   }
@@ -1658,6 +1718,16 @@ private:
             pending_operations_.end());
 
     device.ConnectionCleanUp();
+  }
+
+  void CleanAndDisconnectByConnId(tCONN_ID conn_id) {
+    auto device_iter =
+            std::find_if(devices_.begin(), devices_.end(), HasDevice::MatchConnId(conn_id));
+    if (device_iter != devices_.end()) {
+      DoDisconnectCleanUp(*device_iter);
+      devices_.erase(device_iter);
+    }
+    BTA_GATTC_Close(conn_id);
   }
 
   /* These below are all GATT service discovery, validation, cache & storage */
@@ -1752,7 +1822,8 @@ private:
     return true;
   }
 
-  bool StartInitialHasDetailsReadAndValidation(const gatt::Service& service, HasDevice* device) {
+  bool StartInitialHasDetailsReadAndValidation(const gatt::Service& /*service*/,
+                                               HasDevice* device) {
     // Validate service structure
     if (device->features_handle == GAP_INVALID_HANDLE) {
       /* Missing key characteristic */
@@ -1775,7 +1846,7 @@ private:
     /* Read the initial features */
     BtaGattQueue::ReadCharacteristic(
             device->conn_id, device->features_handle,
-            [](uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len, uint8_t* value,
+            [](tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len, uint8_t* value,
                void* user_data) {
               if (instance) {
                 instance->OnHasFeaturesValue(conn_id, status, handle, len, value, user_data);
@@ -1810,7 +1881,7 @@ private:
       /* Read the current active preset index */
       BtaGattQueue::ReadCharacteristic(
               device->conn_id, device->active_preset_handle,
-              [](uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
+              [](tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
                  uint8_t* value, void* user_data) {
                 if (instance) {
                   instance->OnHasActivePresetValue(conn_id, status, handle, len, value, user_data);
@@ -1834,7 +1905,7 @@ private:
       return false;
     }
 
-    /* If deatails are loaded from storage we are done here */
+    /* If details are loaded from storage we are done here */
     if (LoadHasDetailsFromStorage(device)) {
       return true;
     }
@@ -1917,8 +1988,8 @@ private:
     }
 
     device->conn_id = evt.conn_id;
-
-    if (BTM_SecIsSecurityPending(device->addr)) {
+    BtaGattQueue::Clean(evt.conn_id);
+    if (BTM_SecIsLeSecurityPending(device->addr)) {
       /* if security collision happened, wait for encryption done
        * (BTA_GATTC_ENC_CMPL_CB_EVT)
        */
@@ -2048,7 +2119,7 @@ private:
     }
   }
 
-  void ClearDeviceInformationAndStartSearch(HasDevice* device) {
+  void ClearDeviceInformationAndStartSearch(HasDevice* device, bool search_request = true) {
     if (!device) {
       log::error("Device is null");
       return;
@@ -2066,7 +2137,10 @@ private:
     BtaGattQueue::Clean(device->conn_id);
     device->ClearSvcData();
     btif_storage_remove_leaudio_has(device->addr);
-    BTA_GATTC_ServiceSearchRequest(device->conn_id, kUuidHearingAccessService);
+
+    if (search_request) {
+      BTA_GATTC_ServiceSearchRequest(device->conn_id, kUuidHearingAccessService);
+    }
   }
 
   void OnGattServiceChangeEvent(const RawAddress& address) {
@@ -2076,7 +2150,7 @@ private:
       return;
     }
     log::info("{}", address);
-    ClearDeviceInformationAndStartSearch(&(*device));
+    ClearDeviceInformationAndStartSearch(&(*device), false);
   }
 
   void OnGattServiceDiscoveryDoneEvent(const RawAddress& address) {
@@ -2093,7 +2167,7 @@ private:
     }
   }
 
-  static uint16_t FindCccHandle(uint16_t conn_id, uint16_t char_handle) {
+  static uint16_t FindCccHandle(tCONN_ID conn_id, uint16_t char_handle) {
     const gatt::Characteristic* p_char = BTA_GATTC_GetCharacteristic(conn_id, char_handle);
     if (!p_char) {
       log::warn("No such characteristic: {}", char_handle);
@@ -2109,7 +2183,7 @@ private:
     return GAP_INVALID_HANDLE;
   }
 
-  void SubscribeForNotifications(uint16_t conn_id, const RawAddress& address, uint16_t value_handle,
+  void SubscribeForNotifications(tCONN_ID conn_id, const RawAddress& address, uint16_t value_handle,
                                  uint16_t ccc_handle,
                                  uint16_t ccc_val = GATT_CHAR_CLIENT_CONFIG_NOTIFICATION) {
     if (value_handle != GAP_INVALID_HANDLE) {
@@ -2128,8 +2202,8 @@ private:
     UINT16_TO_STREAM(value_ptr, ccc_val);
     BtaGattQueue::WriteDescriptor(
             conn_id, ccc_handle, std::move(value), GATT_WRITE,
-            [](uint16_t conn_id, tGATT_STATUS status, uint16_t value_handle, uint16_t len,
-               const uint8_t* value, void* data) {
+            [](tCONN_ID conn_id, tGATT_STATUS status, uint16_t value_handle, uint16_t /*len*/,
+               const uint8_t* /*value*/, void* data) {
               if (instance) {
                 instance->OnGattWriteCcc(conn_id, status, value_handle, data);
               }
@@ -2142,8 +2216,7 @@ private:
   std::list<HasDevice> devices_;
   std::list<HasCtpOp> pending_operations_;
 
-  typedef std::map<decltype(HasCtpOp::op_id), HasCtpGroupOpCoordinator> has_operation_timeouts_t;
-  has_operation_timeouts_t pending_group_operation_timeouts_;
+  std::map<decltype(HasCtpOp::op_id), HasCtpGroupOpCoordinator> pending_group_operation_timeouts_;
 };
 
 }  // namespace

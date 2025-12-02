@@ -25,22 +25,39 @@
 #define LOG_TAG "bluetooth-a2dp"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/hci_role.h>
 #include <com_android_bluetooth_flags.h>
+#include <stdio.h>
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
+#include "a2dp_api.h"
+#include "a2dp_codec_api.h"
+#include "a2dp_constants.h"
+#include "avct_api.h"
+#include "avdt_api.h"
+#include "avrc_api.h"
+#include "avrc_defs.h"
+#include "bt_dev_class.h"
 #include "bta/av/bta_av_int.h"
 #include "bta/include/bta_ar_api.h"
 #include "bta/include/bta_av_co.h"
 #include "bta/include/utl.h"
 #include "bta/sys/bta_sys.h"
+#include "bta_av_api.h"
 #include "btif/avrcp/avrcp_service.h"
 #include "btif/include/btif_av.h"
 #include "btif/include/btif_av_co.h"
 #include "btif/include/btif_config.h"
+#include "hardware/bt_av.h"
 #include "internal_include/bt_target.h"
+#include "osi/include/alarm.h"
 #include "osi/include/allocator.h"
-#include "stack/include/acl_api.h"
+#include "osi/include/list.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_client_interface.h"
@@ -48,8 +65,6 @@
 #include "stack/include/hci_error_code.h"
 #include "stack/include/sdp_api.h"
 #include "storage/config_keys.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth::legacy::stack::sdp;
 using namespace bluetooth;
@@ -83,7 +98,6 @@ static void bta_av_api_enable(tBTA_AV_DATA* p_data);
 static void bta_av_api_register(tBTA_AV_DATA* p_data);
 static void bta_av_ci_data(tBTA_AV_DATA* p_data);
 static void bta_av_rpc_conn(tBTA_AV_DATA* p_data);
-static void bta_av_api_to_ssm(tBTA_AV_DATA* p_data);
 
 static void bta_av_sco_chg_cback(tBTA_SYS_CONN_STATUS status, uint8_t num_sco_links, uint8_t app_id,
                                  const RawAddress& peer_addr);
@@ -210,7 +224,6 @@ tBTA_AV_SCB* bta_av_addr_to_scb(const RawAddress& bd_addr) {
   return p_scb;
 }
 
-extern const RawAddress& btif_av_find_by_handle(tBTA_AV_HNDL bta_handle);
 int BTA_AvObtainPeerChannelIndex(const RawAddress& peer_address) {
   // Find the entry for the peer (if exists)
   tBTA_AV_SCB* p_scb = bta_av_addr_to_scb(peer_address);
@@ -499,38 +512,14 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
          */
         bta_ar_reg_avct();
 
-        if (com::android::bluetooth::flags::avrcp_sdp_records()) {
-          // Add target record for
-          // a) A2DP sink profile. or
-          // b) A2DP source profile only if new avrcp service is disabled.
-          if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK ||
-              (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled())) {
-            bta_ar_reg_avrc(UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", "",
-                            p_bta_av_cfg->avrc_tg_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
-                            avrcp_version);
-          }
-        } else {
-          /* For the Audio Sink role we support additional TG to support
-           * absolute volume.
-           */
-          if (is_new_avrcp_enabled()) {
-            log::verbose(
-                    "newavrcp is the owner of the AVRCP Target SDP record. Don't "
-                    "create the SDP record");
-          } else {
-            log::verbose("newavrcp is not enabled. Create SDP record");
-
-            if (btif_av_src_sink_coexist_enabled()) {
-              bta_ar_reg_avrc_for_src_sink_coexist(
-                      UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", NULL,
-                      p_bta_av_cfg->avrc_tg_cat, static_cast<tBTA_SYS_ID>(BTA_ID_AV + local_role),
-                      (bta_av_cb.features & BTA_AV_FEAT_BROWSE), avrcp_version);
-            } else {
-              bta_ar_reg_avrc(UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", NULL,
-                              p_bta_av_cfg->avrc_tg_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
-                              avrcp_version);
-            }
-          }
+        // Add target record for
+        // a) A2DP sink profile. or
+        // b) A2DP source profile only if new avrcp service is disabled.
+        if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK ||
+            (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled())) {
+          bta_ar_reg_avrc(UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", "",
+                          p_bta_av_cfg->avrc_tg_cat, bta_av_cb.features & BTA_AV_FEAT_BROWSE,
+                          avrcp_version);
         }
       }
 
@@ -603,10 +592,10 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
 
     /* keep the configuration in the stream control block */
     p_scb->cfg = avdtp_stream_config.cfg;
+    p_scb->default_sep_cfg = avdtp_stream_config.cfg;
     for (int i = codec_index_min; i < codec_index_max; i++) {
       btav_a2dp_codec_index_t codec_index = static_cast<btav_a2dp_codec_index_t>(i);
       if (!bta_av_co_is_supported_codec(codec_index)) {
-        log::warn("Skipping the codec index for codec index {}", i);
         continue;
       }
       if (!(*bta_av_a2dp_cos.init)(codec_index, &avdtp_stream_config.cfg)) {
@@ -649,7 +638,7 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
       }
       /* start listening when A2DP is registered */
       if (bta_av_cb.features & BTA_AV_FEAT_RCTG) {
-        bta_av_rc_create(&bta_av_cb, AVCT_ACP, 0, BTA_AV_NUM_LINKS + 1);
+        bta_av_rc_create(&bta_av_cb, AVCT_ROLE_ACCEPTOR, 0, BTA_AV_NUM_LINKS + 1);
       }
 
       /* if the AV and AVK are both supported, it cannot support the CT role
@@ -658,58 +647,27 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
         /* if TG is not supported, we need to register to AVCT now */
         if ((bta_av_cb.features & (BTA_AV_FEAT_RCTG)) == 0) {
           bta_ar_reg_avct();
-          bta_av_rc_create(&bta_av_cb, AVCT_ACP, 0, BTA_AV_NUM_LINKS + 1);
+          bta_av_rc_create(&bta_av_cb, AVCT_ROLE_ACCEPTOR, 0, BTA_AV_NUM_LINKS + 1);
         }
-        if (com::android::bluetooth::flags::avrcp_sdp_records()) {
-          // Add control record for sink profile.
-          // Also adds control record for source profile when new avrcp service is not enabled.
-          if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK ||
-              (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled())) {
-            uint16_t control_version = AVRC_GetControlProfileVersion();
-            /* Create an SDP record as AVRC CT. We create 1.3 for SOURCE
-             * because we rely on feature bits being scanned by external
-             * devices more than the profile version itself.
-             */
-            if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled()) {
-              control_version = AVRC_REV_1_3;
-            }
-            if (!btif_av_src_sink_coexist_enabled() &&
-                profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
-              control_version = AVRC_REV_1_6;
-            }
-            bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, "AV Remote Control", "",
-                            p_bta_av_cfg->avrc_ct_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
-                            control_version);
-          }
-        } else {
-          /* create an SDP record as AVRC CT. We create 1.3 for SOURCE
+        // Add control record for sink profile.
+        // Also adds control record for source profile when new avrcp service is not enabled.
+        if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK ||
+            (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled())) {
+          uint16_t control_version = AVRC_GetControlProfileVersion();
+          /* Create an SDP record as AVRC CT. We create 1.3 for SOURCE
            * because we rely on feature bits being scanned by external
            * devices more than the profile version itself.
-           *
-           * We create 1.4 for SINK since we support browsing.
            */
-          if (btif_av_src_sink_coexist_enabled()) {
-            if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE) {
-              bta_ar_reg_avrc_for_src_sink_coexist(
-                      UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL, p_bta_av_cfg->avrc_ct_cat,
-                      BTA_ID_AV, (bta_av_cb.features & BTA_AV_FEAT_BROWSE), AVRC_REV_1_5);
-            } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
-              bta_ar_reg_avrc_for_src_sink_coexist(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
-                                                   p_bta_av_cfg->avrc_ct_cat, BTA_ID_AVK,
-                                                   (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
-                                                   AVRC_GetControlProfileVersion());
-            }
-          } else {
-            if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled()) {
-              bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
-                              p_bta_av_cfg->avrc_ct_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
-                              AVRC_REV_1_3);
-            } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
-              bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
-                              p_bta_av_cfg->avrc_ct_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
-                              AVRC_REV_1_6);
-            }
+          if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled()) {
+            control_version = AVRC_REV_1_3;
           }
+          if (!btif_av_src_sink_coexist_enabled() &&
+              profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
+            control_version = AVRC_REV_1_6;
+          }
+          bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, "AV Remote Control", "",
+                          p_bta_av_cfg->avrc_ct_cat, bta_av_cb.features & BTA_AV_FEAT_BROWSE,
+                          control_version);
         }
       }
     }
@@ -796,26 +754,6 @@ static void bta_av_ci_data(tBTA_AV_DATA* p_data) {
  *
  ******************************************************************************/
 static void bta_av_rpc_conn(tBTA_AV_DATA* /* p_data */) {}
-
-/*******************************************************************************
- *
- * Function         bta_av_api_to_ssm
- *
- * Description      forward the API request to stream state machine
- *
- *
- * Returns          void
- *
- ******************************************************************************/
-static void bta_av_api_to_ssm(tBTA_AV_DATA* p_data) {
-  uint16_t event = p_data->hdr.event - BTA_AV_FIRST_A2S_API_EVT + BTA_AV_FIRST_A2S_SSM_EVT;
-  tBTA_AV_HNDL handle = p_data->hdr.layer_specific;
-  tBTA_AV_SCB* p_scb = bta_av_hndl_to_scb(handle);
-
-  if (p_scb != nullptr) {
-    bta_av_ssm_execute(p_scb, event, p_data);
-  }
-}
 
 /*******************************************************************************
  *
@@ -922,8 +860,8 @@ static void bta_av_sys_rs_cback(tBTA_SYS_CONN_STATUS /* status */, tHCI_ROLE new
 
   /* restore role switch policy, if role switch failed */
   if ((HCI_SUCCESS != hci_status) &&
-      (get_btm_client_interface().link_policy.BTM_GetRole(peer_addr, &cur_role) ==
-       tBTM_STATUS::BTM_SUCCESS) &&
+      (get_btm_client_interface().link_policy.BTM_GetRole(peer_addr, BT_TRANSPORT_BR_EDR,
+                                                          &cur_role) == tBTM_STATUS::BTM_SUCCESS) &&
       (cur_role == HCI_ROLE_PERIPHERAL)) {
     get_btm_client_interface().link_policy.BTM_unblock_role_switch_for(peer_addr);
   }
@@ -1017,59 +955,6 @@ static void bta_av_sco_chg_cback(tBTA_SYS_CONN_STATUS status, uint8_t num_sco_li
 
 /*******************************************************************************
  *
- * Function         bta_av_switch_if_needed
- *
- * Description      This function checks if there is another existing AV
- *                  channel that is local as peripheral role.
- *                  If so, role switch and remove it from link policy.
- *
- * Returns          true, if role switch is done
- *
- ******************************************************************************/
-bool bta_av_switch_if_needed(tBTA_AV_SCB* p_scb) {
-  // TODO: A workaround for devices that are connected first, become
-  // Central, and block follow-up role changes - b/72122792 .
-  return false;
-#if 0
-  uint8_t role;
-  bool needed = false;
-  tBTA_AV_SCB* p_scbi;
-  int i;
-  uint8_t mask;
-
-  for (i = 0; i < BTA_AV_NUM_STRS; i++) {
-    mask = BTA_AV_HNDL_TO_MSK(i);
-    p_scbi = bta_av_cb.p_scb[i];
-    if (p_scbi && (p_scb->hdi != i) &&   /* not the original channel */
-        ((bta_av_cb.conn_audio & mask))) /* connected audio */
-    {
-      get_btm_client_interface().link_policy.BTM_GetRole(p_scbi->PeerAddress(), &role);
-      /* this channel is open - clear the role switch link policy for this link
-       */
-      if (HCI_ROLE_CENTRAL != role) {
-        if (bta_av_cb.features & BTA_AV_FEAT_CENTRAL)
-          get_btm_client_interface().link_policy.BTM_block_role_switch_for(p_scbi->PeerAddress());
-        if (BTM_CMD_STARTED !=
-            BTM_SwitchRole(p_scbi->PeerAddress(), HCI_ROLE_CENTRAL)) {
-          /* can not switch role on SCBI
-           * start the timer on SCB - because this function is ONLY called when
-           * SCB gets API_OPEN */
-          bta_sys_start_timer(p_scb->avrc_ct_timer, BTA_AV_RS_TIME_VAL,
-                              BTA_AV_AVRC_TIMER_EVT, p_scb->hndl);
-        }
-        needed = true;
-        /* mark the original channel as waiting for RS result */
-        bta_av_cb.rs_idx = p_scb->hdi + 1;
-        break;
-      }
-    }
-  }
-  return needed;
-#endif
-}
-
-/*******************************************************************************
- *
  * Function         bta_av_link_role_ok
  *
  * Description      This function checks if the SCB has existing ACL connection
@@ -1080,8 +965,8 @@ bool bta_av_switch_if_needed(tBTA_AV_SCB* p_scb) {
  ******************************************************************************/
 bool bta_av_link_role_ok(tBTA_AV_SCB* p_scb, uint8_t bits) {
   tHCI_ROLE role;
-  if (get_btm_client_interface().link_policy.BTM_GetRole(p_scb->PeerAddress(), &role) !=
-      tBTM_STATUS::BTM_SUCCESS) {
+  if (get_btm_client_interface().link_policy.BTM_GetRole(p_scb->PeerAddress(), BT_TRANSPORT_BR_EDR,
+                                                         &role) != tBTM_STATUS::BTM_SUCCESS) {
     log::warn("Unable to find link role for device:{}", p_scb->PeerAddress());
     return true;
   }
@@ -1207,19 +1092,15 @@ static void bta_av_non_state_machine_event(uint16_t event, tBTA_AV_DATA* p_data)
     case BTA_AV_AVDT_RPT_CONN_EVT:
       bta_av_rpc_conn(p_data);
       break;
-    case BTA_AV_API_START_EVT:
-      bta_av_api_to_ssm(p_data);
-      break;
-    case BTA_AV_API_STOP_EVT:
-      bta_av_api_to_ssm(p_data);
-      break;
     case BTA_AV_API_PEER_SEP_EVT:
       bta_av_api_set_peer_sep(p_data);
       break;
   }
 }
 
-static void bta_av_better_state_machine(tBTA_AV_CB* p_cb, uint16_t event, tBTA_AV_DATA* p_data) {
+void bta_av_sm_execute(tBTA_AV_CB* p_cb, uint16_t event, tBTA_AV_DATA* p_data) {
+  log::verbose("AV event=0x{:x}({}) state={}({})", event, bta_av_evt_code(event), p_cb->state,
+               bta_av_st_code(p_cb->state));
   switch (p_cb->state) {
     case BTA_AV_INIT_ST:
       switch (event) {
@@ -1271,12 +1152,6 @@ static void bta_av_better_state_machine(tBTA_AV_CB* p_cb, uint16_t event, tBTA_A
       }
       break;
   }
-}
-
-void bta_av_sm_execute(tBTA_AV_CB* p_cb, uint16_t event, tBTA_AV_DATA* p_data) {
-  log::verbose("AV event=0x{:x}({}) state={}({})", event, bta_av_evt_code(event), p_cb->state,
-               bta_av_st_code(p_cb->state));
-  bta_av_better_state_machine(p_cb, event, p_data);
 }
 
 /*******************************************************************************
@@ -1462,10 +1337,6 @@ const char* bta_av_evt_code(uint16_t evt_code) {
       return "DEREG_COMP";
     case BTA_AV_AVDT_RPT_CONN_EVT:
       return "RPT_CONN";
-    case BTA_AV_API_START_EVT:
-      return "API_START";
-    case BTA_AV_API_STOP_EVT:
-      return "API_STOP";
     default:
       return "unknown";
   }
@@ -1492,7 +1363,8 @@ void bta_debug_av_dump(int fd) {
     if (lcb.addr.IsEmpty()) {
       continue;
     }
-    dprintf(fd, "\n  Link control block: %zu peer: %s\n", i, ADDRESS_TO_LOGGABLE_CSTR(lcb.addr));
+    dprintf(fd, "\n  Link control block: %zu peer: %s\n", i,
+            lcb.addr.ToRedactedStringForLogging().c_str());
     dprintf(fd, "    Connected stream handle mask: 0x%x\n", lcb.conn_msk);
     dprintf(fd, "    Index(+1) to LCB: %d\n", lcb.lidx);
   }
@@ -1504,7 +1376,8 @@ void bta_debug_av_dump(int fd) {
     if (p_scb->PeerAddress().IsEmpty()) {
       continue;
     }
-    dprintf(fd, "\n  BTA ID: %zu peer: %s\n", i, ADDRESS_TO_LOGGABLE_CSTR(p_scb->PeerAddress()));
+    dprintf(fd, "\n  BTA ID: %zu peer: %s\n", i,
+            p_scb->PeerAddress().ToRedactedStringForLogging().c_str());
     dprintf(fd, "    SDP discovery started: %s\n", p_scb->sdp_discovery_started ? "true" : "false");
     for (size_t j = 0; j < BTAV_A2DP_CODEC_INDEX_MAX; j++) {
       const tBTA_AV_SEP& sep = p_scb->seps[j];
@@ -1517,11 +1390,13 @@ void bta_debug_av_dump(int fd) {
       dprintf(fd, "      Codec: %s\n", A2DP_CodecName(sep.codec_info));
     }
     dprintf(fd, "    BTA info tag: %d\n", p_scb->q_tag);
-    dprintf(fd, "    API Open peer: %s\n", ADDRESS_TO_LOGGABLE_CSTR(p_scb->q_info.open.bd_addr));
+    dprintf(fd, "    API Open peer: %s\n",
+            p_scb->q_info.open.bd_addr.ToRedactedStringForLogging().c_str());
     dprintf(fd, "      Use AVRCP: %s\n", p_scb->q_info.open.use_rc ? "true" : "false");
     dprintf(fd, "      Switch result: %d\n", p_scb->q_info.open.switch_res);
     dprintf(fd, "      Initiator UUID: 0x%x\n", p_scb->q_info.open.uuid);
-    dprintf(fd, "    Saved API Open peer: %s\n", ADDRESS_TO_LOGGABLE_CSTR(p_scb->open_api.bd_addr));
+    dprintf(fd, "    Saved API Open peer: %s\n",
+            p_scb->open_api.bd_addr.ToRedactedStringForLogging().c_str());
     dprintf(fd, "      Use AVRCP: %s\n", p_scb->open_api.use_rc ? "true" : "false");
     dprintf(fd, "      Switch result: %d\n", p_scb->open_api.switch_res);
     dprintf(fd, "      Initiator UUID: 0x%x\n", p_scb->open_api.uuid);
@@ -1529,6 +1404,8 @@ void bta_debug_av_dump(int fd) {
             alarm_is_scheduled(p_scb->link_signalling_timer) ? "Scheduled" : "Not scheduled");
     dprintf(fd, "  Accept signalling timer: %s\n",
             alarm_is_scheduled(p_scb->accept_signalling_timer) ? "Scheduled" : "Not scheduled");
+    dprintf(fd, "  Accept open timer: %s\n",
+            alarm_is_scheduled(p_scb->accept_open_timer) ? "Scheduled" : "Not scheduled");
     // TODO: Print p_scb->sep_info[], cfg, avrc_ct_timer, current_codec ?
     dprintf(fd, "    L2CAP Channel ID: %d\n", p_scb->l2c_cid);
     dprintf(fd, "    Stream MTU: %d\n", p_scb->stream_mtu);

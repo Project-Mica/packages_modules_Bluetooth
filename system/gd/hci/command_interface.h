@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,6 +24,8 @@
 namespace bluetooth {
 namespace hci {
 
+typedef std::variant<CommandStatusView, CommandCompleteView> CommandStatusOrCompleteView;
+
 template <typename T>
 class CommandInterface {
 public:
@@ -40,6 +42,10 @@ public:
   virtual void EnqueueCommand(
           std::unique_ptr<T> command,
           common::ContextualOnceCallback<void(CommandStatusView)> on_status) = 0;
+
+  virtual void EnqueueCommand(std::unique_ptr<T> command,
+                              common::ContextualOnceCallback<void(CommandStatusOrCompleteView)>
+                                      on_status_or_complete) = 0;
 };
 }  // namespace hci
 }  // namespace bluetooth

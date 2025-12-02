@@ -34,16 +34,19 @@
 #define LOG_TAG "btm_acl"
 
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/hci_role.h>
+#include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 
+#include "bta/gatt/bta_gattc_int.h"
 #include "bta/include/bta_dm_acl.h"
 #include "bta/sys/bta_sys.h"
-#include "common/init_flags.h"
-#include "common/metrics.h"
 #include "device/include/device_iot_config.h"
 #include "device/include/interop.h"
-#include "hci/controller_interface.h"
+#include "hci/controller.h"
 #include "include/l2cap_hci_link_interface.h"
 #include "internal_include/bt_target.h"
 #include "main/shim/acl_api.h"
@@ -54,8 +57,6 @@
 #include "osi/include/allocator.h"
 #include "osi/include/properties.h"
 #include "osi/include/stack_power_telemetry.h"
-#include "rust/src/connection/ffi/connection_shim.h"
-#include "rust/src/core/ffi/types.h"
 #include "stack/acl/acl.h"
 #include "stack/acl/peer_packet_types.h"
 #include "stack/btm/btm_ble_int.h"
@@ -63,6 +64,8 @@
 #include "stack/btm/btm_int_types.h"
 #include "stack/btm/btm_sco.h"
 #include "stack/btm/btm_sec.h"
+#include "stack/btm/btm_sec_utils.h"
+#include "stack/btm/internal/btm_api.h"
 #include "stack/btm/security_device_record.h"
 #include "stack/include/acl_api.h"
 #include "stack/include/acl_api_types.h"
@@ -71,34 +74,27 @@
 #include "stack/include/bt_types.h"
 #include "stack/include/btm_ble_api.h"
 #include "stack/include/btm_client_interface.h"
+#include "stack/include/btm_iot_config.h"
 #include "stack/include/btm_iso_api.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/hci_error_code.h"
 #include "stack/include/hcimsgs.h"
+#include "stack/include/inq_hci_link_interface.h"
 #include "stack/include/l2cap_acl_interface.h"
 #include "stack/include/l2cdefs.h"
 #include "stack/include/main_thread.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
+#include "stack/l2cap/l2c_int.h"
 
 #ifndef PROPERTY_LINK_SUPERVISION_TIMEOUT
 #define PROPERTY_LINK_SUPERVISION_TIMEOUT "bluetooth.core.acl.link_supervision_timeout"
 #endif
 
+#ifndef PROPERTY_AUTO_FLUSH_TIMEOUT
+#define PROPERTY_AUTO_FLUSH_TIMEOUT "bluetooth.core.classic.auto_flush_timeout"
+#endif
+
 using namespace bluetooth;
 using bluetooth::legacy::hci::GetInterface;
-
-void BTM_update_version_info(const RawAddress& bd_addr,
-                             const remote_version_info& remote_version_info);
-
-static void find_in_device_record(const RawAddress& bd_addr, tBLE_BD_ADDR* address_with_type);
-void l2c_link_hci_conn_comp(tHCI_STATUS status, uint16_t handle, const RawAddress& p_bda);
-
-void BTM_db_reset(void);
-
-extern tBTM_CB btm_cb;
-void btm_iot_save_remote_properties(tACL_CONN* p_acl_cb);
-void btm_iot_save_remote_versions(tACL_CONN* p_acl_cb);
 
 struct StackAclBtmAcl {
   tACL_CONN* acl_allocate_connection();
@@ -152,12 +148,10 @@ static bool IsEprAvailable(const tACL_CONN& p_acl) {
 }
 
 static void btm_process_remote_ext_features(tACL_CONN* p_acl_cb, uint8_t max_page_number);
-static void btm_read_failed_contact_counter_timeout(void* data);
 static void btm_read_remote_ext_features(uint16_t handle, uint8_t page_number);
 static void btm_read_rssi_timeout(void* data);
-static void btm_read_tx_power_timeout(void* data);
+static void btm_set_link_policy(tACL_CONN* conn, tLINK_POLICY policy);
 static void check_link_policy(tLINK_POLICY* settings);
-void btm_set_link_policy(tACL_CONN* conn, tLINK_POLICY policy);
 
 namespace {
 void NotifyAclLinkUp(tACL_CONN& p_acl) {
@@ -166,14 +160,14 @@ void NotifyAclLinkUp(tACL_CONN& p_acl) {
     return;
   }
   p_acl.link_up_issued = true;
-  BTA_dm_acl_up(p_acl.remote_addr, p_acl.transport, p_acl.hci_handle);
+  BTA_dm_acl_up(p_acl.link_spec, p_acl.hci_handle);
 }
 
 void NotifyAclLinkDown(tACL_CONN& p_acl) {
   /* Only notify if link up has had a chance to be issued */
   if (p_acl.link_up_issued) {
     p_acl.link_up_issued = false;
-    BTA_dm_acl_down(p_acl.remote_addr, p_acl.transport);
+    BTA_dm_acl_down(p_acl.link_spec);
   }
 }
 
@@ -185,13 +179,18 @@ void NotifyAclRoleSwitchComplete(const RawAddress& bda, tHCI_ROLE new_role,
 void NotifyAclFeaturesReadComplete(tACL_CONN& p_acl, uint8_t max_page_number) {
   btm_process_remote_ext_features(&p_acl, max_page_number);
   btm_set_link_policy(&p_acl, btm_cb.acl_cb_.DefaultLinkPolicy());
-  BTA_dm_notify_remote_features_complete(p_acl.remote_addr);
+  int32_t flush_timeout = osi_property_get_int32(PROPERTY_AUTO_FLUSH_TIMEOUT, 0);
+  if (bluetooth::shim::GetController()->SupportsNonFlushablePb() && flush_timeout != 0) {
+    acl_write_automatic_flush_timeout(p_acl.link_spec.addrt.bda,
+                                      static_cast<uint16_t>(flush_timeout));
+  }
+  BTA_dm_notify_remote_features_complete(p_acl.link_spec.addrt.bda);
 }
 
 }  // namespace
 
 static void disconnect_acl(tACL_CONN& p_acl, tHCI_STATUS reason, std::string comment) {
-  log::info("Disconnecting peer:{} reason:{} comment:{}", p_acl.remote_addr,
+  log::info("Disconnecting peer:{} reason:{} comment:{}", p_acl.link_spec,
             hci_error_code_text(reason), comment);
   p_acl.disconnect_reason = reason;
 
@@ -200,30 +199,9 @@ static void disconnect_acl(tACL_CONN& p_acl, tHCI_STATUS reason, std::string com
 }
 
 void StackAclBtmAcl::hci_start_role_switch_to_central(tACL_CONN& p_acl) {
-  GetInterface().StartRoleSwitch(p_acl.remote_addr, static_cast<uint8_t>(HCI_ROLE_CENTRAL));
+  GetInterface().StartRoleSwitch(p_acl.link_spec.addrt.bda, static_cast<uint8_t>(HCI_ROLE_CENTRAL));
   p_acl.set_switch_role_in_progress();
   p_acl.rs_disc_pending = BTM_SEC_RS_PENDING;
-}
-
-void hci_btm_set_link_supervision_timeout(tACL_CONN& link, uint16_t timeout) {
-  if (link.link_role != HCI_ROLE_CENTRAL) {
-    /* Only send if current role is Central; 2.0 spec requires this */
-    log::warn("Can only set link supervision timeout if central role:{}", RoleText(link.link_role));
-    return;
-  }
-
-  if (!bluetooth::shim::GetController()->IsSupported(
-              bluetooth::hci::OpCode::WRITE_LINK_SUPERVISION_TIMEOUT)) {
-    log::warn(
-            "UNSUPPORTED by controller write link supervision timeout:{:.2f}ms "
-            "bd_addr:{}",
-            supervision_timeout_to_seconds(timeout), link.RemoteAddress());
-    return;
-  }
-  log::debug("Setting link supervision timeout:{:.2f}s peer:{}", double(timeout) * 0.01,
-             link.RemoteAddress());
-  link.link_super_tout = timeout;
-  btsnd_hcic_write_link_super_tout(link.Handle(), timeout);
 }
 
 /* 3 seconds timeout waiting for responses */
@@ -288,27 +266,26 @@ void BTM_acl_after_controller_started() {
 tACL_CONN* StackAclBtmAcl::btm_bda_to_acl(const RawAddress& bda, tBT_TRANSPORT transport) {
   tACL_CONN* p_acl = &btm_cb.acl_cb_.acl_db[0];
   for (uint8_t index = 0; index < MAX_L2CAP_LINKS; index++, p_acl++) {
-    if ((p_acl->in_use) && p_acl->remote_addr == bda && p_acl->transport == transport) {
+    if (p_acl->in_use && p_acl->link_spec.addrt.bda == bda &&
+        p_acl->link_spec.transport == transport) {
       return p_acl;
     }
   }
   return nullptr;
 }
 
-tACL_CONN* acl_get_connection_from_address(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
-  return internal_.btm_bda_to_acl(bd_addr, transport);
-}
-
 void StackAclBtmAcl::btm_acl_consolidate(const RawAddress& identity_addr, const RawAddress& rpa) {
   tACL_CONN* p_acl = &btm_cb.acl_cb_.acl_db[0];
+  tBLE_BD_ADDR addrt = {.type = BLE_ADDR_RANDOM, .bda = rpa};
+
   for (uint8_t index = 0; index < MAX_L2CAP_LINKS; index++, p_acl++) {
     if (!p_acl->in_use) {
       continue;
     }
 
-    if (p_acl->remote_addr == rpa) {
-      log::info("consolidate {} -> {}", rpa, identity_addr);
-      p_acl->remote_addr = identity_addr;
+    if (p_acl->link_spec.addrt == addrt) {
+      log::info("consolidate {} -> {}", addrt, identity_addr);
+      p_acl->link_spec.addrt = {.type = BLE_ADDR_PUBLIC, .bda = identity_addr};
       return;
     }
   }
@@ -349,7 +326,7 @@ tACL_CONN* StackAclBtmAcl::acl_get_connection_from_handle(uint16_t hci_handle) {
   return &btm_cb.acl_cb_.acl_db[index];
 }
 
-tACL_CONN* acl_get_connection_from_handle(uint16_t handle) {
+static tACL_CONN* acl_get_connection_from_handle(uint16_t handle) {
   return internal_.acl_get_connection_from_handle(handle);
 }
 
@@ -392,20 +369,19 @@ tACL_CONN* StackAclBtmAcl::acl_allocate_connection() {
   return nullptr;
 }
 
-void btm_acl_created(const RawAddress& bda, uint16_t hci_handle, tHCI_ROLE link_role,
-                     tBT_TRANSPORT transport) {
-  tACL_CONN* p_acl = internal_.btm_bda_to_acl(bda, transport);
+void btm_acl_created(const tAclLinkSpec& link_spec, uint16_t hci_handle, tHCI_ROLE link_role) {
+  tACL_CONN* p_acl = internal_.btm_bda_to_acl(link_spec.addrt.bda, link_spec.transport);
   if (p_acl != (tACL_CONN*)NULL) {
     p_acl->hci_handle = hci_handle;
     p_acl->link_role = link_role;
-    p_acl->transport = transport;
-    if (transport == BT_TRANSPORT_BR_EDR) {
+    p_acl->link_spec = link_spec;
+    if (link_spec.transport == BT_TRANSPORT_BR_EDR) {
       btm_set_link_policy(p_acl, btm_cb.acl_cb_.DefaultLinkPolicy());
     }
     log::warn(
             "Unable to create duplicate acl when one already exists handle:{} "
-            "role:{} transport:{}",
-            hci_handle, RoleText(link_role), bt_transport_text(transport));
+            "role:{} link_spec:{}",
+            hci_handle, RoleText(link_role), link_spec);
     return;
   }
 
@@ -419,17 +395,16 @@ void btm_acl_created(const RawAddress& bda, uint16_t hci_handle, tHCI_ROLE link_
   p_acl->hci_handle = hci_handle;
   p_acl->link_role = link_role;
   p_acl->link_up_issued = false;
-  p_acl->remote_addr = bda;
+  p_acl->link_spec = link_spec;
   p_acl->sca = 0xFF;
-  p_acl->transport = transport;
   p_acl->switch_role_failed_attempts = 0;
   p_acl->reset_switch_role();
 
-  log::debug("Created new ACL connection peer:{} role:{} handle:0x{:04x} transport:{}", bda,
-             RoleText(p_acl->link_role), hci_handle, bt_transport_text(transport));
+  log::debug("Created new ACL connection peer:{} role:{} handle:0x{:04x}", link_spec,
+             RoleText(p_acl->link_role), hci_handle);
 
   if (p_acl->is_transport_br_edr()) {
-    BTM_PM_OnConnected(hci_handle, bda);
+    BTM_PM_OnConnected(hci_handle, link_spec.addrt.bda);
     btm_set_link_policy(p_acl, btm_cb.acl_cb_.DefaultLinkPolicy());
   }
 
@@ -437,13 +412,12 @@ void btm_acl_created(const RawAddress& bda, uint16_t hci_handle, tHCI_ROLE link_
   btm_iot_save_remote_properties(p_acl);
 
   /* if BR/EDR do something more */
-  if (transport == BT_TRANSPORT_BR_EDR) {
+  if (link_spec.transport == BT_TRANSPORT_BR_EDR) {
     btsnd_hcic_read_rmt_clk_offset(hci_handle);
   }
 
-  if (transport == BT_TRANSPORT_LE) {
-    btm_ble_get_acl_remote_addr(hci_handle, p_acl->active_remote_addr,
-                                &p_acl->active_remote_addr_type);
+  if (link_spec.transport == BT_TRANSPORT_LE) {
+    btm_ble_get_acl_remote_addr(hci_handle, p_acl->active_addrt.bda, &p_acl->active_addrt.type);
 
     if (bluetooth::shim::GetController()->SupportsBlePeripheralInitiatedFeaturesExchange() ||
         link_role == HCI_ROLE_CENTRAL) {
@@ -454,8 +428,8 @@ void btm_acl_created(const RawAddress& bda, uint16_t hci_handle, tHCI_ROLE link_
   }
 }
 
-void btm_acl_create_failed(const RawAddress& bda, tBT_TRANSPORT transport, tHCI_STATUS hci_status) {
-  BTA_dm_acl_up_failed(bda, transport, hci_status);
+void btm_acl_create_failed(const tAclLinkSpec& link_spec, tHCI_STATUS hci_status) {
+  BTA_dm_acl_up_failed(link_spec, hci_status);
 }
 
 /*******************************************************************************
@@ -504,18 +478,24 @@ void btm_acl_device_down(void) {
   BTM_db_reset();
 }
 
-tBTM_STATUS BTM_GetRole(const RawAddress& remote_bd_addr, tHCI_ROLE* p_role) {
+tBTM_STATUS BTM_GetRole(const RawAddress& remote_bd_addr, tBT_TRANSPORT transport,
+                        tHCI_ROLE* p_role) {
   if (p_role == nullptr) {
     return tBTM_STATUS::BTM_ILLEGAL_VALUE;
   }
   *p_role = HCI_ROLE_UNKNOWN;
 
-  tACL_CONN* p_acl = internal_.btm_bda_to_acl(remote_bd_addr, BT_TRANSPORT_BR_EDR);
+  tACL_CONN* p_acl = internal_.btm_bda_to_acl(remote_bd_addr, transport);
   if (p_acl == nullptr) {
-    log::warn("Unable to find active acl");
+    log::warn("Unable to find active acl. bd_addr: {}, transport: {}", remote_bd_addr,
+              bt_transport_text(transport));
     return tBTM_STATUS::BTM_UNKNOWN_ADDR;
   }
   *p_role = p_acl->link_role;
+
+  log::verbose("{} transport: {}, role: {}", remote_bd_addr, bt_transport_text(transport),
+               hci_role_text(*p_role));
+
   return tBTM_STATUS::BTM_SUCCESS;
 }
 
@@ -574,7 +554,7 @@ tBTM_STATUS BTM_SwitchRoleToCentral(const RawAddress& remote_bd_addr) {
   }
 
   tBTM_PM_MODE pwr_mode;
-  if (!BTM_ReadPowerMode(p_acl->remote_addr, &pwr_mode)) {
+  if (!BTM_ReadPowerMode(p_acl->link_spec.addrt.bda, &pwr_mode)) {
     log::warn(
             "Unable to find device to read current power mode prior to role "
             "switch");
@@ -582,14 +562,13 @@ tBTM_STATUS BTM_SwitchRoleToCentral(const RawAddress& remote_bd_addr) {
   };
 
   if (pwr_mode == BTM_PM_MD_PARK || pwr_mode == BTM_PM_MD_SNIFF) {
-    if (!BTM_SetLinkPolicyActiveMode(p_acl->remote_addr)) {
+    if (!BTM_SetLinkPolicyActiveMode(p_acl->link_spec.addrt.bda)) {
       log::warn("Unable to set link policy active before attempting switch");
       return tBTM_STATUS::BTM_WRONG_MODE;
     }
     p_acl->set_switch_role_changing();
-  }
-  /* some devices do not support switch while encryption is on */
-  else {
+  } else {
+    /* some devices do not support switch while encryption is on */
     if (p_acl->is_encrypted && !IsEprAvailable(*p_acl)) {
       /* bypass turning off encryption if change link key is already doing it */
       p_acl->set_encryption_off();
@@ -650,9 +629,8 @@ void btm_acl_encrypt_change(uint16_t handle, uint8_t /* status */, uint8_t encr_
       p->set_switch_role_switching();
     }
     internal_.hci_start_role_switch_to_central(*p);
-  }
-  /* Finished enabling Encryption after role switch */
-  else if (p->is_switch_role_encryption_on()) {
+  } else if (p->is_switch_role_encryption_on()) {
+    /* Finished enabling Encryption after role switch */
     p->reset_switch_role();
     p->set_encryption_idle();
     NotifyAclRoleSwitchComplete(btm_cb.acl_cb_.switch_role_ref_data.remote_bd_addr,
@@ -691,11 +669,11 @@ static void check_link_policy(tLINK_POLICY* settings) {
   }
 }
 
-void btm_set_link_policy(tACL_CONN* conn, tLINK_POLICY policy) {
+static void btm_set_link_policy(tACL_CONN* conn, tLINK_POLICY policy) {
   conn->link_policy = policy;
   check_link_policy(&conn->link_policy);
   if ((conn->link_policy & HCI_ENABLE_CENTRAL_PERIPHERAL_SWITCH) &&
-      interop_match_addr(INTEROP_DISABLE_SNIFF, &(conn->remote_addr))) {
+      interop_match_addr(INTEROP_DISABLE_SNIFF, &(conn->link_spec.addrt.bda))) {
     conn->link_policy &= (~HCI_ENABLE_SNIFF_MODE);
   }
   btsnd_hcic_write_policy_set(conn->hci_handle, static_cast<uint16_t>(conn->link_policy));
@@ -764,18 +742,6 @@ void BTM_default_unblock_role_switch() {
                                         HCI_ENABLE_CENTRAL_PERIPHERAL_SWITCH);
 }
 
-extern void bta_gattc_continue_discovery_if_needed(const RawAddress& bd_addr, uint16_t acl_handle);
-
-/*******************************************************************************
- *
- * Function         btm_read_remote_version_complete
- *
- * Description      This function is called when the command complete message
- *                  is received from the HCI for the remote version info.
- *
- * Returns          void
- *
- ******************************************************************************/
 static void maybe_chain_more_commands_after_read_remote_version_complete(uint8_t /* status */,
                                                                          uint16_t handle) {
   tACL_CONN* p_acl_cb = internal_.acl_get_connection_from_handle(handle);
@@ -784,11 +750,11 @@ static void maybe_chain_more_commands_after_read_remote_version_complete(uint8_t
     return;
   }
 
-  switch (p_acl_cb->transport) {
+  switch (p_acl_cb->link_spec.transport) {
     case BT_TRANSPORT_LE:
-      l2cble_notify_le_connection(p_acl_cb->remote_addr);
-      l2cble_use_preferred_conn_params(p_acl_cb->remote_addr);
-      bta_gattc_continue_discovery_if_needed(p_acl_cb->remote_addr, p_acl_cb->Handle());
+      l2cble_notify_le_connection(p_acl_cb->link_spec.addrt.bda);
+      l2cble_use_preferred_conn_params(p_acl_cb->link_spec.addrt.bda);
+      bta_gattc_continue_discovery_if_needed(p_acl_cb->link_spec.addrt.bda, p_acl_cb->Handle());
       break;
     case BT_TRANSPORT_BR_EDR:
       /**
@@ -798,16 +764,16 @@ static void maybe_chain_more_commands_after_read_remote_version_complete(uint8_t
        */
       break;
     default:
-      log::error("Unable to determine transport:{} device:{}",
-                 bt_transport_text(p_acl_cb->transport), p_acl_cb->remote_addr);
+      log::error("Unable to determine transport for {}", p_acl_cb->link_spec);
   }
 
   // save remote versions to iot conf file
   btm_iot_save_remote_versions(p_acl_cb);
 }
 
-void btm_process_remote_version_complete(uint8_t status, uint16_t handle, uint8_t lmp_version,
-                                         uint16_t manufacturer, uint16_t lmp_subversion) {
+static void btm_process_remote_version_complete(uint8_t status, uint16_t handle,
+                                                uint8_t lmp_version, uint16_t manufacturer,
+                                                uint16_t lmp_subversion) {
   tACL_CONN* p_acl_cb = internal_.acl_get_connection_from_handle(handle);
   if (p_acl_cb == nullptr) {
     log::warn("Received remote version complete for unknown acl");
@@ -822,13 +788,23 @@ void btm_process_remote_version_complete(uint8_t status, uint16_t handle, uint8_
     p_acl_cb->remote_version_info.valid = true;
     BTM_update_version_info(p_acl_cb->RemoteAddress(), p_acl_cb->remote_version_info);
 
-    bluetooth::common::LogRemoteVersionInfo(handle, status, lmp_version, manufacturer,
-                                            lmp_subversion);
+    bluetooth::metrics::LogMetricRemoteVersionInfo(handle, status, lmp_version, manufacturer,
+                                                   lmp_subversion);
   } else {
-    bluetooth::common::LogRemoteVersionInfo(handle, status, 0, 0, 0);
+    bluetooth::metrics::LogMetricRemoteVersionInfo(handle, status, 0, 0, 0);
   }
 }
 
+/*******************************************************************************
+ *
+ * Function         btm_read_remote_version_complete
+ *
+ * Description      This function is called when the command complete message
+ *                  is received from the HCI for the remote version info.
+ *
+ * Returns          void
+ *
+ ******************************************************************************/
 void btm_read_remote_version_complete(tHCI_STATUS status, uint16_t handle, uint8_t lmp_version,
                                       uint16_t manufacturer, uint16_t lmp_subversion) {
   btm_process_remote_version_complete(status, handle, lmp_version, manufacturer, lmp_subversion);
@@ -852,13 +828,17 @@ void btm_process_remote_ext_features(tACL_CONN* p_acl_cb, uint8_t max_page_numbe
   }
 
   bool ssp_supported = HCI_SSP_HOST_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[1]);
-  bool secure_connections_supported = HCI_SC_HOST_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[1]);
+  bool host_secure_connections_supported =
+          HCI_SC_HOST_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[1]);
+  bool controller_secure_connections_supported =
+          HCI_SC_CTRLR_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[2]);
   bool role_switch_supported = HCI_SWITCH_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[0]);
   bool br_edr_supported = !HCI_BREDR_NOT_SPT_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[0]);
   bool le_supported = HCI_LE_SPT_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[0]) &&
                       HCI_LE_HOST_SUPPORTED(p_acl_cb->peer_lmp_feature_pages[1]);
-  btm_sec_set_peer_sec_caps(p_acl_cb->hci_handle, ssp_supported, secure_connections_supported,
-                            role_switch_supported, br_edr_supported, le_supported);
+  btm_sec_set_peer_sec_caps(p_acl_cb->hci_handle, ssp_supported, host_secure_connections_supported,
+                            controller_secure_connections_supported, role_switch_supported,
+                            br_edr_supported, le_supported);
 }
 
 /*******************************************************************************
@@ -932,7 +912,7 @@ void btm_read_remote_ext_features_complete(uint16_t handle, uint8_t page_num, ui
   /* save remote extended features to iot conf file */
   std::string key = IOT_CONF_KEY_RT_EXT_FEATURES "_" + std::to_string(page_num);
 
-  DEVICE_IOT_CONFIG_ADDR_SET_BIN(p_acl_cb->remote_addr, key,
+  DEVICE_IOT_CONFIG_ADDR_SET_BIN(p_acl_cb->link_spec.addrt.bda, key,
                                  p_acl_cb->peer_lmp_feature_pages[page_num], BD_FEATURES_LEN);
 
   /* If there is the next remote features page and
@@ -1005,7 +985,7 @@ void StackAclBtmAcl::btm_establish_continue(tACL_CONN* p_acl) {
     }
     btm_set_link_policy(p_acl, btm_cb.acl_cb_.DefaultLinkPolicy());
   } else if (p_acl->is_transport_ble()) {
-    btm_ble_connection_established(p_acl->remote_addr);
+    btm_ble_connection_established(p_acl->link_spec.addrt.bda);
   }
   NotifyAclLinkUp(*p_acl);
 }
@@ -1601,177 +1581,6 @@ tBTM_STATUS BTM_ReadRSSI(const RawAddress& remote_bda, tBTM_CMPL_CB* p_cb) {
 
 /*******************************************************************************
  *
- * Function         BTM_ReadFailedContactCounter
- *
- * Description      This function is called to read the failed contact counter.
- *                  The result is returned in the callback.
- *                  (tBTM_FAILED_CONTACT_COUNTER_RESULT)
- *
- * Returns          tBTM_STATUS::BTM_CMD_STARTED if successfully initiated or error code
- *
- ******************************************************************************/
-tBTM_STATUS BTM_ReadFailedContactCounter(const RawAddress& remote_bda, tBTM_CMPL_CB* p_cb) {
-  tACL_CONN* p;
-  tBT_TRANSPORT transport = BT_TRANSPORT_BR_EDR;
-  tBT_DEVICE_TYPE dev_type;
-  tBLE_ADDR_TYPE addr_type;
-
-  /* If someone already waiting on the result, do not allow another */
-  if (btm_cb.devcb.p_failed_contact_counter_cmpl_cb) {
-    return tBTM_STATUS::BTM_BUSY;
-  }
-
-  get_btm_client_interface().peer.BTM_ReadDevInfo(remote_bda, &dev_type, &addr_type);
-  if (dev_type == BT_DEVICE_TYPE_BLE) {
-    transport = BT_TRANSPORT_LE;
-  }
-
-  p = internal_.btm_bda_to_acl(remote_bda, transport);
-  if (p != (tACL_CONN*)NULL) {
-    btm_cb.devcb.p_failed_contact_counter_cmpl_cb = p_cb;
-    alarm_set_on_mloop(btm_cb.devcb.read_failed_contact_counter_timer, BTM_DEV_REPLY_TIMEOUT_MS,
-                       btm_read_failed_contact_counter_timeout, NULL);
-
-    btsnd_hcic_read_failed_contact_counter(p->hci_handle);
-    return tBTM_STATUS::BTM_CMD_STARTED;
-  }
-  log::warn("Unable to find active acl");
-
-  /* If here, no BD Addr found */
-  return tBTM_STATUS::BTM_UNKNOWN_ADDR;
-}
-
-/*******************************************************************************
- *
- * Function         BTM_ReadTxPower
- *
- * Description      This function is called to read the current
- *                  TX power of the connection. The tx power level results
- *                  are returned in the callback.
- *                  (tBTM_RSSI_RESULT)
- *
- * Returns          tBTM_STATUS::BTM_CMD_STARTED if successfully initiated or error code
- *
- ******************************************************************************/
-tBTM_STATUS BTM_ReadTxPower(const RawAddress& remote_bda, tBT_TRANSPORT transport,
-                            tBTM_CMPL_CB* p_cb) {
-  tACL_CONN* p;
-#define BTM_READ_RSSI_TYPE_CUR 0x00
-#define BTM_READ_RSSI_TYPE_MAX 0X01
-
-  log::verbose("RemBdAddr: {}", remote_bda);
-
-  /* If someone already waiting on the version, do not allow another */
-  if (btm_cb.devcb.p_tx_power_cmpl_cb) {
-    return tBTM_STATUS::BTM_BUSY;
-  }
-
-  p = internal_.btm_bda_to_acl(remote_bda, transport);
-  if (p != (tACL_CONN*)NULL) {
-    btm_cb.devcb.p_tx_power_cmpl_cb = p_cb;
-    alarm_set_on_mloop(btm_cb.devcb.read_tx_power_timer, BTM_DEV_REPLY_TIMEOUT_MS,
-                       btm_read_tx_power_timeout, NULL);
-
-    if (p->transport == BT_TRANSPORT_LE) {
-      btm_cb.devcb.read_tx_pwr_addr = remote_bda;
-      btsnd_hcic_ble_read_adv_chnl_tx_power();
-    } else {
-      btsnd_hcic_read_tx_power(p->hci_handle, BTM_READ_RSSI_TYPE_CUR);
-    }
-
-    return tBTM_STATUS::BTM_CMD_STARTED;
-  }
-
-  log::warn("Unable to find active acl");
-
-  /* If here, no BD Addr found */
-  return tBTM_STATUS::BTM_UNKNOWN_ADDR;
-}
-
-/*******************************************************************************
- *
- * Function         btm_read_tx_power_timeout
- *
- * Description      Callback when reading the tx power times out.
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_read_tx_power_timeout(void* /* data */) {
-  tBTM_CMPL_CB* p_cb = btm_cb.devcb.p_tx_power_cmpl_cb;
-  btm_cb.devcb.p_tx_power_cmpl_cb = NULL;
-  if (p_cb) {
-    (*p_cb)((void*)NULL);
-  }
-}
-
-/*******************************************************************************
- *
- * Function         btm_read_tx_power_complete
- *
- * Description      This function is called when the command complete message
- *                  is received from the HCI for the read tx power request.
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_read_tx_power_complete(uint8_t* p, uint16_t evt_len, bool is_ble) {
-  tBTM_CMPL_CB* p_cb = btm_cb.devcb.p_tx_power_cmpl_cb;
-  tBTM_TX_POWER_RESULT result;
-
-  alarm_cancel(btm_cb.devcb.read_tx_power_timer);
-  btm_cb.devcb.p_tx_power_cmpl_cb = NULL;
-
-  /* If there was a registered callback, call it */
-  if (p_cb) {
-    if (evt_len < 1) {
-      goto err_out;
-    }
-
-    STREAM_TO_UINT8(result.hci_status, p);
-
-    if (result.hci_status == HCI_SUCCESS) {
-      result.status = tBTM_STATUS::BTM_SUCCESS;
-
-      if (!is_ble) {
-        uint16_t handle;
-
-        if (evt_len < 4) {
-          goto err_out;
-        }
-
-        STREAM_TO_UINT16(handle, p);
-        STREAM_TO_UINT8(result.tx_power, p);
-
-        tACL_CONN* p_acl_cb = internal_.acl_get_connection_from_handle(handle);
-        if (p_acl_cb != nullptr) {
-          result.rem_bda = p_acl_cb->remote_addr;
-        }
-      } else {
-        if (evt_len < 2) {
-          goto err_out;
-        }
-
-        STREAM_TO_UINT8(result.tx_power, p);
-        result.rem_bda = btm_cb.devcb.read_tx_pwr_addr;
-      }
-      log::debug("Transmit power complete: tx_power:{} hci status:{}", result.tx_power,
-                 hci_error_code_text(static_cast<tHCI_STATUS>(result.hci_status)));
-    } else {
-      result.status = tBTM_STATUS::BTM_ERR_PROCESSING;
-    }
-
-    (*p_cb)(&result);
-  }
-
-  return;
-
-err_out:
-  log::error("Bogus event packet, too short");
-}
-
-/*******************************************************************************
- *
  * Function         btm_read_rssi_timeout
  *
  * Description      Callback when reading the RSSI times out.
@@ -1829,7 +1638,7 @@ void btm_read_rssi_complete(uint8_t* p, uint16_t evt_len) {
 
       tACL_CONN* p_acl_cb = internal_.acl_get_connection_from_handle(handle);
       if (p_acl_cb != nullptr) {
-        result.rem_bda = p_acl_cb->remote_addr;
+        result.rem_bda = p_acl_cb->link_spec.addrt.bda;
         result.status = tBTM_STATUS::BTM_SUCCESS;
       }
     }
@@ -1840,70 +1649,6 @@ void btm_read_rssi_complete(uint8_t* p, uint16_t evt_len) {
 
 err_out:
   log::error("Bogus event packet, too short");
-}
-
-/*******************************************************************************
- *
- * Function         btm_read_failed_contact_counter_timeout
- *
- * Description      Callback when reading the failed contact counter times out.
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_read_failed_contact_counter_timeout(void* /* data */) {
-  tBTM_FAILED_CONTACT_COUNTER_RESULT result;
-  tBTM_CMPL_CB* p_cb = btm_cb.devcb.p_failed_contact_counter_cmpl_cb;
-  btm_cb.devcb.p_failed_contact_counter_cmpl_cb = NULL;
-  result.status = tBTM_STATUS::BTM_DEVICE_TIMEOUT;
-  if (p_cb) {
-    (*p_cb)(&result);
-  }
-}
-
-/*******************************************************************************
- *
- * Function         btm_read_failed_contact_counter_complete
- *
- * Description      This function is called when the command complete message
- *                  is received from the HCI for the read failed contact
- *                  counter request.
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_read_failed_contact_counter_complete(uint8_t* p) {
-  tBTM_CMPL_CB* p_cb = btm_cb.devcb.p_failed_contact_counter_cmpl_cb;
-  tBTM_FAILED_CONTACT_COUNTER_RESULT result;
-
-  alarm_cancel(btm_cb.devcb.read_failed_contact_counter_timer);
-  btm_cb.devcb.p_failed_contact_counter_cmpl_cb = NULL;
-
-  /* If there was a registered callback, call it */
-  if (p_cb) {
-    uint16_t handle;
-    STREAM_TO_UINT8(result.hci_status, p);
-
-    if (result.hci_status == HCI_SUCCESS) {
-      result.status = tBTM_STATUS::BTM_SUCCESS;
-
-      STREAM_TO_UINT16(handle, p);
-
-      STREAM_TO_UINT16(result.failed_contact_counter, p);
-      log::debug("Failed contact counter complete: counter {}, hci status:{}",
-                 result.failed_contact_counter,
-                 hci_status_code_text(to_hci_status_code(result.hci_status)));
-
-      tACL_CONN* p_acl_cb = internal_.acl_get_connection_from_handle(handle);
-      if (p_acl_cb != nullptr) {
-        result.rem_bda = p_acl_cb->remote_addr;
-      }
-    } else {
-      result.status = tBTM_STATUS::BTM_ERR_PROCESSING;
-    }
-
-    (*p_cb)(&result);
-  }
 }
 
 /*******************************************************************************
@@ -1941,7 +1686,7 @@ void btm_read_automatic_flush_timeout_complete(uint8_t* p) {
 
       tACL_CONN* p_acl_cb = internal_.acl_get_connection_from_handle(handle);
       if (p_acl_cb != nullptr) {
-        result.rem_bda = p_acl_cb->remote_addr;
+        result.rem_bda = p_acl_cb->link_spec.addrt.bda;
       }
     }
     (*p_cb)(&result);
@@ -1995,16 +1740,14 @@ void btm_cont_rswitch_from_handle(uint16_t hci_handle) {
    change of link key or role switch */
   if (p->is_switch_role_mode_change()) {
     /* Must turn off Encryption first if necessary */
-    /* Some devices do not support switch or change of link key while encryption
-     * is on */
+    /* Some devices do not support switch or change of link key while encryption is on */
     if (p->is_encrypted && !IsEprAvailable(*p)) {
       p->set_encryption_off();
       if (p->is_switch_role_mode_change()) {
         p->set_switch_role_encryption_off();
       }
-    } else /* Encryption not used or EPR supported, continue with switch
-              and/or change of link key */
-    {
+    } else {
+      /* Encryption not used or EPR supported, continue with switch and/or change of link key */
       if (p->is_switch_role_mode_change()) {
         internal_.hci_start_role_switch_to_central(*p);
       }
@@ -2040,18 +1783,15 @@ bool acl_refresh_remote_address(const RawAddress& identity_address,
   if (rra_type == BTM_BLE_ADDR_PSEUDO) {
     /* use identity address, resolvable_private_addr is empty */
     if (rpa.IsEmpty()) {
-      p_acl->active_remote_addr_type = identity_address_type;
-      p_acl->active_remote_addr = identity_address;
+      p_acl->active_addrt = {.type = identity_address_type, .bda = identity_address};
     } else {
-      p_acl->active_remote_addr_type = BLE_ADDR_RANDOM;
-      p_acl->active_remote_addr = rpa;
+      p_acl->active_addrt = {.type = BLE_ADDR_RANDOM, .bda = rpa};
     }
   } else {
-    p_acl->active_remote_addr_type = static_cast<tBLE_ADDR_TYPE>(rra_type);
-    p_acl->active_remote_addr = rpa;
+    p_acl->active_addrt = {.type = static_cast<tBLE_ADDR_TYPE>(rra_type), .bda = rpa};
   }
 
-  log::debug("active_remote_addr_type: {}", p_acl->active_remote_addr_type);
+  log::info("Active address updated to {} for {}", p_acl->active_addrt, p_acl->link_spec.addrt);
   return true;
 }
 
@@ -2156,7 +1896,7 @@ const RawAddress acl_address_from_handle(uint16_t handle) {
   if (p_acl == nullptr) {
     return RawAddress::kEmpty;
   }
-  return p_acl->remote_addr;
+  return p_acl->link_spec.addrt.bda;
 }
 
 bool acl_is_switch_role_idle(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
@@ -2266,7 +2006,8 @@ bool acl_set_peer_le_features_from_handle(uint16_t hci_handle, const uint8_t* p)
   /* save LE remote supported features to iot conf file */
   std::string key = IOT_CONF_KEY_RT_SUPP_FEATURES "_" + std::to_string(0);
 
-  DEVICE_IOT_CONFIG_ADDR_SET_BIN(p_acl->remote_addr, key, p_acl->peer_le_features, BD_FEATURES_LEN);
+  DEVICE_IOT_CONFIG_ADDR_SET_BIN(p_acl->link_spec.addrt.bda, key, p_acl->peer_le_features,
+                                 BD_FEATURES_LEN);
   return true;
 }
 
@@ -2302,6 +2043,8 @@ void on_acl_br_edr_connected(const RawAddress& bda, uint16_t handle, uint8_t enc
 }
 
 void on_acl_br_edr_failed(const RawAddress& bda, tHCI_STATUS status, bool locally_initiated) {
+  tAclLinkSpec link_spec = {.addrt = {.type = BLE_ADDR_PUBLIC, .bda = bda},
+                            .transport = BT_TRANSPORT_BR_EDR};
   log::assert_that(status != HCI_SUCCESS, "Successful connection entering failing code path");
   if (delayed_role_change_ != nullptr && delayed_role_change_->bd_addr == bda) {
     btm_sec_connected(bda, HCI_INVALID_HANDLE, status, false, delayed_role_change_->new_role);
@@ -2312,7 +2055,7 @@ void on_acl_br_edr_failed(const RawAddress& bda, tHCI_STATUS status, bool locall
   l2c_link_hci_conn_comp(status, HCI_INVALID_HANDLE, bda);
 
   acl_set_locally_initiated(locally_initiated);
-  btm_acl_create_failed(bda, BT_TRANSPORT_BR_EDR, status);
+  btm_acl_create_failed(link_spec, status);
 }
 
 void btm_acl_connected(const RawAddress& bda, uint16_t handle, tHCI_STATUS status,
@@ -2369,7 +2112,7 @@ void acl_disconnect_from_handle(uint16_t handle, tHCI_STATUS reason, std::string
 // 7.1.6 Disconnect command
 // Only a subset of reasons are valid and will be accepted
 // by the controller
-bool is_disconnect_reason_valid(const tHCI_REASON& reason) {
+static bool is_disconnect_reason_valid(const tHCI_REASON& reason) {
   switch (reason) {
     case HCI_ERR_AUTH_FAILURE:
     case HCI_ERR_PEER_USER:
@@ -2451,44 +2194,6 @@ void acl_write_automatic_flush_timeout(const RawAddress& bd_addr, uint16_t flush
   flush_timeout_in_ticks &= HCI_MAX_AUTOMATIC_FLUSH_TIMEOUT;
   p_acl->flush_timeout_in_ticks = flush_timeout_in_ticks;
   btsnd_hcic_write_auto_flush_tout(p_acl->hci_handle, flush_timeout_in_ticks);
-}
-
-bool acl_create_le_connection_with_id(uint8_t id, const RawAddress& bd_addr,
-                                      tBLE_ADDR_TYPE addr_type) {
-  tBLE_BD_ADDR address_with_type{
-          .type = addr_type,
-          .bda = bd_addr,
-  };
-
-  find_in_device_record(bd_addr, &address_with_type);
-
-  log::debug("Creating le direct connection to:{} type:{} (initial type: {})", address_with_type,
-             AddressTypeText(address_with_type.type), AddressTypeText(addr_type));
-
-  if (address_with_type.type == BLE_ADDR_ANONYMOUS) {
-    log::warn(
-            "Creating le direct connection to:{}, address type 'anonymous' is "
-            "invalid",
-            address_with_type);
-    return false;
-  }
-
-  if (bluetooth::common::init_flags::use_unified_connection_manager_is_enabled()) {
-    bluetooth::connection::GetConnectionManager().start_direct_connection(
-            id, bluetooth::core::ToRustAddress(address_with_type));
-  } else {
-    bluetooth::shim::ACL_AcceptLeConnectionFrom(address_with_type,
-                                                /* is_direct */ true);
-  }
-  return true;
-}
-
-bool acl_create_le_connection_with_id(uint8_t id, const RawAddress& bd_addr) {
-  return acl_create_le_connection_with_id(id, bd_addr, BLE_ADDR_PUBLIC);
-}
-
-bool acl_create_le_connection(const RawAddress& bd_addr) {
-  return acl_create_le_connection_with_id(CONN_MGR_ID_L2CAP, bd_addr);
 }
 
 void acl_rcv_acl_data(BT_HDR* p_msg) {
@@ -2585,24 +2290,6 @@ tACL_CONN* btm_acl_for_bda(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
     return nullptr;
   }
   return p_acl;
-}
-
-void find_in_device_record(const RawAddress& bd_addr, tBLE_BD_ADDR* address_with_type) {
-  const tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bd_addr);
-  if (p_dev_rec == nullptr) {
-    return;
-  }
-
-  if (p_dev_rec->device_type & BT_DEVICE_TYPE_BLE) {
-    if (p_dev_rec->ble.identity_address_with_type.bda.IsEmpty()) {
-      *address_with_type = {.type = p_dev_rec->ble.AddressType(), .bda = bd_addr};
-      return;
-    }
-    *address_with_type = p_dev_rec->ble.identity_address_with_type;
-    return;
-  }
-  *address_with_type = {.type = BLE_ADDR_PUBLIC, .bda = bd_addr};
-  return;
 }
 
 /*******************************************************************************

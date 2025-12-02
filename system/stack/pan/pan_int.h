@@ -26,14 +26,14 @@
 #define PAN_INT_H
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 
 #include <cstdint>
 
 #include "internal_include/bt_target.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/pan_api.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 /*
  * This role is used to shutdown the profile. Used internally
@@ -74,7 +74,6 @@ typedef struct {
     size_t errors{0};
     size_t drops{0};
   } write, read;
-
 } tPAN_CONN;
 
 /*  The main PAN control block
@@ -129,9 +128,9 @@ void pan_dump_status(void);
 
 /******************************************************************************/
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<tPAN_STATE> : enum_formatter<tPAN_STATE> {};
-}  // namespace fmt
+}  // namespace std
 
 #endif

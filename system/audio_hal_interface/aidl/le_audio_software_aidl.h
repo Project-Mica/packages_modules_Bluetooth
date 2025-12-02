@@ -36,17 +36,24 @@ using ::bluetooth::audio::aidl::BluetoothAudioCtrlAck;
 using ::bluetooth::audio::aidl::LatencyMode;
 using ::bluetooth::audio::le_audio::StartRequestState;
 using ::bluetooth::le_audio::DsaMode;
-using ::bluetooth::le_audio::set_configurations::AudioSetConfiguration;
-using ::bluetooth::le_audio::set_configurations::CodecConfigSetting;
+using ::bluetooth::le_audio::types::AudioSetConfiguration;
+using ::bluetooth::le_audio::types::CodecConfigSetting;
 
 constexpr uint8_t kChannelNumberMono = 1;
 constexpr uint8_t kChannelNumberStereo = 2;
 
+constexpr uint32_t kSampleRate384000 = 384000;
+constexpr uint32_t kSampleRate192000 = 192000;
+constexpr uint32_t kSampleRate176400 = 176400;
+constexpr uint32_t kSampleRate96000 = 96000;
+constexpr uint32_t kSampleRate88200 = 88200;
 constexpr uint32_t kSampleRate48000 = 48000;
 constexpr uint32_t kSampleRate44100 = 44100;
 constexpr uint32_t kSampleRate32000 = 32000;
 constexpr uint32_t kSampleRate24000 = 24000;
+constexpr uint32_t kSampleRate22050 = 22050;
 constexpr uint32_t kSampleRate16000 = 16000;
+constexpr uint32_t kSampleRate11025 = 11025;
 constexpr uint32_t kSampleRate8000 = 8000;
 
 constexpr uint8_t kBitsPerSample16 = 16;
@@ -58,8 +65,8 @@ using ::bluetooth::audio::le_audio::StreamCallbacks;
 void flush_source();
 bool hal_ucast_capability_to_stack_format(const UnicastCapability& ucast_capability,
                                           CodecConfigSetting& stack_capability);
-AudioConfiguration offload_config_to_hal_audio_config(
-        const ::bluetooth::le_audio::offload_config& offload_config);
+AudioConfiguration stream_config_to_hal_audio_config(
+        const ::bluetooth::le_audio::stream_config& offload_config);
 AudioConfiguration broadcast_config_to_hal_audio_config(
         const LeAudioBroadcastConfiguration& bcast_config);
 
@@ -71,7 +78,6 @@ public:
   ~LeAudioTransport();
 
   BluetoothAudioCtrlAck StartRequest(bool is_low_latency);
-  BluetoothAudioCtrlAck StartRequestV2(bool is_low_latency);
 
   BluetoothAudioCtrlAck SuspendRequest();
 
@@ -129,8 +135,7 @@ public:
 
   ~LeAudioSinkTransport();
 
-  BluetoothAudioCtrlAck StartRequest(bool is_low_latency) override;
-  BluetoothAudioCtrlAck StartRequestV2(bool is_low_latency);
+  BluetoothAudioCtrlAck StartRequest(bool is_low_latency);
 
   BluetoothAudioCtrlAck SuspendRequest() override;
 
@@ -183,8 +188,7 @@ public:
 
   ~LeAudioSourceTransport();
 
-  BluetoothAudioCtrlAck StartRequest(bool is_low_latency) override;
-  BluetoothAudioCtrlAck StartRequestV2(bool is_low_latency);
+  BluetoothAudioCtrlAck StartRequest(bool is_low_latency);
 
   BluetoothAudioCtrlAck SuspendRequest() override;
 

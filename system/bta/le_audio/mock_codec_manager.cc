@@ -17,6 +17,7 @@
 #include "mock_codec_manager.h"
 
 #include "le_audio/codec_manager.h"
+#include "le_audio/le_audio_types.h"
 
 MockCodecManager* mock_codec_manager_pimpl_;
 MockCodecManager* MockCodecManager::GetInstance() {
@@ -39,6 +40,13 @@ types::CodecLocation CodecManager::GetCodecLocation() const {
     return types::CodecLocation::HOST;
   }
   return pimpl_->GetCodecLocation();
+}
+
+std::optional<ProviderInfo> CodecManager::GetCodecConfigProviderInfo(void) const {
+  if (!pimpl_) {
+    return std::nullopt;
+  }
+  return pimpl_->GetCodecConfigProviderInfo();
 }
 
 bool CodecManager::IsDualBiDirSwbSupported(void) const {
@@ -67,17 +75,25 @@ bool CodecManager::UpdateActiveBroadcastAudioHalClient(
   return true;
 }
 
-void CodecManager::UpdateActiveAudioConfig(
-        const types::BidirectionalPair<stream_parameters>& stream_params,
-        types::BidirectionalPair<uint16_t> delays_ms,
-        std::function<void(const ::bluetooth::le_audio::offload_config& config, uint8_t direction)>
-                update_receiver) {
+void CodecManager::UpdateSelectedCodecConfig(
+        const ::bluetooth::le_audio::types::AudioSetConfiguration& config) const {
   if (pimpl_) {
-    return pimpl_->UpdateActiveAudioConfig(stream_params, delays_ms, update_receiver);
+    return pimpl_->UpdateSelectedCodecConfig(config);
   }
 }
 
-std::unique_ptr<set_configurations::AudioSetConfiguration> CodecManager::GetCodecConfig(
+void CodecManager::UpdateActiveAudioConfig(
+        const types::BidirectionalPair<stream_parameters>& stream_params,
+        std::function<void(const ::bluetooth::le_audio::stream_config& config, uint8_t direction)>
+                update_receiver,
+        uint8_t directions_to_update, bool force_update) {
+  if (pimpl_) {
+    return pimpl_->UpdateActiveAudioConfig(stream_params, update_receiver, directions_to_update,
+                                           force_update);
+  }
+}
+
+std::unique_ptr<types::AudioSetConfiguration> CodecManager::GetCodecConfig(
         const CodecManager::UnicastConfigurationRequirements& requirements,
         CodecManager::UnicastConfigurationProvider verifier) {
   if (!pimpl_) {
@@ -97,7 +113,7 @@ CodecManager::GetBroadcastConfig(
 }
 
 bool CodecManager::CheckCodecConfigIsBiDirSwb(
-        const bluetooth::le_audio::set_configurations::AudioSetConfiguration& config) const {
+        const bluetooth::le_audio::types::AudioSetConfiguration& config) const {
   if (!pimpl_) {
     return false;
   }
@@ -105,7 +121,7 @@ bool CodecManager::CheckCodecConfigIsBiDirSwb(
 }
 
 bool CodecManager::CheckCodecConfigIsDualBiDirSwb(
-        const bluetooth::le_audio::set_configurations::AudioSetConfiguration& config) const {
+        const bluetooth::le_audio::types::AudioSetConfiguration& config) const {
   if (!pimpl_) {
     return false;
   }
@@ -126,6 +142,14 @@ CodecManager::GetLocalAudioInputCodecCapa() {
     return std::vector<bluetooth::le_audio::btle_audio_codec_config_t>{};
   }
   return pimpl_->GetLocalAudioInputCodecCapa();
+}
+
+std::vector<bluetooth::le_audio::btle_audio_codec_config_t> CodecManager::GetRemoteAudioCodecCapa(
+        const bluetooth::le_audio::types::PublishedAudioCapabilities& pacs) const {
+  if (!pimpl_) {
+    return std::vector<bluetooth::le_audio::btle_audio_codec_config_t>{};
+  }
+  return pimpl_->GetRemoteAudioCodecCapa(pacs);
 }
 
 void CodecManager::UpdateBroadcastConnHandle(
@@ -160,12 +184,13 @@ void CodecManager::Stop() {
   mock_codec_manager_pimpl_ = nullptr;
 }
 
-void CodecManager::UpdateCisConfiguration(const std::vector<struct types::cis>& cises,
+bool CodecManager::UpdateCisConfiguration(const std::vector<struct types::cis>& cises,
                                           const stream_parameters& stream_params,
                                           uint8_t direction) {
   if (pimpl_) {
     return pimpl_->UpdateCisConfiguration(cises, stream_params, direction);
   }
+  return false;
 }
 
 void CodecManager::ClearCisConfiguration(uint8_t direction) {
@@ -179,6 +204,13 @@ bool CodecManager::IsUsingCodecExtensibility() const {
     return pimpl_->IsUsingCodecExtensibility();
   }
   return false;
+}
+
+void CodecManager::ConfigureDataPath(hci_data_direction_t direction, uint8_t dataPathId,
+                                     std::vector<uint8_t> dataPathConfig) const {
+  if (pimpl_) {
+    pimpl_->ConfigureDataPath(direction, dataPathId, dataPathConfig);
+  }
 }
 
 std::ostream& operator<<(std::ostream& os, const CodecManager::UnicastConfigurationRequirements&) {

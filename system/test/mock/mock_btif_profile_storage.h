@@ -32,13 +32,14 @@
 //       for this effort.  This compilation unit may compile as-is, or
 //       may need attention to prune from (or add to ) the inclusion set.
 #include <alloca.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/uuid.h>
 #include <stdlib.h>
 
 #include <vector>
 
 #include "bta/include/bta_hearing_aid_api.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 // Original usings
 using bluetooth::Uuid;
@@ -63,9 +64,9 @@ extern struct btif_storage_add_groups btif_storage_add_groups;
 // Params: const HearingDevice& dev_info
 // Return: void
 struct btif_storage_add_hearing_aid {
-  std::function<void(const HearingDevice& dev_info)> body{
-          [](const HearingDevice& /* dev_info */) {}};
-  void operator()(const HearingDevice& dev_info) { body(dev_info); }
+  std::function<void(const bluetooth::asha::HearingDevice& dev_info)> body{
+          [](const bluetooth::asha::HearingDevice& /* dev_info */) {}};
+  void operator()(const bluetooth::asha::HearingDevice& dev_info) { body(dev_info); }
 };
 extern struct btif_storage_add_hearing_aid btif_storage_add_hearing_aid;
 
@@ -224,6 +225,15 @@ struct btif_storage_leaudio_update_pacs_bin {
   void operator()(const RawAddress& addr) { body(addr); }
 };
 extern struct btif_storage_leaudio_update_pacs_bin btif_storage_leaudio_update_pacs_bin;
+
+// Name: btif_storage_leaudio_update_gmap_bin
+// Params: void
+// Return: void
+struct btif_storage_leaudio_update_gmap_bin {
+  std::function<void(const RawAddress& addr)> body{[](const RawAddress& /* addr */) {}};
+  void operator()(const RawAddress& addr) { body(addr); }
+};
+extern struct btif_storage_leaudio_update_gmap_bin btif_storage_leaudio_update_gmap_bin;
 
 // Name: btif_storage_load_bonded_csis_devices
 // Params: void
@@ -391,18 +401,25 @@ struct btif_storage_set_hidd {
 };
 extern struct btif_storage_set_hidd btif_storage_set_hidd;
 
-// Name: btif_storage_set_leaudio_audio_location
-// Params: const RawAddress& addr, uint32_t sink_location, uint32_t
-// source_location Return: void
-struct btif_storage_set_leaudio_audio_location {
-  std::function<void(const RawAddress& addr, uint32_t sink_location, uint32_t source_location)>
-          body{[](const RawAddress& /* addr */, uint32_t /* sink_location */,
-                  uint32_t /* source_location */) {}};
-  void operator()(const RawAddress& addr, uint32_t sink_location, uint32_t source_location) {
-    body(addr, sink_location, source_location);
-  }
+// Name: btif_storage_set_leaudio_sink_audio_location
+// Params: const RawAddress& addr, uint32_t sink_location, Return: void
+struct btif_storage_set_leaudio_sink_audio_location {
+  std::function<void(const RawAddress& addr, uint32_t sink_location)> body{
+          [](const RawAddress& /* addr */, uint32_t /* sink_location */) {}};
+  void operator()(const RawAddress& addr, uint32_t sink_location) { body(addr, sink_location); }
 };
-extern struct btif_storage_set_leaudio_audio_location btif_storage_set_leaudio_audio_location;
+extern struct btif_storage_set_leaudio_sink_audio_location
+        btif_storage_set_leaudio_sink_audio_location;
+
+// Name: btif_storage_set_leaudio_source_audio_location
+// Params: const RawAddress& addr, uint32_t source_location, Return: void
+struct btif_storage_set_leaudio_source_audio_location {
+  std::function<void(const RawAddress& addr, uint32_t source_location)> body{
+          [](const RawAddress& /* addr */, uint32_t /* source_location */) {}};
+  void operator()(const RawAddress& addr, uint32_t source_location) { body(addr, source_location); }
+};
+extern struct btif_storage_set_leaudio_sink_audio_location
+        btif_storage_set_leaudio_sink_audio_location;
 
 // Name: btif_storage_set_leaudio_autoconnect
 // Params: const RawAddress& addr, bool autoconnect

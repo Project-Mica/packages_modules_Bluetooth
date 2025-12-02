@@ -26,9 +26,12 @@
 #define LOG_TAG "bt_bta_gattc"
 
 #include <base/functional/bind.h>
+#include <base/functional/callback.h>
 #include <base/strings/string_number_conversions.h>
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+#include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -45,25 +48,19 @@
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/gatt_api.h"
 #include "stack/include/sdp_api.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth::legacy::stack::sdp;
 using namespace bluetooth;
 
-using base::StringPrintf;
 using bluetooth::Uuid;
 using gatt::Characteristic;
-using gatt::Database;
 using gatt::DatabaseBuilder;
 using gatt::Descriptor;
 using gatt::IncludedService;
 using gatt::Service;
 
-static tGATT_STATUS bta_gattc_sdp_service_disc(uint16_t conn_id, tBTA_GATTC_SERV* p_server_cb);
-const Descriptor* bta_gattc_get_descriptor_srcb(tBTA_GATTC_SERV* p_srcb, uint16_t handle);
-const Characteristic* bta_gattc_get_characteristic_srcb(tBTA_GATTC_SERV* p_srcb, uint16_t handle);
-static void bta_gattc_explore_srvc_finished(uint16_t conn_id, tBTA_GATTC_SERV* p_srvc_cb);
+static tGATT_STATUS bta_gattc_sdp_service_disc(tCONN_ID conn_id, tBTA_GATTC_SERV* p_server_cb);
+static void bta_gattc_explore_srvc_finished(tCONN_ID conn_id, tBTA_GATTC_SERV* p_srvc_cb);
 
 static void bta_gattc_read_db_hash_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATTC_OP_CMPL* p_data,
                                         bool is_svc_chg);
@@ -82,7 +79,7 @@ static void bta_gattc_read_ext_prop_desc_cmpl(tBTA_GATTC_CLCB* p_clcb,
 
 typedef struct {
   tSDP_DISCOVERY_DB* p_sdp_db;
-  uint16_t sdp_conn_id;
+  tCONN_ID sdp_conn_id;
 } tBTA_GATTC_CB_DATA;
 
 #if (BTA_GATT_DEBUG == TRUE)
@@ -115,8 +112,8 @@ void bta_gattc_init_cache(tBTA_GATTC_SERV* p_srvc_cb) {
   p_srvc_cb->pending_discovery.Clear();
 }
 
-const Service* bta_gattc_find_matching_service(const std::list<Service>& services,
-                                               uint16_t handle) {
+static const Service* bta_gattc_find_matching_service(const std::list<Service>& services,
+                                                      uint16_t handle) {
   for (const Service& service : services) {
     if (handle >= service.handle && handle <= service.end_handle) {
       return &service;
@@ -199,7 +196,7 @@ RobustCachingSupport GetRobustCachingSupport(const tBTA_GATTC_CLCB* p_clcb,
 }
 
 /** Start primary service discovery */
-[[nodiscard]] tGATT_STATUS bta_gattc_discover_pri_service(uint16_t conn_id,
+[[nodiscard]] tGATT_STATUS bta_gattc_discover_pri_service(tCONN_ID conn_id,
                                                           tBTA_GATTC_SERV* p_server_cb,
                                                           tGATT_DISC_TYPE disc_type) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
@@ -207,7 +204,8 @@ RobustCachingSupport GetRobustCachingSupport(const tBTA_GATTC_CLCB* p_clcb,
     return GATT_ERROR;
   }
 
-  if (p_clcb->transport == BT_TRANSPORT_LE) {
+  if (p_clcb->transport == BT_TRANSPORT_LE ||
+      com_android_bluetooth_flags_br_edr_discover_gatt_services_over_gatt()) {
     return GATTC_Discover(conn_id, disc_type, 0x0001, 0xFFFF);
   }
 
@@ -217,7 +215,7 @@ RobustCachingSupport GetRobustCachingSupport(const tBTA_GATTC_CLCB* p_clcb,
 
 /** start exploring next service, or finish discovery if no more services left
  */
-static void bta_gattc_explore_next_service(uint16_t conn_id, tBTA_GATTC_SERV* p_srvc_cb) {
+static void bta_gattc_explore_next_service(tCONN_ID conn_id, tBTA_GATTC_SERV* p_srvc_cb) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
   if (!p_clcb) {
     log::error("unknown conn_id=0x{:x}", conn_id);
@@ -277,7 +275,7 @@ static void bta_gattc_explore_next_service(uint16_t conn_id, tBTA_GATTC_SERV* p_
   bta_gattc_explore_srvc_finished(conn_id, p_srvc_cb);
 }
 
-static void bta_gattc_explore_srvc_finished(uint16_t conn_id, tBTA_GATTC_SERV* p_srvc_cb) {
+static void bta_gattc_explore_srvc_finished(tCONN_ID conn_id, tBTA_GATTC_SERV* p_srvc_cb) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
   if (!p_clcb) {
     log::error("unknown conn_id=0x{:x}", conn_id);
@@ -300,7 +298,7 @@ static void bta_gattc_explore_srvc_finished(uint16_t conn_id, tBTA_GATTC_SERV* p
   bool success = bta_gattc_hash_write(hash, p_clcb->p_srcb->gatt_database);
 
   // If the device is trusted, link the addr file to hash file
-  if (success && btm_sec_is_a_bonded_dev(p_srvc_cb->server_bda)) {
+  if (success && BTM_IsBonded(p_srvc_cb->server_bda)) {
     log::debug("Linking db hash to address {}",
                p_clcb->p_srcb->server_bda.ToRedactedStringForLogging());
     bta_gattc_cache_link(p_clcb->p_srcb->server_bda, hash);
@@ -314,7 +312,7 @@ static void bta_gattc_explore_srvc_finished(uint16_t conn_id, tBTA_GATTC_SERV* p
 }
 
 /** Start discovery for characteristic descriptor */
-void bta_gattc_start_disc_char_dscp(uint16_t conn_id, tBTA_GATTC_SERV* p_srvc_cb) {
+static void bta_gattc_start_disc_char_dscp(tCONN_ID conn_id, tBTA_GATTC_SERV* p_srvc_cb) {
   log::verbose("starting discover characteristics descriptor");
 
   std::pair<uint16_t, uint16_t> range = p_srvc_cb->pending_discovery.NextDescriptorRangeToExplore();
@@ -334,8 +332,8 @@ descriptor_discovery_done:
 }
 
 /* Process the discovery result from sdp */
-void bta_gattc_sdp_callback(tBTA_GATTC_CB_DATA* cb_data, const RawAddress& /* bd_addr */,
-                            tSDP_STATUS sdp_status) {
+static void bta_gattc_sdp_callback(tBTA_GATTC_CB_DATA* cb_data, const RawAddress& /* bd_addr */,
+                                   tSDP_STATUS sdp_status) {
   tBTA_GATTC_SERV* p_srvc_cb = bta_gattc_find_scb_by_cid(cb_data->sdp_conn_id);
 
   if (p_srvc_cb == nullptr) {
@@ -403,7 +401,7 @@ void bta_gattc_sdp_callback(tBTA_GATTC_CB_DATA* cb_data, const RawAddress& /* bd
 }
 
 /* Start DSP Service Discovery */
-static tGATT_STATUS bta_gattc_sdp_service_disc(uint16_t conn_id, tBTA_GATTC_SERV* p_server_cb) {
+static tGATT_STATUS bta_gattc_sdp_service_disc(tCONN_ID conn_id, tBTA_GATTC_SERV* p_server_cb) {
   uint16_t num_attrs = 2;
   uint16_t attr_list[2];
 
@@ -460,7 +458,7 @@ void bta_gattc_op_cmpl_during_discovery(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATT
 }
 
 /** callback function to GATT client stack */
-void bta_gattc_disc_res_cback(uint16_t conn_id, tGATT_DISC_TYPE disc_type, tGATT_DISC_RES* p_data) {
+void bta_gattc_disc_res_cback(tCONN_ID conn_id, tGATT_DISC_TYPE disc_type, tGATT_DISC_RES* p_data) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
   tBTA_GATTC_SERV* p_srvc_cb = bta_gattc_find_scb_by_cid(conn_id);
 
@@ -498,7 +496,7 @@ void bta_gattc_disc_res_cback(uint16_t conn_id, tGATT_DISC_TYPE disc_type, tGATT
   }
 }
 
-void bta_gattc_disc_cmpl_cback(uint16_t conn_id, tGATT_DISC_TYPE disc_type, tGATT_STATUS status) {
+void bta_gattc_disc_cmpl_cback(tCONN_ID conn_id, tGATT_DISC_TYPE disc_type, tGATT_STATUS status) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
   tBTA_GATTC_SERV* p_srvc_cb = bta_gattc_find_scb_by_cid(conn_id);
 
@@ -589,7 +587,7 @@ void bta_gattc_search_service(tBTA_GATTC_CLCB* p_clcb, Uuid* p_uuid) {
   }
 }
 
-const std::list<Service>* bta_gattc_get_services_srcb(tBTA_GATTC_SERV* p_srcb) {
+static const std::list<Service>* bta_gattc_get_services_srcb(tBTA_GATTC_SERV* p_srcb) {
   if (!p_srcb || p_srcb->gatt_database.IsEmpty()) {
     return NULL;
   }
@@ -597,7 +595,7 @@ const std::list<Service>* bta_gattc_get_services_srcb(tBTA_GATTC_SERV* p_srcb) {
   return &p_srcb->gatt_database.Services();
 }
 
-const std::list<Service>* bta_gattc_get_services(uint16_t conn_id) {
+const std::list<Service>* bta_gattc_get_services(tCONN_ID conn_id) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
 
   if (p_clcb == NULL) {
@@ -617,7 +615,7 @@ const Service* bta_gattc_get_service_for_handle_srcb(tBTA_GATTC_SERV* p_srcb, ui
   return bta_gattc_find_matching_service(*services, handle);
 }
 
-const Service* bta_gattc_get_service_for_handle(uint16_t conn_id, uint16_t handle) {
+const Service* bta_gattc_get_service_for_handle(tCONN_ID conn_id, uint16_t handle) {
   const std::list<Service>* services = bta_gattc_get_services(conn_id);
   if (services == NULL) {
     return NULL;
@@ -642,7 +640,7 @@ const Characteristic* bta_gattc_get_characteristic_srcb(tBTA_GATTC_SERV* p_srcb,
   return NULL;
 }
 
-const Characteristic* bta_gattc_get_characteristic(uint16_t conn_id, uint16_t handle) {
+const Characteristic* bta_gattc_get_characteristic(tCONN_ID conn_id, uint16_t handle) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
 
   if (p_clcb == NULL) {
@@ -653,7 +651,7 @@ const Characteristic* bta_gattc_get_characteristic(uint16_t conn_id, uint16_t ha
   return bta_gattc_get_characteristic_srcb(p_srcb, handle);
 }
 
-const Descriptor* bta_gattc_get_descriptor_srcb(tBTA_GATTC_SERV* p_srcb, uint16_t handle) {
+static const Descriptor* bta_gattc_get_descriptor_srcb(tBTA_GATTC_SERV* p_srcb, uint16_t handle) {
   const Service* service = bta_gattc_get_service_for_handle_srcb(p_srcb, handle);
 
   if (!service) {
@@ -671,7 +669,7 @@ const Descriptor* bta_gattc_get_descriptor_srcb(tBTA_GATTC_SERV* p_srcb, uint16_
   return NULL;
 }
 
-const Descriptor* bta_gattc_get_descriptor(uint16_t conn_id, uint16_t handle) {
+const Descriptor* bta_gattc_get_descriptor(tCONN_ID conn_id, uint16_t handle) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
 
   if (p_clcb == NULL) {
@@ -682,8 +680,8 @@ const Descriptor* bta_gattc_get_descriptor(uint16_t conn_id, uint16_t handle) {
   return bta_gattc_get_descriptor_srcb(p_srcb, handle);
 }
 
-const Characteristic* bta_gattc_get_owning_characteristic_srcb(tBTA_GATTC_SERV* p_srcb,
-                                                               uint16_t handle) {
+static const Characteristic* bta_gattc_get_owning_characteristic_srcb(tBTA_GATTC_SERV* p_srcb,
+                                                                      uint16_t handle) {
   const Service* service = bta_gattc_get_service_for_handle_srcb(p_srcb, handle);
 
   if (!service) {
@@ -701,7 +699,7 @@ const Characteristic* bta_gattc_get_owning_characteristic_srcb(tBTA_GATTC_SERV* 
   return NULL;
 }
 
-const Characteristic* bta_gattc_get_owning_characteristic(uint16_t conn_id, uint16_t handle) {
+const Characteristic* bta_gattc_get_owning_characteristic(tCONN_ID conn_id, uint16_t handle) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
   if (!p_clcb) {
     return NULL;
@@ -769,7 +767,7 @@ static void bta_gattc_read_db_hash_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATT
           found = true;
         }
         // If the device is trusted, link addr file to correct hash file
-        if (found && (btm_sec_is_a_bonded_dev(p_clcb->p_srcb->server_bda))) {
+        if (found && BTM_IsBonded(p_clcb->p_srcb->server_bda)) {
           bta_gattc_cache_link(p_clcb->p_srcb->server_bda, remote_hash);
         }
       }
@@ -777,7 +775,7 @@ static void bta_gattc_read_db_hash_cmpl(tBTA_GATTC_CLCB* p_clcb, const tBTA_GATT
   } else {
     // Only load cache for trusted device if no database hash on server side.
     // If is_svc_chg is true, do not read the existing cache.
-    bool is_a_bonded_dev = btm_sec_is_a_bonded_dev(p_clcb->p_srcb->server_bda);
+    bool is_a_bonded_dev = BTM_IsBonded(p_clcb->p_srcb->server_bda);
     if (!is_svc_chg && is_a_bonded_dev) {
       gatt::Database db = bta_gattc_cache_load(p_clcb->p_srcb->server_bda);
       if (!db.IsEmpty()) {
@@ -880,9 +878,9 @@ static void bta_gattc_read_ext_prop_desc_cmpl(tBTA_GATTC_CLCB* p_clcb,
  * Returns          None.
  *
  ******************************************************************************/
-void bta_gattc_fill_gatt_db_el(btgatt_db_element_t* p_attr, bt_gatt_db_attribute_type_t type,
-                               uint16_t att_handle, uint16_t s_handle, uint16_t e_handle,
-                               uint16_t id, const Uuid& uuid, uint8_t prop) {
+static void bta_gattc_fill_gatt_db_el(btgatt_db_element_t* p_attr, bt_gatt_db_attribute_type_t type,
+                                      uint16_t att_handle, uint16_t s_handle, uint16_t e_handle,
+                                      uint16_t id, const Uuid& uuid, uint8_t prop) {
   p_attr->type = type;
   p_attr->attribute_handle = att_handle;
   p_attr->start_handle = s_handle;
@@ -949,19 +947,20 @@ static void bta_gattc_get_gatt_db_impl(tBTA_GATTC_SERV* p_srvc_cb, uint16_t star
                                        uint16_t end_handle, btgatt_db_element_t** db, int* count) {
   log::verbose("start_handle 0x{:04x}, end_handle 0x{:04x}", start_handle, end_handle);
 
-  if (p_srvc_cb->gatt_database.IsEmpty()) {
+  // Copy the database as it could be deallocated by another thread.
+  gatt::Database server_gatt_db = p_srvc_cb->gatt_database;
+  if (server_gatt_db.IsEmpty()) {
     *count = 0;
     *db = NULL;
     return;
   }
 
-  size_t db_size =
-          bta_gattc_get_db_size(p_srvc_cb->gatt_database.Services(), start_handle, end_handle);
+  size_t db_size = bta_gattc_get_db_size(server_gatt_db.Services(), start_handle, end_handle);
 
   void* buffer = osi_malloc(db_size * sizeof(btgatt_db_element_t));
   btgatt_db_element_t* curr_db_attr = (btgatt_db_element_t*)buffer;
 
-  for (const Service& service : p_srvc_cb->gatt_database.Services()) {
+  for (const Service& service : server_gatt_db.Services()) {
     if (service.handle < start_handle) {
       continue;
     }
@@ -1021,7 +1020,7 @@ static void bta_gattc_get_gatt_db_impl(tBTA_GATTC_SERV* p_srvc_cb, uint16_t star
  * Returns          None.
  *
  ******************************************************************************/
-void bta_gattc_get_gatt_db(uint16_t conn_id, uint16_t start_handle, uint16_t end_handle,
+void bta_gattc_get_gatt_db(tCONN_ID conn_id, uint16_t start_handle, uint16_t end_handle,
                            btgatt_db_element_t** db, int* count) {
   tBTA_GATTC_CLCB* p_clcb = bta_gattc_find_clcb_by_conn_id(conn_id);
 
@@ -1043,4 +1042,24 @@ void bta_gattc_get_gatt_db(uint16_t conn_id, uint16_t start_handle, uint16_t end
   }
 
   bta_gattc_get_gatt_db_impl(p_clcb->p_srcb, start_handle, end_handle, db, count);
+}
+
+void bta_gattc_link_cache_for_bonded_device(const RawAddress& bd_addr) {
+  log::info("");
+  tBTA_GATTC_SERV* p_srcb = bta_gattc_find_srcb(bd_addr);
+  if (p_srcb == nullptr || p_srcb->gatt_database.IsEmpty()) {
+    return;
+  }
+  gatt::Database db = bta_gattc_cache_load(p_srcb->server_bda);
+  if (!db.IsEmpty()) {
+    return;
+  }
+
+  if (BTM_IsBonded(bd_addr)) {
+    Octet16 hash = p_srcb->gatt_database.Hash();
+
+    log::debug("Linking db hash to bonded device {}",
+               p_srcb->server_bda.ToRedactedStringForLogging());
+    bta_gattc_cache_link(p_srcb->server_bda, hash);
+  }
 }

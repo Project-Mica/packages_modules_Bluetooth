@@ -19,8 +19,11 @@
 #include <base/functional/bind.h>
 #include <base/strings/string_number_conversions.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/bt_transport.h>
+#include <com_android_bluetooth_flags.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <log/log.h>
 #include <osi/include/alarm.h>
 #include <sys/socket.h>
 
@@ -37,13 +40,13 @@
 #include "hardware/bt_gatt_types.h"
 #include "has_types.h"
 #include "mock_csis_client.h"
+#include "osi/include/properties.h"
+#include "stack/gatt/gatt_int.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_status.h"
 #include "test/common/mock_functions.h"
-#include "types/bt_transport.h"
 
-bool gatt_profile_get_eatt_support(const RawAddress& addr) { return true; }
-void osi_property_set_bool(const char* key, bool value);
+bool gatt_profile_get_eatt_support(const RawAddress& /*addr*/) { return true; }
 
 namespace bluetooth {
 namespace has {
@@ -66,21 +69,18 @@ using ::bluetooth::le_audio::has::HasPreset;
 
 using ::testing::_;
 using ::testing::AnyNumber;
+using ::testing::AtLeast;
 using ::testing::DoAll;
 using ::testing::DoDefault;
 using ::testing::Invoke;
 using ::testing::Mock;
+using ::testing::NiceMock;
 using ::testing::NotNull;
 using ::testing::Return;
 using ::testing::SaveArg;
 using ::testing::Sequence;
 using ::testing::SetArgPointee;
 using ::testing::WithArg;
-
-// Disables most likely false-positives from base::SplitString()
-// extern "C" const char* __asan_default_options() {
-//   return "detect_container_overflow=0";
-// }
 
 RawAddress GetTestAddress(int index) {
   EXPECT_LT(index, UINT8_MAX);
@@ -104,8 +104,10 @@ public:
               (override));
   MOCK_METHOD((void), OnDeviceAvailable, (const RawAddress& address, uint8_t features), (override));
   MOCK_METHOD((void), OnFeaturesUpdate, (const RawAddress& address, uint8_t features), (override));
-  MOCK_METHOD((void), OnActivePresetSelected,
-              ((std::variant<RawAddress, int> addr_or_group_id), uint8_t preset_index), (override));
+  MOCK_METHOD((void), OnActivePresetSelected, (const RawAddress& address, uint8_t preset_index),
+              (override));
+  MOCK_METHOD((void), OnActivePresetSelectedForGroup, (int group_id, uint8_t preset_index),
+              (override));
   MOCK_METHOD((void), OnActivePresetSelectError,
               ((std::variant<RawAddress, int> addr_or_group_id), ErrorCode result), (override));
   MOCK_METHOD((void), OnPresetInfo,
@@ -289,8 +291,8 @@ protected:
             WriteCharacteristic(conn_id, HasDbBuilder::kPresetsCtpValHdl, _, GATT_WRITE, _, _))
             .WillByDefault(Invoke([this, address](uint16_t conn_id, uint16_t handle,
                                                   std::vector<uint8_t> value,
-                                                  tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb,
-                                                  void* cb_data) {
+                                                  tGATT_WRITE_TYPE /*write_type*/,
+                                                  GATT_WRITE_OP_CB cb, void* cb_data) {
               auto pp = value.data();
               auto len = value.size();
               uint8_t op, index, num_of_indices;
@@ -619,21 +621,21 @@ protected:
   }
 
   void SetUp(void) override {
+    __android_log_set_minimum_priority(ANDROID_LOG_VERBOSE);
     reset_mock_function_count_map();
     bluetooth::manager::SetMockBtmInterface(&btm_interface);
     bluetooth::storage::SetMockBtifStorageInterface(&btif_storage_interface_);
     gatt::SetMockBtaGattInterface(&gatt_interface);
     gatt::SetMockBtaGattQueue(&gatt_queue);
-    callbacks.reset(new MockHasCallbacks());
 
     encryption_result = true;
 
-    ON_CALL(btm_interface, IsLinkKeyKnown(_, _)).WillByDefault(DoAll(Return(true)));
+    ON_CALL(btm_interface, IsDeviceBonded(_, _)).WillByDefault(DoAll(Return(true)));
 
     ON_CALL(btm_interface, SetEncryption(_, _, _, _, _))
-            .WillByDefault(Invoke([this](const RawAddress& bd_addr, tBT_TRANSPORT transport,
-                                         tBTM_SEC_CALLBACK* p_callback, void* p_ref_data,
-                                         tBTM_BLE_SEC_ACT sec_act) -> tBTM_STATUS {
+            .WillByDefault(Invoke([this](const RawAddress& bd_addr, tBT_TRANSPORT /*transport*/,
+                                         tBTM_SEC_CALLBACK* /*p_callback*/, void* /*p_ref_data*/,
+                                         tBTM_BLE_SEC_ACT /*sec_act*/) -> tBTM_STATUS {
               InjectEncryptionEvent(bd_addr);
               return tBTM_STATUS::BTM_SUCCESS;
             }));
@@ -692,7 +694,7 @@ protected:
     /* default action for WriteDescriptor function call */
     ON_CALL(gatt_queue, WriteDescriptor(_, _, _, _, _, _))
             .WillByDefault(Invoke([](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                     tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb,
+                                     tGATT_WRITE_TYPE /*write_type*/, GATT_WRITE_OP_CB cb,
                                      void* cb_data) -> void {
               if (cb) {
                 cb(conn_id, GATT_SUCCESS, handle, value.size(), value.data(), cb_data);
@@ -701,8 +703,8 @@ protected:
 
     /* by default connect only direct connection requests */
     ON_CALL(gatt_interface, Open(_, _, _, _))
-            .WillByDefault(Invoke([&](tGATT_IF client_if, const RawAddress& remote_bda,
-                                      tBTM_BLE_CONN_TYPE connection_type, bool opportunistic) {
+            .WillByDefault(Invoke([&](tGATT_IF /*client_if*/, const RawAddress& remote_bda,
+                                      tBTM_BLE_CONN_TYPE connection_type, bool /*opportunistic*/) {
               if (connection_type == BTM_BLE_DIRECT_CONNECTION) {
                 InjectConnectedEvent(remote_bda, GetTestConnId(remote_bda));
               }
@@ -719,7 +721,6 @@ protected:
     gatt::SetMockBtaGattInterface(nullptr);
     bluetooth::storage::SetMockBtifStorageInterface(nullptr);
     bluetooth::manager::SetMockBtmInterface(nullptr);
-    callbacks.reset();
 
     current_peer_active_preset_idx_.clear();
     current_peer_features_val_.clear();
@@ -727,9 +728,9 @@ protected:
 
   void TestAppRegister(void) {
     BtaAppRegisterCallback app_register_callback;
-    EXPECT_CALL(gatt_interface, AppRegister(_, _, _))
-            .WillOnce(DoAll(SaveArg<0>(&gatt_callback), SaveArg<1>(&app_register_callback)));
-    HasClient::Initialize(callbacks.get(), base::DoNothing());
+    EXPECT_CALL(gatt_interface, AppRegister(_, _, _, _))
+            .WillOnce(DoAll(SaveArg<1>(&gatt_callback), SaveArg<2>(&app_register_callback)));
+    HasClient::Initialize(&callbacks, base::DoNothing());
     ASSERT_TRUE(gatt_callback);
     ASSERT_TRUE(app_register_callback);
     app_register_callback.Run(gatt_if, GATT_SUCCESS);
@@ -751,7 +752,7 @@ protected:
     EXPECT_CALL(gatt_interface, Open(gatt_if, address, BTM_BLE_DIRECT_CONNECTION, _));
     HasClient::Get()->Connect(address);
 
-    Mock::VerifyAndClearExpectations(&*callbacks);
+    Mock::VerifyAndClearExpectations(&callbacks);
     Mock::VerifyAndClearExpectations(&gatt_queue);
     Mock::VerifyAndClearExpectations(&gatt_interface);
     Mock::VerifyAndClearExpectations(&btm_interface);
@@ -856,7 +857,7 @@ protected:
     ON_CALL(btm_interface, BTM_IsEncrypted(address, _))
             .WillByDefault(DoAll(Return(encryption_result)));
 
-    ON_CALL(btm_interface, IsLinkKeyKnown(address, _)).WillByDefault(DoAll(Return(true)));
+    ON_CALL(btm_interface, IsDeviceBonded(address, _)).WillByDefault(DoAll(Return(true)));
   }
 
   void InjectNotifyReadPresetResponse(uint16_t conn_id, RawAddress const& address, uint16_t handle,
@@ -1107,12 +1108,12 @@ protected:
     set_sample_database(address, builder, features, std::nullopt);
   }
 
-  std::unique_ptr<MockHasCallbacks> callbacks;
-  bluetooth::manager::MockBtmInterface btm_interface;
-  bluetooth::storage::MockBtifStorageInterface btif_storage_interface_;
-  gatt::MockBtaGattInterface gatt_interface;
-  gatt::MockBtaGattQueue gatt_queue;
-  MockCsisClient mock_csis_client_module_;
+  NiceMock<MockHasCallbacks> callbacks;
+  NiceMock<bluetooth::manager::MockBtmInterface> btm_interface;
+  NiceMock<bluetooth::storage::MockBtifStorageInterface> btif_storage_interface_;
+  NiceMock<gatt::MockBtaGattInterface> gatt_interface;
+  NiceMock<gatt::MockBtaGattQueue> gatt_queue;
+  NiceMock<MockCsisClient> mock_csis_client_module_;
   tBTA_GATTC_CBACK* gatt_callback;
   const uint8_t gatt_if = 0xfe;
   std::map<uint8_t, RawAddress> connected_devices;
@@ -1122,6 +1123,8 @@ protected:
 
 class HasClientTest : public HasClientTestBase {
   void SetUp(void) override {
+    com::android::bluetooth::flags::provider_->reset_flags();
+    com::android::bluetooth::flags::provider_->synchronize_preset_can_timeout(true);
     HasClientTestBase::SetUp();
     TestAppRegister();
   }
@@ -1134,21 +1137,21 @@ class HasClientTest : public HasClientTestBase {
 TEST_F(HasClientTestBase, test_get_uninitialized) { ASSERT_DEATH(HasClient::Get(), ""); }
 
 TEST_F(HasClientTestBase, test_initialize) {
-  HasClient::Initialize(callbacks.get(), base::DoNothing());
+  HasClient::Initialize(&callbacks, base::DoNothing());
   ASSERT_TRUE(HasClient::IsHasClientRunning());
   HasClient::CleanUp();
 }
 
 TEST_F(HasClientTestBase, test_initialize_twice) {
-  HasClient::Initialize(callbacks.get(), base::DoNothing());
+  HasClient::Initialize(&callbacks, base::DoNothing());
   HasClient* has_p = HasClient::Get();
-  HasClient::Initialize(callbacks.get(), base::DoNothing());
+  HasClient::Initialize(&callbacks, base::DoNothing());
   ASSERT_EQ(has_p, HasClient::Get());
   HasClient::CleanUp();
 }
 
 TEST_F(HasClientTestBase, test_cleanup_initialized) {
-  HasClient::Initialize(callbacks.get(), base::DoNothing());
+  HasClient::Initialize(&callbacks, base::DoNothing());
   HasClient::CleanUp();
   ASSERT_FALSE(HasClient::IsHasClientRunning());
 }
@@ -1180,10 +1183,10 @@ TEST_F(HasClientTest, test_connect_after_remove) {
   TestDisconnect(test_address, GATT_INVALID_CONN_ID);
   Mock::VerifyAndClearExpectations(&gatt_interface);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
 
   // Device has no Link Key
-  ON_CALL(btm_interface, IsLinkKeyKnown(test_address, _)).WillByDefault(DoAll(Return(true)));
+  ON_CALL(btm_interface, IsDeviceBonded(test_address, _)).WillByDefault(DoAll(Return(true)));
   HasClient::Get()->Connect(test_address);
   Mock::VerifyAndClearExpectations(&callbacks);
 }
@@ -1204,9 +1207,9 @@ TEST_F(HasClientTest, test_has_connected) {
   SetSampleDatabaseHasNoPresetChange(test_address,
                                      bluetooth::has::kFeatureBitHearingAidTypeBinaural);
 
-  EXPECT_CALL(*callbacks,
+  EXPECT_CALL(callbacks,
               OnDeviceAvailable(test_address, bluetooth::has::kFeatureBitHearingAidTypeBinaural));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
   TestConnect(test_address);
 }
 
@@ -1216,10 +1219,11 @@ TEST_F(HasClientTest, test_disconnect_connected) {
   SetSampleDatabaseHasNoPresetChange(test_address,
                                      bluetooth::has::kFeatureBitHearingAidTypeBinaural);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
   TestConnect(test_address);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(1);
+  EXPECT_CALL(gatt_queue, Clean(1)).Times(AtLeast(1));
   TestDisconnect(test_address, 1);
 }
 
@@ -1227,7 +1231,7 @@ TEST_F(HasClientTest, test_disconnected_while_autoconnect) {
   const RawAddress test_address = GetTestAddress(1);
   TestAddFromStorage(test_address, bluetooth::has::kFeatureBitHearingAidTypeBinaural, true);
   /* autoconnect - don't indicate disconnection */
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
   /* Verify that the device still can connect in te background */
   InjectDisconnectedEvent(1, GATT_CONN_TERMINATE_PEER_USER, true);
 }
@@ -1236,8 +1240,8 @@ TEST_F(HasClientTest, test_encryption_failed) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseHasNoPresetChange(test_address,
                                      bluetooth::has::kFeatureBitHearingAidTypeBinaural);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(1);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
   SetEncryptionResult(test_address, false);
   TestConnect(test_address);
 }
@@ -1246,8 +1250,8 @@ TEST_F(HasClientTest, test_service_discovery_complete_before_encryption) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseHasPresetsNtf(test_address, bluetooth::has::kFeatureBitHearingAidTypeBinaural);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
 
   SetEncryptionResult(test_address, false);
   ON_CALL(btm_interface, SetEncryption(_, _, _, _, _))
@@ -1257,21 +1261,21 @@ TEST_F(HasClientTest, test_service_discovery_complete_before_encryption) {
   auto test_conn_id = GetTestConnId(test_address);
   InjectSearchCompleteEvent(test_conn_id);
 
-  Mock::VerifyAndClearExpectations(callbacks.get());
+  Mock::VerifyAndClearExpectations(&callbacks);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
 
   SetEncryptionResult(test_address, true);
   InjectEncryptionEvent(test_address);
-  Mock::VerifyAndClearExpectations(callbacks.get());
+  Mock::VerifyAndClearExpectations(&callbacks);
 }
 
 TEST_F(HasClientTest, test_disconnect_when_link_key_is_gone) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseHasPresetsNtf(test_address, bluetooth::has::kFeatureBitHearingAidTypeBinaural);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
 
   ON_CALL(btm_interface, BTM_IsEncrypted(test_address, _)).WillByDefault(DoAll(Return(false)));
   ON_CALL(btm_interface, SetEncryption(test_address, _, _, _, _))
@@ -1281,19 +1285,19 @@ TEST_F(HasClientTest, test_disconnect_when_link_key_is_gone) {
   EXPECT_CALL(gatt_interface, Close(test_conn_id)).Times(1);
   InjectConnectedEvent(test_address, GetTestConnId(test_address));
 
-  Mock::VerifyAndClearExpectations(callbacks.get());
+  Mock::VerifyAndClearExpectations(&callbacks);
 }
 
 TEST_F(HasClientTest, test_reconnect_after_encryption_failed) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseHasNoPresetChange(test_address,
                                      bluetooth::has::kFeatureBitHearingAidTypeBinaural);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(1);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
   SetEncryptionResult(test_address, false);
   TestConnect(test_address);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
   SetEncryptionResult(test_address, true);
   InjectConnectedEvent(test_address, GetTestConnId(test_address));
 }
@@ -1306,7 +1310,7 @@ TEST_F(HasClientTest, test_reconnect_after_encryption_failed_from_storage) {
   SetEncryptionResult(test_address, false);
   TestAddFromStorage(test_address, 0, true);
   /* autoconnect - don't indicate disconnection */
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address)).Times(0);
   Mock::VerifyAndClearExpectations(&btm_interface);
 
   /* Fake no persistent storage data */
@@ -1314,7 +1318,7 @@ TEST_F(HasClientTest, test_reconnect_after_encryption_failed_from_storage) {
     return false;
   });
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
   SetEncryptionResult(test_address, true);
   InjectConnectedEvent(test_address, GetTestConnId(test_address));
 }
@@ -1351,19 +1355,19 @@ TEST_F(HasClientTest, test_load_from_storage_and_connect) {
                  + 1    // active preset
                  + 1);  // features
 
-  EXPECT_CALL(*callbacks,
-              OnDeviceAvailable(test_address, (kFeatureBitWritablePresets |
-                                               kFeatureBitPresetSynchronizationSupported |
-                                               kFeatureBitHearingAidTypeBanded)));
+  EXPECT_CALL(callbacks,
+              OnDeviceAvailable(test_address, kFeatureBitWritablePresets |
+                                                      kFeatureBitPresetSynchronizationSupported |
+                                                      kFeatureBitHearingAidTypeBanded));
 
   std::vector<PresetInfo> loaded_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .WillOnce(SaveArg<2>(&loaded_preset_details));
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address), 55));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address, 55));
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
 
   /* Expect no read or write operations when loading from storage */
   EXPECT_CALL(gatt_queue, ReadCharacteristic(1, _, _, _)).Times(0);
@@ -1416,14 +1420,14 @@ TEST_F(HasClientTest, test_load_from_storage) {
 
   EXPECT_CALL(gatt_interface, RegisterForNotifications(gatt_if, _, _)).Times(0);  // features
 
-  EXPECT_CALL(*callbacks,
-              OnDeviceAvailable(test_address, (kFeatureBitWritablePresets |
-                                               kFeatureBitPresetSynchronizationSupported |
-                                               kFeatureBitHearingAidTypeBanded)));
+  EXPECT_CALL(callbacks,
+              OnDeviceAvailable(test_address, kFeatureBitWritablePresets |
+                                                      kFeatureBitPresetSynchronizationSupported |
+                                                      kFeatureBitHearingAidTypeBanded));
 
   std::vector<PresetInfo> loaded_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(0);
 
   /* Expect no read or write operations when loading from storage */
@@ -1490,11 +1494,11 @@ TEST_F(HasClientTest, test_discovery_basic_has_no_opt_ntf) {
   uint8_t active_preset_index;
   uint8_t has_features;
 
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
           .WillOnce(DoAll(SaveArg<0>(&addr_or_group), SaveArg<2>(&preset_details)));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _))
           .WillOnce(DoAll(SaveArg<0>(&addr_or_group), SaveArg<1>(&active_preset_index)));
   TestConnect(test_address);
 
@@ -1506,7 +1510,7 @@ TEST_F(HasClientTest, test_discovery_basic_has_no_opt_ntf) {
 
   /* Verify presets */
   uint16_t conn_id = GetTestConnId(test_address);
-  ASSERT_NE(preset_details.size(), 0u);
+  ASSERT_NE(0u, preset_details.size());
   ASSERT_EQ(current_peer_presets_.at(conn_id).size(), preset_details.size());
 
   for (auto const& preset : current_peer_presets_.at(conn_id)) {
@@ -1532,10 +1536,10 @@ TEST_F(HasClientTest, test_discovery_has_not_found) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseNoHas(test_address);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).Times(0);
-  EXPECT_CALL(*callbacks, OnFeaturesUpdate(test_address, _)).Times(0);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).Times(0);
+  EXPECT_CALL(callbacks, OnFeaturesUpdate(test_address, _)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
 
   TestConnect(test_address);
 }
@@ -1544,10 +1548,10 @@ TEST_F(HasClientTest, test_discovery_has_broken_no_active_preset) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseHasBrokenNoActivePreset(test_address);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).Times(0);
-  EXPECT_CALL(*callbacks, OnFeaturesUpdate(test_address, _)).Times(0);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).Times(0);
+  EXPECT_CALL(callbacks, OnFeaturesUpdate(test_address, _)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
 
   TestConnect(test_address);
 }
@@ -1556,10 +1560,45 @@ TEST_F(HasClientTest, test_discovery_has_broken_no_active_preset_ntf) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseHasBrokenNoActivePresetNtf(test_address);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).Times(0);
-  EXPECT_CALL(*callbacks, OnFeaturesUpdate(test_address, _)).Times(0);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(0);
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).Times(0);
+  EXPECT_CALL(callbacks, OnFeaturesUpdate(test_address, _)).Times(0);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::DISCONNECTED, test_address));
+
+  TestConnect(test_address);
+}
+
+TEST_F(HasClientTest, test_cp_not_usable_read_all_presets) {
+  osi_property_set_bool("persist.bluetooth.has.always_use_preset_cache", false);
+
+  const RawAddress test_address = GetTestAddress(1);
+  std::set<HasPreset, HasPreset::ComparatorDesc> has_presets = {{
+          HasPreset(1, HasPreset::kPropertyAvailable, "Universal"),
+          HasPreset(2, HasPreset::kPropertyAvailable | HasPreset::kPropertyWritable, "Preset2"),
+  }};
+
+  SetSampleDatabaseHasPresetsNtf(test_address,
+                                 bluetooth::has::kFeatureBitHearingAidTypeBanded |
+                                         bluetooth::has::kFeatureBitWritablePresets |
+                                         bluetooth::has::kFeatureBitDynamicPresets,
+                                 has_presets);
+
+  ON_CALL(gatt_queue, ReadCharacteristic(_, HasDbBuilder::kActivePresetIndexValHdl, _, _))
+          .WillByDefault(Invoke([&](uint16_t conn_id, uint16_t handle, GATT_READ_OP_CB cb,
+                                    void* cb_data) -> void {
+            std::vector<uint8_t> value;
+
+            tGATT_STATUS status = GATT_ERROR;
+            if (cb) {
+              cb(conn_id, status, handle, value.size(), value.data(), cb_data);
+            }
+          }));
+
+  EXPECT_CALL(callbacks,
+              OnDeviceAvailable(test_address, bluetooth::has::kFeatureBitHearingAidTypeBanded |
+                                                      bluetooth::has::kFeatureBitWritablePresets |
+                                                      bluetooth::has::kFeatureBitDynamicPresets));
+  EXPECT_CALL(gatt_queue, Clean(1)).Times(AtLeast(1));
 
   TestConnect(test_address);
 }
@@ -1572,8 +1611,8 @@ TEST_F(HasClientTest, test_discovery_has_features_ntf) {
   SetSampleDatabaseHasOnlyFeaturesNtf(test_address,
                                       bluetooth::has::kFeatureBitHearingAidTypeBanded);
 
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
 
   /* Verify subscription to features */
   EXPECT_CALL(gatt_interface, RegisterForNotifications(gatt_if, _, _)).Times(AnyNumber());
@@ -1592,7 +1631,7 @@ TEST_F(HasClientTest, test_discovery_has_features_ntf) {
   uint8_t new_features;
 
   /* Verify peer features change notification */
-  EXPECT_CALL(*callbacks, OnFeaturesUpdate(test_address, _)).WillOnce(SaveArg<1>(&new_features));
+  EXPECT_CALL(callbacks, OnFeaturesUpdate(test_address, _)).WillOnce(SaveArg<1>(&new_features));
   InjectNotificationEvent(test_address, test_conn_id, HasDbBuilder::kFeaturesValHdl,
                           std::vector<uint8_t>({0x00}));
   ASSERT_NE(has_features, new_features);
@@ -1606,8 +1645,8 @@ TEST_F(HasClientTest, test_discovery_has_features_no_ntf) {
   SetSampleDatabaseHasOnlyFeaturesNoNtf(test_address,
                                         bluetooth::has::kFeatureBitHearingAidTypeBanded);
 
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
 
   /* Verify no subscription to features */
   EXPECT_CALL(gatt_interface, RegisterForNotifications(gatt_if, _, _)).Times(AnyNumber());
@@ -1635,11 +1674,11 @@ TEST_F(HasClientTest, test_discovery_has_multiple_presets_ntf) {
   uint8_t active_preset_index;
   uint8_t has_features;
 
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).WillOnce(SaveArg<1>(&has_features));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
           .WillOnce(DoAll(SaveArg<0>(&addr_or_group), SaveArg<2>(&preset_details)));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _))
           .WillOnce(DoAll(SaveArg<0>(&addr_or_group), SaveArg<1>(&active_preset_index)));
 
   /* Verify subscription to control point */
@@ -1664,14 +1703,14 @@ TEST_F(HasClientTest, test_active_preset_change) {
   SetSampleDatabaseHasNoOptionalNtf(test_address);
 
   uint8_t active_preset_index;
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _));
-  EXPECT_CALL(*callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _));
+  EXPECT_CALL(callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
   TestConnect(test_address);
 
   uint8_t new_active_preset;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address), _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address, _))
           .WillOnce(SaveArg<1>(&new_active_preset));
   InjectNotificationEvent(test_address, test_conn_id, HasDbBuilder::kActivePresetIndexValHdl,
                           std::vector<uint8_t>({0x00}));
@@ -1692,13 +1731,13 @@ TEST_F(HasClientTest, test_duplicate_presets) {
             HasPreset(5, HasPreset::kPropertyAvailable | HasPreset::kPropertyWritable,
                       "YourWritablePreset5")}});
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
           .WillOnce(SaveArg<2>(&preset_details));
   TestConnect(test_address);
 
   /* Verify presets - expect 1, no duplicates */
-  ASSERT_EQ(preset_details.size(), 1u);
+  ASSERT_EQ(1u, preset_details.size());
   auto preset = std::find_if(preset_details.begin(), preset_details.end(),
                              [](auto const& preset_info) { return preset_info.preset_index == 5; });
   ASSERT_TRUE(preset != preset_details.end());
@@ -1712,8 +1751,8 @@ TEST_F(HasClientTest, test_preset_set_name_invalid_index) {
   SetSampleDatabaseHasPresetsNtf(test_address);
   TestConnect(test_address);
 
-  EXPECT_CALL(*callbacks, OnSetPresetNameError(std::variant<RawAddress, int>(test_address), 0x40,
-                                               ErrorCode::INVALID_PRESET_INDEX))
+  EXPECT_CALL(callbacks, OnSetPresetNameError(std::variant<RawAddress, int>(test_address), 0x40,
+                                              ErrorCode::INVALID_PRESET_INDEX))
           .Times(1);
   EXPECT_CALL(gatt_queue,
               WriteCharacteristic(1, HasDbBuilder::kPresetsCtpValHdl, _, GATT_WRITE, _, _))
@@ -1735,7 +1774,7 @@ TEST_F(HasClientTest, test_preset_set_name_non_writable) {
           }});
   TestConnect(test_address);
 
-  EXPECT_CALL(*callbacks, OnSetPresetNameError(_, _, ErrorCode::SET_NAME_NOT_ALLOWED)).Times(1);
+  EXPECT_CALL(callbacks, OnSetPresetNameError(_, _, ErrorCode::SET_NAME_NOT_ALLOWED)).Times(1);
   EXPECT_CALL(gatt_queue,
               WriteCharacteristic(1, HasDbBuilder::kPresetsCtpValHdl, _, GATT_WRITE, _, _))
           .Times(0);
@@ -1755,7 +1794,7 @@ TEST_F(HasClientTest, test_preset_set_name_to_long) {
                       "YourWritablePreset")}});
   TestConnect(test_address);
 
-  EXPECT_CALL(*callbacks, OnSetPresetNameError(_, _, ErrorCode::INVALID_PRESET_NAME_LENGTH))
+  EXPECT_CALL(callbacks, OnSetPresetNameError(_, _, ErrorCode::INVALID_PRESET_NAME_LENGTH))
           .Times(1);
   EXPECT_CALL(gatt_queue, WriteCharacteristic(test_conn_id, HasDbBuilder::kPresetsCtpValHdl, _,
                                               GATT_WRITE, _, _))
@@ -1776,13 +1815,13 @@ TEST_F(HasClientTest, test_preset_set_name) {
   TestConnect(test_address);
 
   std::vector<uint8_t> value;
-  EXPECT_CALL(*callbacks, OnSetPresetNameError(_, _, _)).Times(0);
+  EXPECT_CALL(callbacks, OnSetPresetNameError(_, _, _)).Times(0);
   EXPECT_CALL(gatt_queue, WriteCharacteristic(test_conn_id, HasDbBuilder::kPresetsCtpValHdl, _,
                                               GATT_WRITE, _, _));
 
   std::vector<PresetInfo> updated_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::PRESET_INFO_UPDATE, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::PRESET_INFO_UPDATE, _))
           .WillOnce(SaveArg<2>(&updated_preset_details));
   HasClient::Get()->SetPresetName(test_address, 5, "new preset name");
 
@@ -1815,14 +1854,12 @@ TEST_F(HasClientTest, test_preset_group_set_name) {
           .WillByDefault(Return(not_synced_group));
 
   std::vector<PresetInfo> preset_details;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), 55))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), 55))
-          .Times(0);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, 55)).Times(0);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, 55)).Times(0);
 
   /* This should be a group callback */
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(not_synced_group),
-                                       PresetInfoReason::PRESET_INFO_UPDATE, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(not_synced_group),
+                                      PresetInfoReason::PRESET_INFO_UPDATE, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
 
@@ -1835,7 +1872,7 @@ TEST_F(HasClientTest, test_preset_group_set_name) {
           .Times(1);
 
   HasClient::Get()->SetPresetName(not_synced_group, 55, "new preset name");
-  ASSERT_EQ(preset_details.size(), 1u);
+  ASSERT_EQ(1u, preset_details.size());
   ASSERT_EQ(preset_details[0].preset_name, "new preset name");
   ASSERT_EQ(preset_details[0].preset_index, 55);
 }
@@ -1853,9 +1890,9 @@ TEST_F(HasClientTest, test_multiple_presets_get_name) {
 
   std::vector<PresetInfo> preset_details;
 
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(_, PresetInfoReason::ALL_PRESET_INFO, _))
           .WillOnce(SaveArg<2>(&preset_details));
   TestConnect(test_address);
 
@@ -1863,13 +1900,13 @@ TEST_F(HasClientTest, test_multiple_presets_get_name) {
   for (auto const& preset : preset_details) {
     std::vector<PresetInfo> new_preset_details;
 
-    EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                         PresetInfoReason::PRESET_INFO_REQUEST_RESPONSE, _))
+    EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                        PresetInfoReason::PRESET_INFO_REQUEST_RESPONSE, _))
             .Times(1)
             .WillOnce(SaveArg<2>(&new_preset_details));
     HasClient::Get()->GetPresetInfo(test_address, preset.preset_index);
 
-    Mock::VerifyAndClearExpectations(&*callbacks);
+    Mock::VerifyAndClearExpectations(&callbacks);
     ASSERT_EQ(1u, new_preset_details.size());
     ASSERT_EQ(preset.preset_index, new_preset_details[0].preset_index);
     ASSERT_EQ(preset.preset_name, new_preset_details[0].preset_name);
@@ -1883,12 +1920,12 @@ TEST_F(HasClientTest, test_presets_get_name_invalid_index) {
   SetSampleDatabaseHasPresetsNtf(test_address);
   TestConnect(test_address);
 
-  EXPECT_CALL(*callbacks, OnPresetInfoError(std::variant<RawAddress, int>(test_address), 128,
-                                            ErrorCode::INVALID_PRESET_INDEX));
+  EXPECT_CALL(callbacks, OnPresetInfoError(std::variant<RawAddress, int>(test_address), 128,
+                                           ErrorCode::INVALID_PRESET_INDEX));
   HasClient::Get()->GetPresetInfo(test_address, 128);
 
-  EXPECT_CALL(*callbacks, OnPresetInfoError(std::variant<RawAddress, int>(test_address), 0,
-                                            ErrorCode::INVALID_PRESET_INDEX));
+  EXPECT_CALL(callbacks, OnPresetInfoError(std::variant<RawAddress, int>(test_address), 0,
+                                           ErrorCode::INVALID_PRESET_INDEX));
   HasClient::Get()->GetPresetInfo(test_address, 0);
 }
 
@@ -1908,12 +1945,12 @@ TEST_F(HasClientTest, test_presets_changed_generic_update_no_add_or_delete) {
                                          bluetooth::has::kFeatureBitWritablePresets,
                                  presets);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
   TestConnect(test_address);
 
   std::vector<PresetInfo> preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::PRESET_INFO_UPDATE, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::PRESET_INFO_UPDATE, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
 
@@ -1951,24 +1988,24 @@ TEST_F(HasClientTest, test_presets_changed_generic_update_add_and_delete) {
                                  presets);
 
   std::vector<PresetInfo> preset_details;
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
   TestConnect(test_address);
 
   /* Expect more OnPresetInfo call */
   std::vector<PresetInfo> updated_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::PRESET_INFO_UPDATE, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::PRESET_INFO_UPDATE, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&updated_preset_details));
 
   /* Expect more OnPresetInfo call */
   std::vector<PresetInfo> deleted_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::PRESET_DELETED, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::PRESET_DELETED, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&deleted_preset_details));
 
@@ -2027,17 +2064,17 @@ TEST_F(HasClientTest, test_presets_changed_deleted) {
                                  presets);
 
   std::vector<PresetInfo> preset_details;
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
   TestConnect(test_address);
 
   /* Expect second OnPresetInfo call */
   std::vector<PresetInfo> deleted_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::PRESET_DELETED, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::PRESET_DELETED, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&deleted_preset_details));
 
@@ -2070,17 +2107,17 @@ TEST_F(HasClientTest, test_presets_changed_available) {
                                  presets);
 
   std::vector<PresetInfo> preset_details;
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
   TestConnect(test_address);
 
   /* Expect second OnPresetInfo call */
   std::vector<PresetInfo> changed_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::PRESET_AVAILABILITY_CHANGED, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::PRESET_AVAILABILITY_CHANGED, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&changed_preset_details));
 
@@ -2115,17 +2152,17 @@ TEST_F(HasClientTest, test_presets_changed_unavailable) {
                                  presets);
 
   std::vector<PresetInfo> preset_details;
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
   TestConnect(test_address);
 
   /* Expect second OnPresetInfo call */
   std::vector<PresetInfo> changed_preset_details;
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::PRESET_AVAILABILITY_CHANGED, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::PRESET_AVAILABILITY_CHANGED, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&changed_preset_details));
 
@@ -2152,23 +2189,23 @@ TEST_F(HasClientTest, test_select_preset_valid) {
   uint8_t active_preset_index = 0;
   std::vector<PresetInfo> preset_details;
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
   TestConnect(test_address);
 
-  ASSERT_TRUE(preset_details.size() > 1);
+  ASSERT_GT(preset_details.size(), 1u);
   ASSERT_EQ(preset_details.front().preset_index, active_preset_index);
 
   uint8_t new_active_preset_index = 0;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _))
           .WillOnce(SaveArg<1>(&new_active_preset_index));
 
   HasClient::Get()->SelectActivePreset(test_address, preset_details.back().preset_index);
-  Mock::VerifyAndClearExpectations(&*callbacks);
+  Mock::VerifyAndClearExpectations(&callbacks);
 
   ASSERT_NE(active_preset_index, new_active_preset_index);
   ASSERT_EQ(preset_details.back().preset_index, new_active_preset_index);
@@ -2189,8 +2226,8 @@ TEST_F(HasClientTest, test_select_group_preset_invalid_group) {
   ON_CALL(mock_csis_client_module_, GetDeviceList(unlucky_group))
           .WillByDefault(Return(std::vector<RawAddress>()));
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(std::variant<RawAddress, int>(unlucky_group),
-                                                    ErrorCode::OPERATION_NOT_POSSIBLE))
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(std::variant<RawAddress, int>(unlucky_group),
+                                                   ErrorCode::OPERATION_NOT_POSSIBLE))
           .Times(1);
 
   HasClient::Get()->SelectActivePreset(unlucky_group, 6);
@@ -2206,7 +2243,6 @@ TEST_F(HasClientTest, test_select_preset_not_available) {
    * 5. Preset b is not selected, operation aborts, event with error code is received
    */
   const RawAddress test_address = GetTestAddress(1);
-  uint16_t test_conn_id = GetTestConnId(test_address);
 
   std::set<HasPreset, HasPreset::ComparatorDesc> presets = {{
           HasPreset(1, HasPreset::kPropertyAvailable, "Universal"),
@@ -2222,21 +2258,21 @@ TEST_F(HasClientTest, test_select_preset_not_available) {
   uint8_t active_preset_index = 0;
   std::vector<PresetInfo> preset_details;
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
   TestConnect(test_address);
 
-  ASSERT_TRUE(preset_details.size() > 1);
+  ASSERT_GT(preset_details.size(), 1u);
   ASSERT_EQ(preset_details.front().preset_index, active_preset_index);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(std::variant<RawAddress, int>(test_address),
-                                                    ErrorCode::OPERATION_NOT_POSSIBLE))
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(std::variant<RawAddress, int>(test_address),
+                                                   ErrorCode::OPERATION_NOT_POSSIBLE))
           .Times(1);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).Times(0);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).Times(0);
 
   HasClient::Get()->SelectActivePreset(test_address, preset_details[1].preset_index);
 }
@@ -2276,22 +2312,22 @@ TEST_F(HasClientTest, test_select_group_preset_not_available) {
   std::vector<PresetInfo> preset_details1;
   std::vector<PresetInfo> preset_details2;
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address1));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address1),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address1));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address1),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details1));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, _))
           .WillOnce(SaveArg<1>(&active_preset_index1));
 
   TestConnect(test_address1);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address2));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address2),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address2));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address2),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details2));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, _))
           .WillOnce(SaveArg<1>(&active_preset_index2));
 
   TestConnect(test_address2);
@@ -2306,13 +2342,13 @@ TEST_F(HasClientTest, test_select_group_preset_not_available) {
   ON_CALL(mock_csis_client_module_, GetDeviceList(group_id))
           .WillByDefault(Return(std::vector<RawAddress>({{test_address1, test_address2}})));
 
-  ASSERT_TRUE(preset_details1.size() > 1);
-  ASSERT_TRUE(preset_details2.size() > 1);
+  ASSERT_GT(preset_details1.size(), 1u);
+  ASSERT_GT(preset_details2.size(), 1u);
   ASSERT_EQ(preset_details1.front().preset_index, active_preset_index1);
   ASSERT_EQ(preset_details2.front().preset_index, active_preset_index2);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(_, ErrorCode::OPERATION_NOT_POSSIBLE)).Times(1);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).Times(0);
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(_, ErrorCode::OPERATION_NOT_POSSIBLE)).Times(1);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).Times(0);
 
   HasClient::Get()->SelectActivePreset(group_id, preset_details1[1].preset_index);
 }
@@ -2362,22 +2398,22 @@ TEST_F(HasClientTest, test_select_group_preset_not_available_binaural) {
   std::vector<PresetInfo> preset_details1;
   std::vector<PresetInfo> preset_details2;
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address1));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address1),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address1));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address1),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details1));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, _))
           .WillOnce(SaveArg<1>(&active_preset_index1));
 
   TestConnect(test_address1);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address2));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address2),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address2));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address2),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details2));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, _))
           .WillOnce(SaveArg<1>(&active_preset_index2));
 
   TestConnect(test_address2);
@@ -2392,13 +2428,13 @@ TEST_F(HasClientTest, test_select_group_preset_not_available_binaural) {
   ON_CALL(mock_csis_client_module_, GetDeviceList(group_id))
           .WillByDefault(Return(std::vector<RawAddress>({{test_address1, test_address2}})));
 
-  ASSERT_TRUE(preset_details1.size() > 1);
-  ASSERT_TRUE(preset_details2.size() > 1);
+  ASSERT_GT(preset_details1.size(), 1u);
+  ASSERT_GT(preset_details2.size(), 1u);
   ASSERT_EQ(preset_details1.front().preset_index, active_preset_index1);
   ASSERT_EQ(preset_details2.front().preset_index, active_preset_index2);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(_, ErrorCode::OPERATION_NOT_POSSIBLE)).Times(1);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).Times(0);
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(_, ErrorCode::OPERATION_NOT_POSSIBLE)).Times(1);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).Times(0);
 
   HasClient::Get()->SelectActivePreset(group_id, preset_details1[1].preset_index);
 }
@@ -2450,22 +2486,22 @@ TEST_F(HasClientTest, test_select_group_preset_not_available_binaural_independen
   std::vector<PresetInfo> preset_details1;
   std::vector<PresetInfo> preset_details2;
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address1));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address1),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address1));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address1),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details1));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, _))
           .WillOnce(SaveArg<1>(&active_preset_index1));
 
   TestConnect(test_address1);
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address2));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address2),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address2));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address2),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details2));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, _))
           .WillOnce(SaveArg<1>(&active_preset_index2));
 
   TestConnect(test_address2);
@@ -2480,12 +2516,15 @@ TEST_F(HasClientTest, test_select_group_preset_not_available_binaural_independen
   ON_CALL(mock_csis_client_module_, GetDeviceList(group_id))
           .WillByDefault(Return(std::vector<RawAddress>({{test_address1, test_address2}})));
 
-  ASSERT_TRUE(preset_details1.size() > 1);
-  ASSERT_TRUE(preset_details2.size() > 1);
+  ASSERT_EQ(preset_details1.size(), 2u);
+  ASSERT_EQ(preset_details2.size(), 2u);
   ASSERT_EQ(preset_details1.front().preset_index, active_preset_index1);
   ASSERT_EQ(preset_details2.front().preset_index, active_preset_index2);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).Times(1);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, preset_details1[1].preset_index))
+          .Times(1);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, preset_details1[1].preset_index))
+          .Times(1);
 
   HasClient::Get()->SelectActivePreset(group_id, preset_details1[1].preset_index);
 }
@@ -2512,14 +2551,8 @@ TEST_F(HasClientTest, test_select_group_preset_valid_no_preset_sync_supported) {
           GetGroupId(test_address2, ::bluetooth::le_audio::uuid::kCapServiceUuid))
           .WillByDefault(Return(not_synced_group));
 
-  uint8_t group_active_preset_index = 0;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), 55))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), 55))
-          .Times(0);
-  EXPECT_CALL(*callbacks,
-              OnActivePresetSelected(std::variant<RawAddress, int>(not_synced_group), _))
-          .WillOnce(SaveArg<1>(&group_active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, 55)).Times(1);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, 55)).Times(1);
 
   /* No locally synced opcodes support so expect both devices getting writes */
   EXPECT_CALL(gatt_queue, WriteCharacteristic(GetTestConnId(test_address1),
@@ -2530,7 +2563,6 @@ TEST_F(HasClientTest, test_select_group_preset_valid_no_preset_sync_supported) {
           .Times(1);
 
   HasClient::Get()->SelectActivePreset(not_synced_group, 55);
-  ASSERT_EQ(group_active_preset_index, 55);
 }
 
 TEST_F(HasClientTest, test_select_group_preset_valid_preset_sync_supported) {
@@ -2545,15 +2577,10 @@ TEST_F(HasClientTest, test_select_group_preset_valid_preset_sync_supported) {
                                  bluetooth::has::kFeatureBitHearingAidTypeBinaural |
                                          bluetooth::has::kFeatureBitPresetSynchronizationSupported);
 
-  uint8_t active_preset_index1 = 0;
-  uint8_t active_preset_index2 = 0;
-
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
-          .WillOnce(SaveArg<1>(&active_preset_index1));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, _));
   TestConnect(test_address1);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
-          .WillOnce(SaveArg<1>(&active_preset_index2));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, _));
   TestConnect(test_address2);
 
   /* Mock the csis group with two devices */
@@ -2567,17 +2594,11 @@ TEST_F(HasClientTest, test_select_group_preset_valid_preset_sync_supported) {
           GetGroupId(test_address2, ::bluetooth::le_audio::uuid::kCapServiceUuid))
           .WillByDefault(Return(synced_group));
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(_, ErrorCode::GROUP_OPERATION_NOT_SUPPORTED))
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(_, ErrorCode::GROUP_OPERATION_NOT_SUPPORTED))
           .Times(0);
 
-  /* Expect callback from the group but not from the devices */
-  uint8_t group_active_preset_index = 0;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(synced_group), _))
-          .WillOnce(SaveArg<1>(&group_active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, 55)).Times(1);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, 55)).Times(1);
 
   /* Expect Ctp write on on this device which forwards operation to the other */
   EXPECT_CALL(gatt_queue, WriteCharacteristic(test_conn_id1, HasDbBuilder::kPresetsCtpValHdl, _,
@@ -2588,7 +2609,6 @@ TEST_F(HasClientTest, test_select_group_preset_valid_preset_sync_supported) {
           .Times(1);
 
   HasClient::Get()->SelectActivePreset(synced_group, 55);
-  ASSERT_EQ(group_active_preset_index, 55);
 }
 
 TEST_F(HasClientTest, test_select_preset_invalid) {
@@ -2608,15 +2628,15 @@ TEST_F(HasClientTest, test_select_preset_invalid) {
   uint8_t active_preset_index = 0;
   std::vector<PresetInfo> preset_details;
 
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
   TestConnect(test_address);
 
-  ASSERT_TRUE(preset_details.size() > 1);
+  ASSERT_GT(preset_details.size(), 1u);
   ASSERT_EQ(preset_details.front().preset_index, active_preset_index);
 
   /* Inject preset deletion of index 2 */
@@ -2625,8 +2645,8 @@ TEST_F(HasClientTest, test_select_preset_invalid) {
           test_conn_id, test_address, false, *presets.find(deleted_index), 0 /* prev_index */,
           ::bluetooth::le_audio::has::PresetCtpChangeId::PRESET_DELETED, true /* is_last */);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(std::variant<RawAddress, int>(test_address),
-                                                    ErrorCode::INVALID_PRESET_INDEX))
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(std::variant<RawAddress, int>(test_address),
+                                                   ErrorCode::INVALID_PRESET_INDEX))
           .Times(1);
 
   /* Check if preset was actually deleted - try setting it as an active one */
@@ -2649,18 +2669,18 @@ TEST_F(HasClientTest, test_select_preset_next) {
   uint8_t active_preset_index = 0;
   std::vector<PresetInfo> preset_details;
 
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(_, _)).WillOnce(SaveArg<1>(&active_preset_index));
   TestConnect(test_address);
 
-  ASSERT_TRUE(preset_details.size() > 1);
+  ASSERT_GT(preset_details.size(), 1u);
   ASSERT_EQ(1, active_preset_index);
 
   /* Verify active preset change */
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address), 2));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address, 2));
   HasClient::Get()->NextActivePreset(test_address);
 }
 
@@ -2686,14 +2706,8 @@ TEST_F(HasClientTest, test_select_group_preset_next_no_preset_sync_supported) {
           GetGroupId(test_address2, ::bluetooth::le_audio::uuid::kCapServiceUuid))
           .WillByDefault(Return(not_synced_group));
 
-  uint8_t group_active_preset_index = 0;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), 55))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), 55))
-          .Times(0);
-  EXPECT_CALL(*callbacks,
-              OnActivePresetSelected(std::variant<RawAddress, int>(not_synced_group), _))
-          .WillOnce(SaveArg<1>(&group_active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, 55)).Times(1);
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, 55)).Times(1);
 
   /* No locally synced opcodes support so expect both devices getting writes */
   EXPECT_CALL(gatt_queue, WriteCharacteristic(GetTestConnId(test_address1),
@@ -2704,7 +2718,6 @@ TEST_F(HasClientTest, test_select_group_preset_next_no_preset_sync_supported) {
           .Times(1);
 
   HasClient::Get()->NextActivePreset(not_synced_group);
-  ASSERT_EQ(group_active_preset_index, 55);
 }
 
 TEST_F(HasClientTest, test_select_group_preset_next_preset_sync_supported) {
@@ -2719,15 +2732,10 @@ TEST_F(HasClientTest, test_select_group_preset_next_preset_sync_supported) {
                                  bluetooth::has::kFeatureBitHearingAidTypeBinaural |
                                          bluetooth::has::kFeatureBitPresetSynchronizationSupported);
 
-  uint8_t active_preset_index1 = 0;
-  uint8_t active_preset_index2 = 0;
-
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
-          .WillOnce(SaveArg<1>(&active_preset_index1));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, _));
   TestConnect(test_address1);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
-          .WillOnce(SaveArg<1>(&active_preset_index2));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, _));
   TestConnect(test_address2);
 
   /* Mock the csis group with two devices */
@@ -2741,17 +2749,11 @@ TEST_F(HasClientTest, test_select_group_preset_next_preset_sync_supported) {
           GetGroupId(test_address2, ::bluetooth::le_audio::uuid::kCapServiceUuid))
           .WillByDefault(Return(synced_group));
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(_, ErrorCode::GROUP_OPERATION_NOT_SUPPORTED))
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(_, ErrorCode::GROUP_OPERATION_NOT_SUPPORTED))
           .Times(0);
 
-  /* Expect callback from the group but not from the devices */
-  uint8_t group_active_preset_index = 0;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(synced_group), _))
-          .WillOnce(SaveArg<1>(&group_active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, 55));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, 55));
 
   /* Expect Ctp write on on this device which forwards operation to the other */
   EXPECT_CALL(gatt_queue, WriteCharacteristic(test_conn_id1, HasDbBuilder::kPresetsCtpValHdl, _,
@@ -2762,7 +2764,6 @@ TEST_F(HasClientTest, test_select_group_preset_next_preset_sync_supported) {
           .Times(1);
 
   HasClient::Get()->NextActivePreset(synced_group);
-  ASSERT_EQ(group_active_preset_index, 55);
 }
 
 TEST_F(HasClientTest, test_select_preset_prev) {
@@ -2781,19 +2782,19 @@ TEST_F(HasClientTest, test_select_preset_prev) {
   uint8_t active_preset_index = 0;
   std::vector<PresetInfo> preset_details;
 
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
-  ON_CALL(*callbacks, OnActivePresetSelected(_, _)).WillByDefault(SaveArg<1>(&active_preset_index));
+  ON_CALL(callbacks, OnActivePresetSelected(_, _)).WillByDefault(SaveArg<1>(&active_preset_index));
   TestConnect(test_address);
 
   HasClient::Get()->SelectActivePreset(test_address, 2);
-  ASSERT_TRUE(preset_details.size() > 1);
+  ASSERT_GT(preset_details.size(), 1u);
   ASSERT_EQ(2, active_preset_index);
 
   /* Verify active preset change */
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address), 1));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address, 1));
   HasClient::Get()->PreviousActivePreset(test_address);
 }
 
@@ -2819,14 +2820,8 @@ TEST_F(HasClientTest, test_select_group_preset_prev_no_preset_sync_supported) {
           GetGroupId(test_address2, ::bluetooth::le_audio::uuid::kCapServiceUuid))
           .WillByDefault(Return(not_synced_group));
 
-  uint8_t group_active_preset_index = 0;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), 55))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), 55))
-          .Times(0);
-  EXPECT_CALL(*callbacks,
-              OnActivePresetSelected(std::variant<RawAddress, int>(not_synced_group), _))
-          .WillOnce(SaveArg<1>(&group_active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, 55));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, 55));
 
   /* No locally synced opcodes support so expect both devices getting writes */
   EXPECT_CALL(gatt_queue, WriteCharacteristic(GetTestConnId(test_address1),
@@ -2837,7 +2832,6 @@ TEST_F(HasClientTest, test_select_group_preset_prev_no_preset_sync_supported) {
           .Times(1);
 
   HasClient::Get()->PreviousActivePreset(not_synced_group);
-  ASSERT_EQ(group_active_preset_index, 55);
 }
 
 TEST_F(HasClientTest, test_select_group_preset_prev_preset_sync_supported) {
@@ -2852,15 +2846,10 @@ TEST_F(HasClientTest, test_select_group_preset_prev_preset_sync_supported) {
                                  bluetooth::has::kFeatureBitHearingAidTypeBinaural |
                                          bluetooth::has::kFeatureBitPresetSynchronizationSupported);
 
-  uint8_t active_preset_index1 = 0;
-  uint8_t active_preset_index2 = 0;
-
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
-          .WillOnce(SaveArg<1>(&active_preset_index1));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, _));
   TestConnect(test_address1);
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
-          .WillOnce(SaveArg<1>(&active_preset_index2));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, _));
   TestConnect(test_address2);
 
   /* Mock the csis group with two devices */
@@ -2874,17 +2863,11 @@ TEST_F(HasClientTest, test_select_group_preset_prev_preset_sync_supported) {
           GetGroupId(test_address2, ::bluetooth::le_audio::uuid::kCapServiceUuid))
           .WillByDefault(Return(synced_group));
 
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(_, ErrorCode::GROUP_OPERATION_NOT_SUPPORTED))
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(_, ErrorCode::GROUP_OPERATION_NOT_SUPPORTED))
           .Times(0);
 
-  /* Expect callback from the group but not from the devices */
-  uint8_t group_active_preset_index = 0;
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address1), _))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(test_address2), _))
-          .Times(0);
-  EXPECT_CALL(*callbacks, OnActivePresetSelected(std::variant<RawAddress, int>(synced_group), _))
-          .WillOnce(SaveArg<1>(&group_active_preset_index));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address1, 55));
+  EXPECT_CALL(callbacks, OnActivePresetSelected(test_address2, 55));
 
   /* Expect Ctp write on on this device which forwards operation to the other */
   EXPECT_CALL(gatt_queue, WriteCharacteristic(test_conn_id1, HasDbBuilder::kPresetsCtpValHdl, _,
@@ -2895,20 +2878,18 @@ TEST_F(HasClientTest, test_select_group_preset_prev_preset_sync_supported) {
           .Times(1);
 
   HasClient::Get()->PreviousActivePreset(synced_group);
-  ASSERT_EQ(group_active_preset_index, 55);
 }
 
 TEST_F(HasClientTest, test_select_has_no_presets) {
   const RawAddress test_address = GetTestAddress(1);
   SetSampleDatabaseHasNoPresetsFlagsOnly(test_address);
 
-  EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _)).Times(1);
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
+  EXPECT_CALL(callbacks, OnDeviceAvailable(test_address, _)).Times(1);
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address)).Times(1);
   TestConnect(test_address);
 
   /* Test this not so useful service */
-  EXPECT_CALL(*callbacks, OnActivePresetSelectError(_, ErrorCode::OPERATION_NOT_SUPPORTED))
-          .Times(3);
+  EXPECT_CALL(callbacks, OnActivePresetSelectError(_, ErrorCode::OPERATION_NOT_SUPPORTED)).Times(3);
 
   HasClient::Get()->SelectActivePreset(test_address, 0x01);
   HasClient::Get()->NextActivePreset(test_address);
@@ -2980,11 +2961,11 @@ TEST_F(HasClientTest, test_dumpsys) {
   uint8_t active_preset_index = 0;
   std::vector<PresetInfo> preset_details;
 
-  EXPECT_CALL(*callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
-                                       PresetInfoReason::ALL_PRESET_INFO, _))
+  EXPECT_CALL(callbacks, OnPresetInfo(std::variant<RawAddress, int>(test_address),
+                                      PresetInfoReason::ALL_PRESET_INFO, _))
           .Times(1)
           .WillOnce(SaveArg<2>(&preset_details));
-  ON_CALL(*callbacks, OnActivePresetSelected(_, _)).WillByDefault(SaveArg<1>(&active_preset_index));
+  ON_CALL(callbacks, OnActivePresetSelected(_, _)).WillByDefault(SaveArg<1>(&active_preset_index));
   TestConnect(test_address);
 
   int sv[2];
@@ -3011,27 +2992,27 @@ TEST_F(HasClientTest, test_connect_database_out_of_sync) {
                                          bluetooth::has::kFeatureBitDynamicPresets,
                                  has_presets);
 
-  EXPECT_CALL(*callbacks,
+  EXPECT_CALL(callbacks,
               OnDeviceAvailable(test_address, bluetooth::has::kFeatureBitHearingAidTypeBanded |
                                                       bluetooth::has::kFeatureBitWritablePresets |
                                                       bluetooth::has::kFeatureBitDynamicPresets));
-  EXPECT_CALL(*callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
+  EXPECT_CALL(callbacks, OnConnectionState(ConnectionState::CONNECTED, test_address));
   TestConnect(test_address);
 
   ON_CALL(gatt_queue, WriteCharacteristic(_, _, _, _, _, _))
-          .WillByDefault(
-                  Invoke([this](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb, void* cb_data) {
-                    auto* svc = gatt::FindService(services_map[conn_id], handle);
-                    if (svc == nullptr) {
-                      return;
-                    }
+          .WillByDefault(Invoke([this](uint16_t conn_id, uint16_t handle,
+                                       std::vector<uint8_t> value, tGATT_WRITE_TYPE /*write_type*/,
+                                       GATT_WRITE_OP_CB cb, void* cb_data) {
+            auto* svc = gatt::FindService(services_map[conn_id], handle);
+            if (svc == nullptr) {
+              return;
+            }
 
-                    tGATT_STATUS status = GATT_DATABASE_OUT_OF_SYNC;
-                    if (cb) {
-                      cb(conn_id, status, handle, value.size(), value.data(), cb_data);
-                    }
-                  }));
+            tGATT_STATUS status = GATT_DATABASE_OUT_OF_SYNC;
+            if (cb) {
+              cb(conn_id, status, handle, value.size(), value.data(), cb_data);
+            }
+          }));
 
   ON_CALL(gatt_interface, ServiceSearchRequest(_, _)).WillByDefault(Return());
   EXPECT_CALL(gatt_interface, ServiceSearchRequest(_, _));

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <string>
 
+#include "device/include/device_iot_config.h"
 #include "test/common/mock_functions.h"
 
 namespace test {

@@ -24,7 +24,8 @@
 #ifndef BTA_SDP_API_H
 #define BTA_SDP_API_H
 
-#include <base/strings/stringprintf.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 
 #include <cstdint>
 #include <string>
@@ -32,8 +33,6 @@
 #include "include/hardware/bt_sdp.h"  // bluetooth_sdp_record
 #include "macros.h"
 #include "stack/sdp/sdp_discovery_db.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 using bluetooth::Uuid;
 
@@ -50,7 +49,7 @@ inline std::string bta_sdp_status_text(const tBTA_SDP_STATUS& status) {
     CASE_RETURN_TEXT(BTA_SDP_FAILURE);
     CASE_RETURN_TEXT(BTA_SDP_BUSY);
     default:
-      return base::StringPrintf("UNKNOWN[%d]", status);
+      return std::format("UNKNOWN[{}]", static_cast<uint8_t>(status));
   }
 }
 

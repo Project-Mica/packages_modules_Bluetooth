@@ -17,8 +17,8 @@
 package android.bluetooth;
 
 import static android.Manifest.permission.BLUETOOTH_CONNECT;
-
-import static com.android.modules.utils.build.SdkLevel.isAtLeastU;
+import static android.bluetooth.BluetoothProfile.STATE_CONNECTED;
+import static android.bluetooth.BluetoothProfile.STATE_DISCONNECTED;
 
 import android.annotation.RequiresFeature;
 import android.annotation.RequiresNoPermission;
@@ -60,14 +60,10 @@ public final class BluetoothManager {
 
     /** @hide */
     public BluetoothManager(Context context) {
-        if (com.android.bluetooth.flags.Flags.overrideContextToSpecifyDeviceId() && isAtLeastU()) {
-            // Pin the context DeviceId prevent the associated attribution source to be obsolete
-            // TODO: b/343739429 -- pass the context to BluetoothAdapter constructor instead
-            mContext = context.createDeviceContext(Context.DEVICE_ID_DEFAULT);
-        } else {
-            mContext = context;
-        }
-        mAdapter = BluetoothAdapter.createAdapter(mContext.getAttributionSource());
+        // Pin the context DeviceId prevent the associated attribution source to be obsolete
+        // TODO: b/343739429 -- pass the context to BluetoothAdapter constructor instead
+        mContext = context.createDeviceContext(Context.DEVICE_ID_DEFAULT);
+        mAdapter = BluetoothAdapter.createAdapter(mContext);
     }
 
     /**
@@ -100,11 +96,11 @@ public final class BluetoothManager {
         List<BluetoothDevice> connectedDevices = getConnectedDevices(profile);
         for (BluetoothDevice connectedDevice : connectedDevices) {
             if (device.equals(connectedDevice)) {
-                return BluetoothProfile.STATE_CONNECTED;
+                return STATE_CONNECTED;
             }
         }
 
-        return BluetoothProfile.STATE_DISCONNECTED;
+        return STATE_DISCONNECTED;
     }
 
     /**
@@ -123,8 +119,7 @@ public final class BluetoothManager {
     @RequiresBluetoothConnectPermission
     @RequiresPermission(BLUETOOTH_CONNECT)
     public List<BluetoothDevice> getConnectedDevices(int profile) {
-        return getDevicesMatchingConnectionStates(
-                profile, new int[] {BluetoothProfile.STATE_CONNECTED});
+        return getDevicesMatchingConnectionStates(profile, new int[] {STATE_CONNECTED});
     }
 
     /**
@@ -145,16 +140,19 @@ public final class BluetoothManager {
     @RequiresLegacyBluetoothPermission
     @RequiresBluetoothConnectPermission
     @RequiresPermission(BLUETOOTH_CONNECT)
+    @SuppressWarnings("AndroidFrameworkRethrowFromSystem") // iGatt is not system server
     public List<BluetoothDevice> getDevicesMatchingConnectionStates(int profile, int[] states) {
         if (profile != BluetoothProfile.GATT && profile != BluetoothProfile.GATT_SERVER) {
             throw new IllegalArgumentException("Profile not supported: " + profile);
         }
 
-        List<BluetoothDevice> devices = new ArrayList<BluetoothDevice>();
+        List<BluetoothDevice> devices = new ArrayList<>();
 
+        IBluetoothGatt iGatt = mAdapter.getBluetoothGatt();
+        if (iGatt == null) {
+            return devices;
+        }
         try {
-            IBluetoothGatt iGatt = mAdapter.getBluetoothGatt();
-            if (iGatt == null) return devices;
             devices =
                     Attributable.setAttributionSource(
                             iGatt.getDevicesMatchingConnectionStates(

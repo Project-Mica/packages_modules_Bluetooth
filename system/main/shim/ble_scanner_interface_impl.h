@@ -19,34 +19,34 @@
  */
 #pragma once
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/uuid.h>
+
 #include <queue>
 #include <set>
 #include <vector>
 
 #include "hci/le_scanning_callback.h"
 #include "include/hardware/ble_scanner.h"
-#include "types/ble_address_with_type.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 namespace bluetooth {
 namespace shim {
 
 extern ::ScanningCallbacks* default_scanning_callback;
 
-#if TARGET_FLOSS
 class MsftCallbacks {
 public:
   using MsftAdvMonitorAddCallback =
           base::Callback<void(uint8_t /* monitor_handle */, uint8_t /* status */)>;
   using MsftAdvMonitorRemoveCallback = base::Callback<void(uint8_t /* status */)>;
-  using MsftAdvMonitorEnableCallback = base::Callback<void(uint8_t /* status */)>;
+  using MsftAdvMonitorEnableCallback =
+          base::Callback<void(bool /* enable */, uint8_t /* status */)>;
 
   MsftAdvMonitorAddCallback Add;
   MsftAdvMonitorRemoveCallback Remove;
   MsftAdvMonitorEnableCallback Enable;
 };
-#endif
 
 class BleScannerInterfaceImpl : public ::BleScannerInterface,
                                 public bluetooth::hci::ScanningCallback {
@@ -66,20 +66,19 @@ public:
                      FilterConfigCallback cb) override;
   void ScanFilterClear(int filter_index, FilterConfigCallback cb) override;
   void ScanFilterEnable(bool enable, EnableCallback cb) override;
-#if TARGET_FLOSS
   bool IsMsftSupported() override;
   void MsftAdvMonitorAdd(MsftAdvMonitor monitor, MsftAdvMonitorAddCallback cb) override;
   void MsftAdvMonitorRemove(uint8_t monitor_handle, MsftAdvMonitorRemoveCallback cb) override;
   void MsftAdvMonitorEnable(bool enable, MsftAdvMonitorEnableCallback cb) override;
-#endif
-  void SetScanParameters(int scanner_id, uint8_t scan_type, int scan_interval, int scan_window,
-                         int scan_phy, Callback cb) override;
-  void BatchscanConfigStorage(int client_if, int batch_scan_full_max, int batch_scan_trunc_max,
+  void SetScanParameters(uint8_t scan_type, int scanner_id_1m, int scan_interval_1m,
+                         int scan_window_1m, int scanner_id_coded, int scan_interval_coded,
+                         int scan_window_coded, int scan_phy) override;
+  void BatchScanConfigStorage(int client_if, int batch_scan_full_max, int batch_scan_trunc_max,
                               int batch_scan_notify_threshold, Callback cb) override;
-  void BatchscanEnable(int scan_mode, int scan_interval, int scan_window, int addr_type,
+  void BatchScanEnable(int scan_mode, int scan_interval, int scan_window, int addr_type,
                        int discard_rule, Callback cb) override;
-  void BatchscanDisable(Callback cb) override;
-  void BatchscanReadReports(int client_if, int scan_mode) override;
+  void BatchScanDisable(Callback cb) override;
+  void BatchScanReadReports(int client_if, int scan_mode) override;
   void StartSync(uint8_t sid, RawAddress address, uint16_t skip, uint16_t timeout,
                  int reg_id) override;
   void StopSync(uint16_t handle) override;
@@ -124,12 +123,13 @@ public:
   void OnBigInfoReport(uint16_t sync_handle, bool encrypted) override;
 
   ::ScanningCallbacks* scanning_callbacks_ = default_scanning_callback;
-#if TARGET_FLOSS
   void OnMsftAdvMonitorAdd(uint8_t monitor_handle, bluetooth::hci::ErrorCode status);
   void OnMsftAdvMonitorRemove(bluetooth::hci::ErrorCode status);
   void OnMsftAdvMonitorEnable(bool enable, bluetooth::hci::ErrorCode status);
   MsftCallbacks msft_callbacks_;
-#endif
+
+private:
+  bool msft_adv_monitor_enabled_ = false;
 
 private:
   bool parse_filter_command(bluetooth::hci::AdvertisingPacketContentFilterCommand&
@@ -137,6 +137,10 @@ private:
                             ApcfCommand apcf_command);
   void handle_remote_properties(RawAddress bd_addr, tBLE_ADDR_TYPE addr_type,
                                 std::vector<uint8_t> advertising_data);
+  void on_scan_result(uint16_t event_type, uint8_t address_type, bluetooth::hci::Address address,
+                      uint8_t primary_phy, uint8_t secondary_phy, uint8_t advertising_sid,
+                      int8_t tx_power, int8_t rssi, uint16_t periodic_advertising_interval,
+                      std::vector<uint8_t> advertising_data);
 
   class AddressCache {
   public:

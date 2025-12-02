@@ -43,8 +43,8 @@ struct MockSecurityClientInterface : public SecurityClientInterface {
                tBTM_BLE_SEC_ACT /* sec_act */));
   MOCK_METHOD((bool), BTM_IsEncrypted,
               (const RawAddress& /* bd_addr */, tBT_TRANSPORT /* transport */));
-  MOCK_METHOD((bool), BTM_SecIsSecurityPending, (const RawAddress& /* bd_addr */));
-  MOCK_METHOD((bool), BTM_IsLinkKeyKnown,
+  MOCK_METHOD((bool), BTM_SecIsLeSecurityPending, (const RawAddress& /* bd_addr */));
+  MOCK_METHOD((bool), BTM_IsDeviceBonded,
               (const RawAddress& /* bd_addr */, tBT_TRANSPORT /* transport */));
   MOCK_METHOD((bool), BTM_SetSecurityLevel,
               (bool /* is_originator */, const char* /* p_name */, uint8_t /* service_id */,
@@ -71,9 +71,7 @@ struct MockSecurityClientInterface : public SecurityClientInterface {
               (const RawAddress& /* bd_addr */, uint8_t /* res */, uint32_t /* passkey */));
   MOCK_METHOD((uint8_t), BTM_GetSecurityMode, ());
   MOCK_METHOD((const char*), BTM_SecReadDevName, (const RawAddress& /* bd_addr */));
-  MOCK_METHOD((bool), BTM_SecAddRmtNameNotifyCallback, (tBTM_RMT_NAME_CALLBACK* /* p_callback */));
-  MOCK_METHOD((bool), BTM_SecDeleteRmtNameNotifyCallback,
-              (tBTM_RMT_NAME_CALLBACK* /* p_callback */));
+  MOCK_METHOD((DEV_CLASS), BTM_SecReadDevClass, (const RawAddress& /* bd_addr */));
 };
 
 // Initialize the working btm client interface to the default

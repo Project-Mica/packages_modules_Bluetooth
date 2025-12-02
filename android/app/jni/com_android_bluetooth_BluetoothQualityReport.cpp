@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 The Android Open Source Project
+ * Copyright (C) 2023 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,15 +16,21 @@
 
 #define LOG_TAG "BluetoothQualityReportJni"
 
-#include <string.h>
+#include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <jni.h>
+#include <nativehelper/scoped_local_ref.h>
 
+#include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <shared_mutex>
+#include <vector>
 
 #include "com_android_bluetooth.h"
-#include "common/init_flags.h"
+#include "hardware/bluetooth.h"
 #include "hardware/bt_bqr.h"
 
-using bluetooth::bqr::BluetoothQualityReportCallbacks;
 using bluetooth::bqr::BluetoothQualityReportInterface;
 
 namespace android {
@@ -63,7 +69,8 @@ public:
       return;
     }
 
-    sCallbackEnv->SetByteArrayRegion(addr.get(), 0, sizeof(RawAddress), (jbyte*)bd_addr.address);
+    sCallbackEnv->SetByteArrayRegion(addr.get(), 0, sizeof(RawAddress),
+                                     (jbyte*)bd_addr.address.data());
 
     ScopedLocalRef<jbyteArray> raw_data(sCallbackEnv.get(),
                                         sCallbackEnv->NewByteArray(bqr_raw_data.size()));

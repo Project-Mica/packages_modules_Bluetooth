@@ -1,5 +1,5 @@
 /*
- * Copyright 2019 The Android Open Source Project
+ * Copyright (C) 2019 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,8 +26,6 @@
 #include <cerrno>
 #include <cinttypes>
 #include <cstring>
-
-#include "os/log.h"
 
 namespace {
 
@@ -75,9 +73,8 @@ void Reactor::Event::Close() {
   log::assert_that(close_status != -1, "assert failed: close_status != -1");
   pimpl_->fd_ = -1;
 }
-void Reactor::Event::Notify() {
-  uint64_t val = 1;
-  auto write_result = eventfd_write(pimpl_->fd_, val);
+void Reactor::Event::Notify(uint64_t num_events_generated) {
+  auto write_result = eventfd_write(pimpl_->fd_, num_events_generated);
   log::assert_that(write_result != -1, "assert failed: write_result != -1");
 }
 
@@ -108,13 +105,13 @@ Reactor::Reactor() : epoll_fd_(0), control_fd_(0), is_running_(false) {
   epoll_event control_epoll_event = {EPOLLIN, {.ptr = nullptr}};
   int result;
   RUN_NO_INTR(result = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, control_fd_, &control_epoll_event));
-  log::assert_that(result != -1, "assert failed: result != -1");
+  log::assert_that(result != -1, "epoll_ctl fail: result={} errno={}", result, strerror(errno));
 }
 
 Reactor::~Reactor() {
   int result;
   RUN_NO_INTR(result = epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, control_fd_, nullptr));
-  log::assert_that(result != -1, "assert failed: result != -1");
+  log::assert_that(result != -1, "epoll_ctl fail: result={} errno={}", result, strerror(errno));
 
   RUN_NO_INTR(result = close(control_fd_));
   log::assert_that(result != -1, "assert failed: result != -1");
@@ -227,7 +224,8 @@ Reactor::Reactable* Reactor::Register(int fd, Closure on_read_ready, Closure on_
   };
   int register_fd;
   RUN_NO_INTR(register_fd = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event));
-  log::assert_that(register_fd != -1, "assert failed: register_fd != -1");
+  log::assert_that(register_fd != -1, "epoll_ctl fail: register_fd={} errno={}", register_fd,
+                   strerror(errno));
   return reactable;
 }
 
@@ -308,7 +306,8 @@ void Reactor::ModifyRegistration(Reactor::Reactable* reactable, ReactOn react_on
   };
   int modify_fd;
   RUN_NO_INTR(modify_fd = epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, reactable->fd_, &event));
-  log::assert_that(modify_fd != -1, "assert failed: modify_fd != -1");
+  log::assert_that(modify_fd != -1, "epoll_ctl fail: modify_fd={} errno={}", modify_fd,
+                   strerror(errno));
 }
 
 }  // namespace os

@@ -27,8 +27,9 @@
 
 #include "stack/btm/btm_sco.h"
 
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/address.h>
 
 #include <cstdint>
 #include <cstring>
@@ -38,7 +39,7 @@
 #include "common/bidi_queue.h"
 #include "device/include/device_iot_config.h"
 #include "hci/class_of_device.h"
-#include "hci/controller_interface.h"
+#include "hci/controller.h"
 #include "hci/hci_layer.h"
 #include "hci/hci_packets.h"
 #include "hci/include/hci_layer.h"
@@ -50,9 +51,9 @@
 #include "stack/btm/btm_int_types.h"
 #include "stack/btm/btm_sco_hfp_hal.h"
 #include "stack/btm/btm_sec.h"
+#include "stack/btm/internal/btm_api.h"
 #include "stack/include/acl_api.h"
 #include "stack/include/bt_dev_class.h"
-#include "stack/include/btm_api.h"
 #include "stack/include/btm_api_types.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/btm_log_history.h"
@@ -60,11 +61,8 @@
 #include "stack/include/hci_error_code.h"
 #include "stack/include/hcimsgs.h"
 #include "stack/include/main_thread.h"
+#include "stack/include/sco_hci_link_interface.h"
 #include "stack/include/sdpdefs.h"
-#include "stack/include/stack_metrics_logging.h"
-#include "types/raw_address.h"
-
-extern tBTM_CB btm_cb;
 
 /* Default to allow enhanced connections where supported. */
 constexpr bool kDefaultDisableEnhancedConnection = false;
@@ -91,14 +89,18 @@ constexpr char kBtmLogTag[] = "SCO";
 using namespace bluetooth;
 using bluetooth::legacy::hci::GetInterface;
 
-// forward declaration for dequeueing packets
+/******************************************************************************/
+/*            L O C A L    F U N C T I O N     P R O T O T Y P E S            */
+/******************************************************************************/
+static tBTM_STATUS BTM_ChangeEScoLinkParms(uint16_t sco_inx, tBTM_CHG_ESCO_PARAMS* p_parms);
+
+static void btm_sco_on_disconnected(uint16_t hci_handle, tHCI_REASON reason);
+static uint16_t btm_sco_voice_settings_to_legacy(enh_esco_params_t* p_parms);
 static void btm_route_sco_data(bluetooth::hci::ScoView valid_packet);
-void btm_sco_conn_req(const RawAddress& bda, const DEV_CLASS& dev_class, uint8_t link_type);
-void btm_sco_on_disconnected(uint16_t hci_handle, tHCI_REASON reason);
-bool btm_sco_removed(uint16_t hci_handle, tHCI_REASON reason);
+static bool btm_sco_removed(uint16_t hci_handle, tHCI_REASON reason);
 
 namespace cpp {
-bluetooth::common::BidiQueueEnd<bluetooth::hci::ScoBuilder, bluetooth::hci::ScoView>*
+static bluetooth::common::BidiQueueEnd<bluetooth::hci::ScoBuilder, bluetooth::hci::ScoView>*
         hci_sco_queue_end = nullptr;
 static bluetooth::os::EnqueueBuffer<bluetooth::hci::ScoBuilder>* pending_sco_data = nullptr;
 
@@ -213,7 +215,7 @@ enum btm_pcm_buf_state {
   DECODE_BUF_PARTIAL,
 };
 
-void incr_btm_pcm_buf_offset(size_t& offset, bool& mirror, size_t amount) {
+static void incr_btm_pcm_buf_offset(size_t& offset, bool& mirror, size_t amount) {
   size_t bytes_remaining = BTM_SCO_DATA_SIZE_MAX - offset;
   if (bytes_remaining > amount) {
     offset += amount;
@@ -224,7 +226,7 @@ void incr_btm_pcm_buf_offset(size_t& offset, bool& mirror, size_t amount) {
   offset = amount - bytes_remaining;
 }
 
-btm_pcm_buf_state btm_pcm_buf_status() {
+static btm_pcm_buf_state btm_pcm_buf_status() {
   if (btm_pcm_buf_read_offset == btm_pcm_buf_write_offset) {
     if (btm_pcm_buf_read_mirror == btm_pcm_buf_write_mirror) {
       return DECODE_BUF_EMPTY;
@@ -234,7 +236,7 @@ btm_pcm_buf_state btm_pcm_buf_status() {
   return DECODE_BUF_PARTIAL;
 }
 
-size_t btm_pcm_buf_data_len() {
+static size_t btm_pcm_buf_data_len() {
   switch (btm_pcm_buf_status()) {
     case DECODE_BUF_EMPTY:
       return 0;
@@ -249,9 +251,9 @@ size_t btm_pcm_buf_data_len() {
   };
 }
 
-size_t btm_pcm_buf_avail_len() { return BTM_SCO_DATA_SIZE_MAX - btm_pcm_buf_data_len(); }
+static size_t btm_pcm_buf_avail_len() { return BTM_SCO_DATA_SIZE_MAX - btm_pcm_buf_data_len(); }
 
-size_t write_btm_pcm_buf(uint8_t* source, size_t amount) {
+static size_t write_btm_pcm_buf(uint8_t* source, size_t amount) {
   if (btm_pcm_buf_avail_len() < amount) {
     return 0;
   }
@@ -267,13 +269,6 @@ size_t write_btm_pcm_buf(uint8_t* source, size_t amount) {
   incr_btm_pcm_buf_offset(btm_pcm_buf_write_offset, btm_pcm_buf_write_mirror, amount);
   return amount;
 }
-
-/******************************************************************************/
-/*            L O C A L    F U N C T I O N     P R O T O T Y P E S            */
-/******************************************************************************/
-static tBTM_STATUS BTM_ChangeEScoLinkParms(uint16_t sco_inx, tBTM_CHG_ESCO_PARAMS* p_parms);
-
-static uint16_t btm_sco_voice_settings_to_legacy(enh_esco_params_t* p_parms);
 
 /*******************************************************************************
  *
@@ -446,8 +441,7 @@ static void btm_route_sco_data(bluetooth::hci::ScoView valid_packet) {
           log::info(
                   "Requested to read {} bytes of {} data but got {} bytes of PCM "
                   "data from audio server: WriteOffset:{} ReadOffset:{}",
-                  (unsigned long)to_read, codec, (unsigned long)read,
-                  (unsigned long)btm_pcm_buf_write_offset, (unsigned long)btm_pcm_buf_read_offset);
+                  to_read, codec, read, btm_pcm_buf_write_offset, btm_pcm_buf_read_offset);
           if (read == 0) {
             break;
           }
@@ -483,11 +477,8 @@ static void btm_route_sco_data(bluetooth::hci::ScoView valid_packet) {
         incr_btm_pcm_buf_offset(btm_pcm_buf_read_offset, btm_pcm_buf_read_mirror, rc);
 
         if (!rc) {
-          log::debug(
-                  "Failed to encode {} data starting at ReadOffset:{} to "
-                  "WriteOffset:{}",
-                  codec, (unsigned long)btm_pcm_buf_read_offset,
-                  (unsigned long)btm_pcm_buf_write_offset);
+          log::debug("Failed to encode {} data starting at ReadOffset:{} to WriteOffset:{}", codec,
+                     btm_pcm_buf_read_offset, btm_pcm_buf_write_offset);
         }
       }
 
@@ -510,9 +501,8 @@ static void btm_route_sco_data(bluetooth::hci::ScoView valid_packet) {
       read = bluetooth::audio::sco::read(
               btm_pcm_buf, written < BTM_SCO_DATA_SIZE_MAX ? written : BTM_SCO_DATA_SIZE_MAX);
       if (read == 0) {
-        log::info(
-                "Failed to read {} bytes of PCM data from audio server",
-                (unsigned long)(written < BTM_SCO_DATA_SIZE_MAX ? written : BTM_SCO_DATA_SIZE_MAX));
+        log::info("Failed to read {} bytes of PCM data from audio server",
+                  written < BTM_SCO_DATA_SIZE_MAX ? written : BTM_SCO_DATA_SIZE_MAX);
         break;
       }
       written -= read;
@@ -532,8 +522,7 @@ void btm_send_sco_packet(std::vector<uint8_t> data) {
   if (active_sco == nullptr || data.empty()) {
     return;
   }
-  log::assert_that(data.size() <= BTM_SCO_DATA_SIZE_MAX, "Invalid SCO data size: {}",
-                   (unsigned long)data.size());
+  log::assert_that(data.size() <= BTM_SCO_DATA_SIZE_MAX, "Invalid SCO data size: {}", data.size());
 
   uint16_t handle_with_flags = active_sco->hci_handle;
   uint16_t handle = HCID_GET_HANDLE(handle_with_flags);
@@ -814,7 +803,7 @@ tBTM_STATUS BTM_CreateSco(const RawAddress* remote_bda, bool is_orig, uint16_t p
       log::debug("SCO connection successfully requested");
       if (p->state == SCO_ST_CONNECTING) {
         BTM_LogHistory(kBtmLogTag, *remote_bda, "Connecting",
-                       base::StringPrintf("local initiated acl:0x%04x", acl_handle));
+                       std::format("local initiated acl:0x{:04x}", acl_handle));
       }
       return tBTM_STATUS::BTM_CMD_STARTED;
     }
@@ -1009,7 +998,7 @@ void btm_sco_connected(const RawAddress& bda, uint16_t hci_handle, tBTM_ESCO_DAT
          (p->state == SCO_ST_W4_CONN_RSP)) &&
         (p->rem_bd_known) && (p->esco.data.bd_addr == bda)) {
       BTM_LogHistory(kBtmLogTag, bda, "Connection created",
-                     base::StringPrintf("sco_idx:%hu handle:0x%04x ", xx, hci_handle));
+                     std::format("sco_idx:{} handle:0x{:04x}", xx, hci_handle));
       power_telemetry::GetInstance().LogLinkDetails(hci_handle, bda, true, false);
 
       if (p->state == SCO_ST_LISTENING) {
@@ -1021,7 +1010,7 @@ void btm_sco_connected(const RawAddress& bda, uint16_t hci_handle, tBTM_ESCO_DAT
 
       BTM_LogHistory(
               kBtmLogTag, bda, "Connection success",
-              base::StringPrintf("handle:0x%04x %s", hci_handle, (spt) ? "listener" : "initiator"));
+              std::format("handle:0x{:04x} {}", hci_handle, (spt) ? "listener" : "initiator"));
       log::debug("Connected SCO link handle:0x{:04x} peer:{}", hci_handle, bda);
 
       if (!btm_cb.sco_cb.esco_supported) {
@@ -1067,6 +1056,38 @@ void btm_sco_connected(const RawAddress& bda, uint16_t hci_handle, tBTM_ESCO_DAT
 
 /*******************************************************************************
  *
+ * Function         btm_sco_create_command_status_failed
+ *
+ * Description      This function is called by HCI when an (e)SCO connection
+ *                  command status is failed.
+ *
+ * Returns          void
+ *
+ ******************************************************************************/
+void btm_sco_create_command_status_failed(tHCI_STATUS hci_status) {
+  for (uint16_t idx = 0; idx < BTM_MAX_SCO_LINKS; idx++) {
+    tSCO_CONN* p = &btm_cb.sco_cb.sco_db[idx];
+    if (p->state == SCO_ST_CONNECTING && p->is_orig) {
+      log::info("SCO Connection failed to {}, reason: {}", p->esco.data.bd_addr, hci_status);
+      p->state = SCO_ST_UNUSED;
+      (*p->p_disc_cb)(idx);
+
+      BTM_LogHistory(kBtmLogTag, p->esco.data.bd_addr, "Connection failed",
+                     std::format("locally_initiated reason:{}",
+                                 hci_reason_code_text(static_cast<tHCI_REASON>(hci_status))));
+      return;
+    }
+  }
+
+  log::warn("No context found for the SCO connection failed");
+
+  BTM_LogHistory(kBtmLogTag, RawAddress::kEmpty, "Connection failed",
+                 std::format("locally_initiated reason:{}",
+                             hci_reason_code_text(static_cast<tHCI_REASON>(hci_status))));
+}
+
+/*******************************************************************************
+ *
  * Function         btm_sco_connection_failed
  *
  * Description      This function is called by BTIF when an (e)SCO connection
@@ -1103,9 +1124,8 @@ void btm_sco_connection_failed(tHCI_STATUS hci_status, const RawAddress& bda, ui
             (*p->p_disc_cb)(xx);
         }
         BTM_LogHistory(kBtmLogTag, bda, "Connection failed",
-                       base::StringPrintf(
-                               "locally_initiated reason:%s",
-                               hci_reason_code_text(static_cast<tHCI_REASON>(hci_status)).c_str()));
+                       std::format("locally_initiated reason:{}",
+                                   hci_reason_code_text(static_cast<tHCI_REASON>(hci_status))));
       } else {
         log::debug("SCO terminating connection failed handle:0x{:04x} reason:{}", hci_handle,
                    hci_error_code_text(hci_status));
@@ -1119,9 +1139,8 @@ void btm_sco_connection_failed(tHCI_STATUS hci_status, const RawAddress& bda, ui
           }
         }
         BTM_LogHistory(kBtmLogTag, bda, "Connection failed",
-                       base::StringPrintf(
-                               "remote_initiated reason:%s",
-                               hci_reason_code_text(static_cast<tHCI_REASON>(hci_status)).c_str()));
+                       std::format("remote_initiated reason:{}",
+                                   hci_reason_code_text(static_cast<tHCI_REASON>(hci_status))));
       }
       return;
     }
@@ -1173,8 +1192,8 @@ tBTM_STATUS BTM_RemoveSco(uint16_t sco_inx) {
 
   log::debug("Disconnecting link sco_handle:0x{:04x} peer:{}", p->Handle(), p->esco.data.bd_addr);
   BTM_LogHistory(kBtmLogTag, p->esco.data.bd_addr, "Disconnecting",
-                 base::StringPrintf("local initiated handle:0x%04x previous_state:%s", p->Handle(),
-                                    sco_state_text(old_state).c_str()));
+                 std::format("local initiated handle:0x{:04x} previous_state:{}", p->Handle(),
+                             sco_state_text(old_state)));
   return tBTM_STATUS::BTM_CMD_STARTED;
 }
 
@@ -1201,7 +1220,7 @@ void BTM_RemoveScoByBdaddr(const RawAddress& bda) {
  * Returns          true if the link is known about, else false
  *
  ******************************************************************************/
-bool btm_sco_removed(uint16_t hci_handle, tHCI_REASON reason) {
+static bool btm_sco_removed(uint16_t hci_handle, tHCI_REASON reason) {
   tSCO_CONN* p = &btm_cb.sco_cb.sco_db[0];
   uint16_t xx;
 
@@ -1230,7 +1249,7 @@ bool btm_sco_removed(uint16_t hci_handle, tHCI_REASON reason) {
   return false;
 }
 
-void btm_sco_on_disconnected(uint16_t hci_handle, tHCI_REASON reason) {
+static void btm_sco_on_disconnected(uint16_t hci_handle, tHCI_REASON reason) {
   tSCO_CONN* p_sco = btm_cb.sco_cb.get_sco_connection_from_handle(hci_handle);
   if (p_sco == nullptr) {
     log::debug("Unable to find sco connection");
@@ -1257,9 +1276,9 @@ void btm_sco_on_disconnected(uint16_t hci_handle, tHCI_REASON reason) {
   p_sco->esco.p_esco_cback = NULL; /* Deregister eSCO callback */
   (*p_sco->p_disc_cb)(btm_cb.sco_cb.get_index(p_sco));
   log::debug("Disconnected SCO link handle:{} reason:{}", hci_handle, hci_reason_code_text(reason));
-  BTM_LogHistory(kBtmLogTag, bd_addr, "Disconnected",
-                 base::StringPrintf("handle:0x%04x reason:%s", hci_handle,
-                                    hci_reason_code_text(reason).c_str()));
+  BTM_LogHistory(
+          kBtmLogTag, bd_addr, "Disconnected",
+          std::format("handle:0x{:04x} reason:{}", hci_handle, hci_reason_code_text(reason)));
 
   hfp_hal_interface::notify_sco_connection_change(
           bd_addr, /*is_connected=*/false,
@@ -1278,7 +1297,8 @@ void btm_sco_on_disconnected(uint16_t hci_handle, tHCI_REASON reason) {
       if (fill_plc_stats(&num_decoded_frames, &packet_loss_ratio)) {
         const int16_t codec_id = sco_codec_type_to_id(codec_type);
         const std::string codec = sco_codec_type_text(codec_type);
-        log_hfp_audio_packet_loss_stats(bd_addr, num_decoded_frames, packet_loss_ratio, codec_id);
+        bluetooth::metrics::LogMetricHfpPacketLossStats(bd_addr, num_decoded_frames,
+                                                        packet_loss_ratio, codec_id);
         log::debug(
                 "Stopped SCO codec:{}, num_decoded_frames:{}, "
                 "packet_loss_ratio:{:f}",

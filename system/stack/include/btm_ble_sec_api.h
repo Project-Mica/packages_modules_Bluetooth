@@ -19,6 +19,7 @@
 #pragma once
 
 #include <base/functional/callback_forward.h>
+#include <bluetooth/types/address.h>
 #include <hardware/bt_common_types.h>
 
 #include <cstdint>
@@ -27,7 +28,6 @@
 #include "btm_ble_api_types.h"
 #include "btm_ble_sec_api_types.h"
 #include "stack/include/bt_device_type.h"
-#include "types/raw_address.h"
 
 /*******************************************************************************
  *
@@ -230,21 +230,6 @@ std::optional<Octet16> BTM_BleGetPeerLTK(const RawAddress address);
  *
  ******************************************************************************/
 std::optional<Octet16> BTM_BleGetPeerIRK(const RawAddress address);
-
-/*******************************************************************************
- *
- * Function         BTM_BleIsLinkKeyKnown
- *
- * Description      This function is used to check whether the link key
- *                  of a peer (LE) device is known or not
- *
- * Parameters:      address: address of the peer device
- *
- * Returns          true if the link key is known
- *                  false otherwise
- *
- ******************************************************************************/
-bool BTM_BleIsLinkKeyKnown(const RawAddress address);
 
 /*******************************************************************************
  *

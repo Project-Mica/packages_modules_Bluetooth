@@ -26,6 +26,7 @@
 #define BTA_HH_INT_H
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <cstdint>
 
@@ -34,7 +35,6 @@
 #include "bta/include/bta_hh_api.h"
 #include "bta/sys/bta_sys.h"
 #include "stack/include/bt_hdr.h"
-#include "types/raw_address.h"
 
 #define ANDROID_HEADTRACKER_DATA_SIZE 13
 #define ANDROID_HEADTRACKER_REPORT_ID 1
@@ -71,7 +71,6 @@ enum {
   BTA_HH_W4_SEC,
   BTA_HH_INVALID_ST /* Used to check invalid states before executing SM function
                      */
-
 };
 typedef uint8_t tBTA_HH_STATE;
 
@@ -89,6 +88,7 @@ typedef struct {
   BT_HDR_RIGID hdr;
   tAclLinkSpec link_spec;
   tBTA_HH_PROTO_MODE mode;
+  bool direct;
 } tBTA_HH_API_CONN;
 
 /* internal event data from BTE HID callback */
@@ -111,7 +111,7 @@ typedef struct {
 
 typedef struct {
   BT_HDR_RIGID hdr;
-  uint16_t conn_id;
+  tCONN_ID conn_id;
   tGATT_DISCONN_REASON reason;
 } tBTA_HH_LE_CLOSE;
 
@@ -180,7 +180,7 @@ typedef struct {
 /* convert a GATT connection ID to HID device handle, it is the hi 4 bits of a
  * uint8_t */
 #define BTA_HH_GET_LE_DEV_HDL(x) (uint8_t)(((x) + 1) << 4)
-/* check to see if th edevice handle is a LE device handle */
+/* check to see if the device handle is a LE device handle */
 #define BTA_HH_IS_LE_DEV_HDL(x) ((x) & 0xf0)
 #define BTA_HH_IS_LE_DEV_HDL_VALID(x) (((x) >> 4) <= BTA_HH_LE_MAX_KNOWN)
 
@@ -213,7 +213,7 @@ typedef struct {
   tBTA_HH_STATUS status;
   tBTM_STATUS btm_status;
   tBTA_HH_LE_HID_SRVC hid_srvc;
-  uint16_t conn_id;
+  tCONN_ID conn_id;
   bool in_bg_conn;
   uint8_t clt_cfg_idx;
   bool scps_supported;
@@ -245,7 +245,7 @@ typedef struct {
 extern tBTA_HH_CB bta_hh_cb;
 
 /* from bta_hh_cfg.c */
-extern tBTA_HH_CFG* p_bta_hh_cfg;
+extern const tBTA_HH_CFG* p_bta_hh_cfg;
 
 /*****************************************************************************
  *  Function prototypes
@@ -260,6 +260,7 @@ void bta_hh_close_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
 void bta_hh_data_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
 void bta_hh_ctrl_dat_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
 void bta_hh_connect(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
+void bta_hh_connect_upgrade(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
 void bta_hh_sdp_cmpl(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
 void bta_hh_write_dev_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
 void bta_hh_get_dscp_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
@@ -293,7 +294,7 @@ tBTA_HH_STATUS bta_hh_read_ssr_param(const tAclLinkSpec& link_spec, uint16_t* p_
 /* functions for LE HID */
 void bta_hh_le_enable(void);
 void bta_hh_le_deregister(void);
-void bta_hh_le_open_conn(tBTA_HH_DEV_CB* p_cb);
+void bta_hh_le_open_conn(tBTA_HH_DEV_CB* p_cb, bool direct);
 void bta_hh_le_api_disc_act(tBTA_HH_DEV_CB* p_cb);
 void bta_hh_le_get_dscp_act(tBTA_HH_DEV_CB* p_cb);
 void bta_hh_le_write_dev_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data);
@@ -326,9 +327,9 @@ void bta_hh_dump(int fd);
 void bta_hh_trace_dev_db(void);
 #endif
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<tBTA_HH_SERVICE_STATE> : enum_formatter<tBTA_HH_SERVICE_STATE> {};
-}  // namespace fmt
+}  // namespace std
 
 #endif

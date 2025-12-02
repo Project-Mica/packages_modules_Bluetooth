@@ -1,5 +1,5 @@
 /*
- * Copyright 2023 The Android Open Source Project
+ * Copyright (C) 2023 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,6 +33,14 @@ static std::atomic<ReadClockHandler*> g_read_clock_handler = &g_empty_handler;
 void LinkClocker::Register(ReadClockHandler* handler) { g_read_clock_handler = handler; }
 
 void LinkClocker::Unregister() { g_read_clock_handler = &g_empty_handler; }
+
+LinkClocker::LinkClocker() {
+  log::verbose("LinkClocker module started !!");
+}
+
+LinkClocker::~LinkClocker() {
+  log::verbose("LinkClocker module stopped !!");
+}
 
 void LinkClocker::OnHciEvent(const HciPacket& packet) {
   const int HCI_CMD_READ_CLOCK = 0x1407;
@@ -101,7 +109,5 @@ void LinkClocker::OnHciEvent(const HciPacket& packet) {
 
   (*g_read_clock_handler).OnEvent(timestamp_us, bt_clock << 4);
 }
-
-const ModuleFactory LinkClocker::Factory = ModuleFactory([]() { return new LinkClocker(); });
 
 }  // namespace bluetooth::hal

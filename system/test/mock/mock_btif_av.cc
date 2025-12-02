@@ -26,6 +26,7 @@
 
 #include <cstdint>
 
+#include "stack/include/avdtc_api.h"
 #include "test/common/mock_functions.h"
 
 // Original usings
@@ -73,7 +74,6 @@ struct btif_av_stream_started_ready btif_av_stream_started_ready;
 struct btif_av_stream_stop btif_av_stream_stop;
 struct btif_av_stream_suspend btif_av_stream_suspend;
 struct btif_debug_av_dump btif_debug_av_dump;
-struct dump_av_sm_event_name dump_av_sm_event_name;
 
 }  // namespace btif_av
 }  // namespace mock
@@ -108,7 +108,6 @@ bt_status_t btif_av_source_execute_service::return_value = BT_STATUS_SUCCESS;
 bool btif_av_src_sink_coexist_enabled::return_value = false;
 bool btif_av_stream_ready::return_value = false;
 bool btif_av_stream_started_ready::return_value = false;
-const char* dump_av_sm_event_name::return_value = nullptr;
 
 }  // namespace btif_av
 }  // namespace mock
@@ -265,9 +264,36 @@ void btif_debug_av_dump(int fd) {
   inc_func_call_count(__func__);
   test::mock::btif_av::btif_debug_av_dump(fd);
 }
-const char* dump_av_sm_event_name(int event) {
-  inc_func_call_count(__func__);
-  return test::mock::btif_av::dump_av_sm_event_name(event);
-}
 // Mocked functions complete
 // END mockcify generation
+
+std::string btav_a2dp_codec_info_t::ToString() const {
+  std::string result_string;
+  auto out = std::back_inserter(result_string);
+
+  std::format_to(out,
+                 "btav_a2dp_codec_info_t: {{\n"
+                 "  name: {}\n"
+                 "  codec_id: {}\n"
+                 "  codec_capabilities: {{ {} }}\n"
+                 "  lossless: {}\n",
+                 name, bluetooth::a2dp::CodecIdToString(codec_id), codec_capabilities.ToString(),
+                 lossless);
+
+  std::format_to(out, "  media_codec_capabilites: [\n    ");
+
+  for (size_t i = 0; i < AVDT_CODEC_SIZE; ++i) {
+    std::format_to(out, "0x{:02x}", static_cast<unsigned int>(media_codec_capabilites[i]));
+    if (i < AVDT_CODEC_SIZE - 1) {
+      std::format_to(out, ", ");
+      if ((i + 1) % 8 == 0) {
+        std::format_to(out, "\n    ");
+      }
+    }
+  }
+
+  std::format_to(out, "\n  ]");
+  std::format_to(out, "\n}}");
+
+  return result_string;
+}

@@ -20,12 +20,19 @@
 
 #include <bluetooth/log.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+
 #include "audio_hal_client.h"
 #include "audio_hal_interface/le_audio_software.h"
 #include "bta/le_audio/codec_manager.h"
-#include "common/time_util.h"
-#include "os/log.h"
-#include "osi/include/wakelock.h"
+#include "bta_le_audio_api.h"
+#include "hardware/bluetooth.h"
+#include "le_audio/le_audio_types.h"
 #include "stack/include/main_thread.h"
 
 namespace bluetooth::le_audio {
@@ -46,10 +53,13 @@ public:
   size_t SendData(uint8_t* data, uint16_t size) override;
   void ConfirmStreamingRequest() override;
   void CancelStreamingRequest() override;
+  void SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                        int32_t priority) override;
   void UpdateRemoteDelay(uint16_t remote_delay_ms) override;
-  void UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) override;
+  void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) override;
   void SuspendedForReconfiguration() override;
   void ReconfigurationComplete() override;
+  void StreamSuspended() override;
 
   // Internal functionality
   SinkImpl() = default;
@@ -122,7 +132,7 @@ void SinkImpl::Release() {
   }
 }
 
-bool SinkImpl::OnResumeReq(bool start_media_task) {
+bool SinkImpl::OnResumeReq(bool /*start_media_task*/) {
   if (audioSinkCallbacks_ == nullptr) {
     log::error("audioSinkCallbacks_ not set");
     return false;
@@ -252,13 +262,8 @@ void SinkImpl::ConfirmStreamingRequest() {
     log::error("Audio HAL Audio source was not started!");
     return;
   }
-
   log::info("");
-  if (com::android::bluetooth::flags::leaudio_start_stream_race_fix()) {
-    halSourceInterface_->ConfirmStreamingRequestV2();
-  } else {
-    halSourceInterface_->ConfirmStreamingRequest();
-  }
+  halSourceInterface_->ConfirmStreamingRequest();
 }
 
 void SinkImpl::SuspendedForReconfiguration() {
@@ -281,6 +286,16 @@ void SinkImpl::ReconfigurationComplete() {
   halSourceInterface_->ReconfigurationComplete();
 }
 
+void SinkImpl::StreamSuspended() {
+  if ((halSourceInterface_ == nullptr) || (le_audio_source_hal_state != HAL_STARTED)) {
+    log::error("Audio HAL Audio source was not started!");
+    return;
+  }
+
+  log::info("");
+  halSourceInterface_->StreamSuspended();
+}
+
 void SinkImpl::CancelStreamingRequest() {
   if ((halSourceInterface_ == nullptr) || (le_audio_source_hal_state != HAL_STARTED)) {
     log::error("Audio HAL Audio source was not started!");
@@ -288,11 +303,18 @@ void SinkImpl::CancelStreamingRequest() {
   }
 
   log::info("");
-  if (com::android::bluetooth::flags::leaudio_start_stream_race_fix()) {
-    halSourceInterface_->CancelStreamingRequestV2();
-  } else {
-    halSourceInterface_->CancelStreamingRequest();
+  halSourceInterface_->CancelStreamingRequest();
+}
+
+void SinkImpl::SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                                int32_t priority) {
+  if ((halSourceInterface_ == nullptr) || (le_audio_source_hal_state != HAL_STARTED)) {
+    log::error("Audio HAL Audio source was not started!");
+    return;
   }
+
+  log::info("");
+  halSourceInterface_->SetCodecPriority(codecId, priority);
 }
 
 void SinkImpl::UpdateRemoteDelay(uint16_t remote_delay_ms) {
@@ -305,7 +327,7 @@ void SinkImpl::UpdateRemoteDelay(uint16_t remote_delay_ms) {
   halSourceInterface_->SetRemoteDelay(remote_delay_ms);
 }
 
-void SinkImpl::UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) {
+void SinkImpl::UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) {
   if ((halSourceInterface_ == nullptr) || (le_audio_source_hal_state != HAL_STARTED)) {
     log::error("Audio HAL Audio source was not started!");
     return;
@@ -328,7 +350,7 @@ std::unique_ptr<LeAudioSinkAudioHalClient> LeAudioSinkAudioHalClient::AcquireUni
   return std::move(impl);
 }
 
-void LeAudioSinkAudioHalClient::DebugDump(int fd) {
+void LeAudioSinkAudioHalClient::DebugDump(int /*fd*/) {
   /* TODO: Add some statistic for LeAudioSink Audio HAL interface */
 }
 }  // namespace bluetooth::le_audio

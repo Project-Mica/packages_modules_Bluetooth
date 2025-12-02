@@ -20,6 +20,7 @@
 #include <base/location.h>
 #include <base/threading/platform_thread.h>
 #include <bluetooth/log.h>
+#include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 #include <utility>
@@ -105,14 +106,19 @@ bt_status_t btif_transfer_context(tBTIF_CBACK* p_cback, uint16_t event, char* p_
  * the JNI message loop.
  **/
 bt_status_t do_in_jni_thread(base::OnceClosure task) {
-  if (!jni_thread.DoInThread(FROM_HERE, std::move(task))) {
+  if (!jni_thread.DoInThread(std::move(task))) {
     log::error("Post task to task runner failed!");
     return BT_STATUS_JNI_THREAD_ATTACH_ERROR;
   }
   return BT_STATUS_SUCCESS;
 }
 
-bool is_on_jni_thread() { return jni_thread.GetThreadId() == PlatformThread::CurrentId(); }
+bool is_on_jni_thread() {
+  if (com_android_bluetooth_flags_replace_message_loop_thread_with_gd_handler()) {
+    return jni_thread.IsRunningOnSameThread();
+  }
+  return jni_thread.GetThreadId() == PlatformThread::CurrentId();
+}
 
 static void do_post_on_bt_jni(BtJniClosure closure) { closure(); }
 

@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/bt_transport.h>
+
 #include <cstdint>
 
 #include "stack/include/bt_dev_class.h"
@@ -25,8 +28,6 @@
 #include "stack/include/btm_ble_sec_api_types.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/hci_error_code.h"
-#include "types/bt_transport.h"
-#include "types/raw_address.h"
 
 /****************************************
  *  Security Manager Callback Functions
@@ -110,8 +111,8 @@ typedef struct {
                                    tBTM_SEC_CALLBACK* p_callback, void* p_ref_data,
                                    tBTM_BLE_SEC_ACT sec_act);
   bool (*BTM_IsEncrypted)(const RawAddress& bd_addr, tBT_TRANSPORT transport);
-  bool (*BTM_SecIsSecurityPending)(const RawAddress& bd_addr);
-  bool (*BTM_IsLinkKeyKnown)(const RawAddress& bd_addr, tBT_TRANSPORT transport);
+  bool (*BTM_SecIsLeSecurityPending)(const RawAddress& bd_addr);
+  bool (*BTM_IsBonded)(const RawAddress& bd_addr, tBT_TRANSPORT transport);
 
   // Secure service management
   bool (*BTM_SetSecurityLevel)(bool is_originator, const char* p_name, uint8_t service_id,
@@ -141,8 +142,9 @@ typedef struct {
   // remote name request related APIs
   // TODO: remove them from this structure
   const char* (*BTM_SecReadDevName)(const RawAddress& bd_addr);
-  bool (*BTM_SecAddRmtNameNotifyCallback)(tBTM_RMT_NAME_CALLBACK* p_callback);
-  bool (*BTM_SecDeleteRmtNameNotifyCallback)(tBTM_RMT_NAME_CALLBACK* p_callback);
+  DEV_CLASS (*BTM_SecReadDevClass)(const RawAddress& bd_addr);
+
+  tBTM_STATUS (*BTM_SecReportBondLoss)(const RawAddress& bd_addr, tBT_TRANSPORT transport);
 } SecurityClientInterface;
 
 const SecurityClientInterface& get_security_client_interface();

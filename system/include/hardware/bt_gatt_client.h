@@ -17,8 +17,8 @@
 #ifndef ANDROID_INCLUDE_BT_GATT_CLIENT_H
 #define ANDROID_INCLUDE_BT_GATT_CLIENT_H
 
-#include <bluetooth/uuid.h>
-#include <raw_address.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 #include <stdint.h>
 
 #include "bt_common_types.h"
@@ -94,16 +94,12 @@ typedef void (*register_client_callback)(int status, int client_if,
                                          const bluetooth::Uuid& app_uuid);
 
 /** GATT open callback invoked in response to open */
-typedef void (*connect_callback)(int conn_id, int status, int client_if, const RawAddress& bda);
+typedef void (*connect_callback)(int conn_id, int status, int client_if, int transport,
+                                 const RawAddress& bda);
 
 /** Callback invoked in response to close */
-typedef void (*disconnect_callback)(int conn_id, int status, int client_if, const RawAddress& bda);
-
-/**
- * Invoked in response to search_service when the GATT service search
- * has been completed.
- */
-typedef void (*search_complete_callback)(int conn_id, int status);
+typedef void (*disconnect_callback)(int conn_id, int status, int client_if, int transport,
+                                    const RawAddress& bda);
 
 /** Callback invoked in response to (de)register_for_notification */
 typedef void (*register_for_notification_callback)(int conn_id, int registered, int status,
@@ -179,7 +175,6 @@ typedef struct {
   register_client_callback register_client_cb;
   connect_callback open_cb;
   disconnect_callback close_cb;
-  search_complete_callback search_complete_cb;
   register_for_notification_callback register_for_notification_cb;
   notify_callback notify_cb;
   read_characteristic_callback read_characteristic_cb;
@@ -203,14 +198,15 @@ typedef struct {
 
 typedef struct {
   /** Registers a GATT client application with the stack */
-  bt_status_t (*register_client)(const bluetooth::Uuid& uuid, bool eatt_support);
+  bt_status_t (*register_client)(const bluetooth::Uuid& uuid, const char* name, bool eatt_support);
 
   /** Unregister a client application from the stack */
   bt_status_t (*unregister_client)(int client_if);
 
   /** Create a connection to a remote LE or dual-mode device */
   bt_status_t (*connect)(int client_if, const RawAddress& bd_addr, uint8_t addr_type,
-                         bool is_direct, int transport, bool opportunistic, int initiating_phys);
+                         bool is_direct, int transport, bool opportunistic, int initiating_phys,
+                         int preferred_mtu, bool prefer_relax_mode);
 
   /** Disconnect a remote device or cancel a pending connection */
   bt_status_t (*disconnect)(int client_if, const RawAddress& bd_addr, int conn_id);
@@ -284,13 +280,9 @@ typedef struct {
   /** Test mode interface */
   bt_status_t (*test_command)(int command, const btgatt_test_params_t& params);
 
-  /** Get gatt db content */
-  bt_status_t (*get_gatt_db)(int conn_id);
-
   /** Request a BLE subrate request procedure */
   bt_status_t (*subrate_request)(const RawAddress& bd_addr, int subrate_min, int subrate_max,
                                  int max_latency, int cont_num, int timeout);
-
 } btgatt_client_interface_t;
 
 __END_DECLS

@@ -33,12 +33,15 @@
 #include <base/functional/bind.h>
 #include <base/threading/platform_thread.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/uuid.h>
 #include <com_android_bluetooth_flags.h>
 #include <signal.h>
 #include <sys/types.h>
 
 #include <cstdint>
 
+#include "btif/include/btif_api.h"
 #include "btif/include/btif_common.h"
 #include "btif/include/btif_config.h"
 #include "btif/include/btif_dm.h"
@@ -50,8 +53,9 @@
 #include "btif/include/stack_manager_t.h"
 #include "common/message_loop_thread.h"
 #include "device/include/device_iot_config.h"
-#include "hci/controller_interface.h"
+#include "hci/controller.h"
 #include "internal_include/bt_target.h"
+#include "lpp/lpp_offload_interface.h"
 #include "main/shim/entry.h"
 #include "main/shim/helpers.h"
 #include "osi/include/allocator.h"
@@ -61,12 +65,8 @@
 #include "stack/include/btm_ble_api.h"
 #include "stack/include/btm_client_interface.h"
 #include "storage/config_keys.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
-using base::PlatformThread;
 using bluetooth::Uuid;
-using bluetooth::common::MessageLoopThread;
 using namespace bluetooth;
 
 /*******************************************************************************
@@ -78,7 +78,7 @@ using namespace bluetooth;
 #if defined(TARGET_FLOSS)
 #define BTE_DID_CONF_FILE "/var/lib/bluetooth/bt_did.conf"
 #elif defined(__ANDROID__)
-#define BTE_DID_CONF_FILE "/apex/com.android.btservices/etc/bluetooth/bt_did.conf"
+#define BTE_DID_CONF_FILE "/apex/com.android.bt/etc/bluetooth/bt_did.conf"
 #else  // !defined(__ANDROID__)
 #define BTE_DID_CONF_FILE "bt_did.conf"
 #endif  // defined(__ANDROID__)
@@ -107,12 +107,6 @@ static base::AtExitManager* exit_manager;
 static uid_set_t* uid_set;
 
 /*******************************************************************************
- *  Externs
- ******************************************************************************/
-void btif_dm_enable_service(tBTA_SERVICE_ID service_id, bool enable);
-void btif_dm_load_local_oob(void);
-
-/*******************************************************************************
  *
  * Function         btif_is_dut_mode
  *
@@ -130,7 +124,7 @@ bool btif_is_dut_mode() { return btif_dut_mode == 1; }
  *
  * Description      checks if main adapter is fully enabled
  *
- * Returns          1 if fully enabled, otherwize 0
+ * Returns          1 if fully enabled, otherwise 0
  *
  ******************************************************************************/
 
@@ -138,7 +132,10 @@ int btif_is_enabled(void) {
   return (!btif_is_dut_mode()) && (stack_manager_get_interface()->get_stack_is_running());
 }
 
-void btif_init_ok() { btif_dm_load_ble_local_keys(); }
+void btif_init_ok() {
+  btif_dm_load_ble_local_keys();
+  btif_storage_migrate_services();
+}
 
 /*******************************************************************************
  *
@@ -207,26 +204,21 @@ void btif_enable_bluetooth_evt() {
 
   GetInterfaceToProfiles()->onBluetoothEnabled();
 
-  if (!com::android::bluetooth::flags::load_did_config_from_sysprops()) {
-    bte_load_did_conf(BTE_DID_CONF_FILE);
-  } else {
-    tSDP_DI_RECORD record = {
-            .vendor =
-                    uint16_t(android::sysprop::bluetooth::DeviceIDProperties::vendor_id().value_or(
-                            LMP_COMPID_GOOGLE)),
-            .vendor_id_source = uint16_t(
-                    android::sysprop::bluetooth::DeviceIDProperties::vendor_id_source().value_or(
-                            DI_VENDOR_ID_SOURCE_BTSIG)),
-            .product = uint16_t(
-                    android::sysprop::bluetooth::DeviceIDProperties::product_id().value_or(0)),
-            .primary_record = true,
-    };
+  tSDP_DI_RECORD record = {
+          .vendor = uint16_t(android::sysprop::bluetooth::DeviceIDProperties::vendor_id().value_or(
+                  LMP_COMPID_GOOGLE)),
+          .vendor_id_source = uint16_t(
+                  android::sysprop::bluetooth::DeviceIDProperties::vendor_id_source().value_or(
+                          DI_VENDOR_ID_SOURCE_BTSIG)),
+          .product = uint16_t(
+                  android::sysprop::bluetooth::DeviceIDProperties::product_id().value_or(0)),
+          .primary_record = true,
+  };
 
-    uint32_t record_handle;
-    tBTA_STATUS status = BTA_DmSetLocalDiRecord(&record, &record_handle);
-    if (status != BTA_SUCCESS) {
-      log::error("unable to set device ID record error {}.", bta_status_text(status));
-    }
+  uint32_t record_handle;
+  tBTA_STATUS status = BTA_DmSetLocalDiRecord(&record, &record_handle);
+  if (status != BTA_SUCCESS) {
+    log::error("unable to set device ID record error {}.", bta_status_text(status));
   }
 
   btif_dm_load_local_oob();
@@ -299,15 +291,14 @@ void btif_dut_mode_send(uint16_t opcode, uint8_t* buf, uint8_t len) {
  ****************************************************************************/
 
 static bt_status_t btif_in_get_adapter_properties(void) {
-  const static uint32_t NUM_ADAPTER_PROPERTIES = 5;
+  static const uint32_t NUM_ADAPTER_PROPERTIES = 5;
   bt_property_t properties[NUM_ADAPTER_PROPERTIES];
   uint32_t num_props = 0;
 
   RawAddress addr;
   bt_bdname_t name;
-  bt_scan_mode_t mode;
   uint32_t disc_timeout;
-  RawAddress bonded_devices[BTM_SEC_MAX_DEVICE_RECORDS];
+  tBLE_BD_ADDR_SERIALIZED serialized_bonded_devices[BTM_SEC_MAX_DEVICE_RECORDS];
   Uuid local_uuids[BT_MAX_NUM_UUIDS];
   bt_status_t status;
 
@@ -333,7 +324,7 @@ static bt_status_t btif_in_get_adapter_properties(void) {
 
   /* BONDED_DEVICES */
   BTIF_STORAGE_FILL_PROPERTY(&properties[num_props], BT_PROPERTY_ADAPTER_BONDED_DEVICES,
-                             sizeof(bonded_devices), bonded_devices);
+                             sizeof(serialized_bonded_devices), serialized_bonded_devices);
   btif_storage_get_adapter_property(&properties[num_props]);
   num_props++;
 
@@ -349,12 +340,13 @@ static bt_status_t btif_in_get_adapter_properties(void) {
 }
 
 static bt_status_t btif_in_get_remote_device_properties(RawAddress* bd_addr) {
-  bt_property_t remote_properties[8];
+  bt_property_t remote_properties[10];
   uint32_t num_props = 0;
 
   bt_bdname_t name, alias;
   uint32_t cod, devtype;
   Uuid remote_uuids[BT_MAX_NUM_UUIDS];
+  Uuid remote_uuids_le[BT_MAX_NUM_UUIDS];
 
   memset(remote_properties, 0, sizeof(remote_properties));
   BTIF_STORAGE_FILL_PROPERTY(&remote_properties[num_props], BT_PROPERTY_BDNAME, sizeof(name),
@@ -378,18 +370,29 @@ static bt_status_t btif_in_get_remote_device_properties(RawAddress* bd_addr) {
   num_props++;
 
   BTIF_STORAGE_FILL_PROPERTY(&remote_properties[num_props], BT_PROPERTY_UUIDS, sizeof(remote_uuids),
-                             remote_uuids);
+                             &remote_uuids);
+  btif_storage_get_remote_device_property(bd_addr, &remote_properties[num_props]);
+  num_props++;
+
+  BTIF_STORAGE_FILL_PROPERTY(&remote_properties[num_props], BT_PROPERTY_UUIDS_LE,
+                             sizeof(remote_uuids_le), &remote_uuids_le);
+  btif_storage_get_remote_device_property(bd_addr, &remote_properties[num_props]);
+  num_props++;
+
+  tBLE_ADDR_TYPE addr_type = BLE_ADDR_PUBLIC;
+  BTIF_STORAGE_FILL_PROPERTY(&remote_properties[num_props], BT_PROPERTY_REMOTE_ADDR_TYPE,
+                             sizeof(addr_type), &addr_type);
   btif_storage_get_remote_device_property(bd_addr, &remote_properties[num_props]);
   num_props++;
 
   GetInterfaceToProfiles()->events->invoke_remote_device_properties_cb(
-          BT_STATUS_SUCCESS, *bd_addr, num_props, remote_properties);
+          BT_STATUS_SUCCESS, *bd_addr, (uint8_t)addr_type, num_props, remote_properties);
 
   return BT_STATUS_SUCCESS;
 }
 
 static void btif_core_storage_adapter_write(bt_property_t* prop) {
-  log::verbose("type: {}, len {}, {}", prop->type, prop->len, fmt::ptr(prop->val));
+  log::verbose("type: {}, len {}, {}", prop->type, prop->len, std::format_ptr(prop->val));
   bt_status_t status = btif_storage_set_adapter_property(prop);
   GetInterfaceToProfiles()->events->invoke_adapter_properties_cb(status, 1, prop);
 }
@@ -397,10 +400,12 @@ static void btif_core_storage_adapter_write(bt_property_t* prop) {
 void btif_adapter_properties_evt(bt_status_t status, uint32_t num_props, bt_property_t* p_props) {
   GetInterfaceToProfiles()->events->invoke_adapter_properties_cb(status, num_props, p_props);
 }
-void btif_remote_properties_evt(bt_status_t status, RawAddress* remote_addr, uint32_t num_props,
+
+void btif_remote_properties_evt(bt_status_t status, RawAddress* remote_addr,
+                                tBLE_ADDR_TYPE addr_type, uint32_t num_props,
                                 bt_property_t* p_props) {
-  GetInterfaceToProfiles()->events->invoke_remote_device_properties_cb(status, *remote_addr,
-                                                                       num_props, p_props);
+  GetInterfaceToProfiles()->events->invoke_remote_device_properties_cb(
+          status, *remote_addr, addr_type, num_props, p_props);
 }
 
 /*******************************************************************************
@@ -430,10 +435,11 @@ void btif_get_adapter_property(bt_property_type_t type) {
 
   bt_status_t status = BT_STATUS_SUCCESS;
   char buf[512];
-  bt_property_t prop;
-  prop.type = type;
-  prop.val = (void*)buf;
-  prop.len = sizeof(buf);
+  bt_property_t prop{
+          .type = type,
+          .len = sizeof(buf),
+          .val = (void*)buf,
+  };
   if (prop.type == BT_PROPERTY_LOCAL_LE_FEATURES) {
     tBTM_BLE_VSC_CB cmn_vsc_cb;
     bt_local_le_features_t local_le_features;
@@ -462,7 +468,7 @@ void btif_get_adapter_property(bt_property_type_t type) {
     auto controller = bluetooth::shim::GetController();
 
     if (controller->SupportsBleExtendedAdvertising()) {
-      local_le_features.max_adv_instance = controller->GetLeNumberOfSupportedAdverisingSets();
+      local_le_features.max_adv_instance = controller->GetLeNumberOfSupportedAdvertisingSets();
     }
     local_le_features.le_2m_phy_supported = controller->SupportsBle2mPhy();
     local_le_features.le_coded_phy_supported = controller->SupportsBleCodedPhy();
@@ -520,6 +526,16 @@ void btif_get_adapter_property(bt_property_type_t type) {
         log::verbose("Don't support Dynamic Audio Buffer");
       }
     }
+  } else if (prop.type == BT_PROPERTY_LPP_OFFLOAD_FEATURES) {
+    bt_lpp_offload_features_t lpp_offload_features;
+    hal::SocketCapabilities socket_offload_capabilities =
+            bluetooth::shim::GetLppOffloadManager()->GetSocketCapabilities();
+    lpp_offload_features.number_of_supported_offloaded_le_coc_sockets =
+            socket_offload_capabilities.le_coc_capabilities.number_of_supported_sockets;
+    lpp_offload_features.number_of_supported_offloaded_rfcomm_sockets =
+            socket_offload_capabilities.rfcomm_capabilities.number_of_supported_sockets;
+    prop.len = sizeof(bt_lpp_offload_features_t);
+    memcpy(prop.val, &lpp_offload_features, prop.len);
   } else {
     status = btif_storage_get_adapter_property(&prop);
   }
@@ -560,7 +576,7 @@ void btif_set_scan_mode(bt_scan_mode_t mode) {
 
 void btif_set_adapter_property(bt_property_t* property) {
   log::verbose("btif_set_adapter_property type: {}, len {}, {}", property->type, property->len,
-               fmt::ptr(property->val));
+               std::format_ptr(property->val));
 
   switch (property->type) {
     case BT_PROPERTY_BDNAME: {
@@ -602,8 +618,13 @@ void btif_get_remote_device_property(RawAddress remote_addr, bt_property_type_t 
   prop.len = sizeof(buf);
 
   bt_status_t status = btif_storage_get_remote_device_property(&remote_addr, &prop);
-  GetInterfaceToProfiles()->events->invoke_remote_device_properties_cb(status, remote_addr, 1,
-                                                                       &prop);
+
+  tBLE_ADDR_TYPE addr_type = BLE_ADDR_PUBLIC;
+  bt_property_t addr_type_prop = {BT_PROPERTY_REMOTE_ADDR_TYPE, sizeof(addr_type), &addr_type};
+  btif_storage_get_remote_device_property(&remote_addr, &addr_type_prop);
+
+  GetInterfaceToProfiles()->events->invoke_remote_device_properties_cb(status, remote_addr,
+                                                                       addr_type, 1, &prop);
 }
 
 /*******************************************************************************

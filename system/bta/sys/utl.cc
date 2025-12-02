@@ -46,7 +46,7 @@
 int16_t utl_str2int(const char* p_s) {
   int32_t val = 0;
 
-  for (; *p_s == ' ' && *p_s != 0; p_s++)
+  for (; *p_s == ' '; p_s++)
     ;
 
   if (*p_s == 0) {
@@ -100,9 +100,8 @@ int utl_strucmp(const char* p_s, const char* p_t) {
   /* if p_t hit null first, no match */
   if (*p_t == 0 && *p_s != 0) {
     return 1;
-  }
-  /* else p_s hit null first, count as match */
-  else {
+  } else {
+    /* else p_s hit null first, count as match */
     return 0;
   }
 }

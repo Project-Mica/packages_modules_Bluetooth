@@ -81,7 +81,7 @@ class RequestGetMessagesListingForOwnNumber extends Request {
         }
 
         /** Returns false if start of window exceeds range; o.w. returns true. */
-        public boolean moveWindow() {
+        boolean moveWindow() {
             if (mListStartOffset > sListStartOffsetUpperLimit) {
                 return false;
             }
@@ -97,23 +97,23 @@ class RequestGetMessagesListingForOwnNumber extends Request {
             return true;
         }
 
-        public void reset() {
+        void reset() {
             mListStartOffset = LIST_START_OFFSET_INITIAL;
             mMaxListCount = MAX_LIST_COUNT_INITIAL;
         }
 
-        public int getStartOffset() {
+        int getStartOffset() {
             return mListStartOffset;
         }
 
-        public int getMaxCount() {
+        int getMaxCount() {
             return mMaxListCount;
         }
     }
 
-    private MessagesSlidingWindow mMessageListingWindow;
+    private final MessagesSlidingWindow mMessageListingWindow;
 
-    private ObexAppParameters mOap;
+    private final ObexAppParameters mOap;
 
     private int mFolderCounter;
     private boolean mSearchCompleted;
@@ -243,7 +243,7 @@ class RequestGetMessagesListingForOwnNumber extends Request {
                         + (" maxCount=" + maxCount));
     }
 
-    private byte messageTypeBasedOnFolder(String folderName) {
+    private static byte messageTypeBasedOnFolder(String folderName) {
         byte messageType =
                 (byte)
                         (MessagesFilter.MESSAGE_TYPE_SMS_GSM

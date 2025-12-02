@@ -1,5 +1,5 @@
 /*
- * Copyright 2019 The Android Open Source Project
+ * Copyright (C) 2019 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -43,6 +43,11 @@ static void maybe_populate_list() {
 bool uses_command_status(OpCode code) {
   maybe_populate_list();
   return commands_that_use_status.find(code) != commands_that_use_status.end();
+}
+
+bool uses_command_status_or_complete(OpCode code) {
+  bool is_vendor_specific = (static_cast<int>(code) >> 10) == 0x3f;
+  return is_vendor_specific;
 }
 
 }  // namespace fuzz

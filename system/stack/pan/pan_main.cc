@@ -25,20 +25,20 @@
 
 #define LOG_TAG "pan"
 
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 #include <string.h>  // memset
 
 #include <cstdint>
 
-#include "os/log.h"
+#include "internal_include/bt_target.h"
 #include "osi/include/allocator.h"
+#include "pan_api.h"
 #include "stack/include/bnep_api.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/pan/pan_int.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 using bluetooth::Uuid;

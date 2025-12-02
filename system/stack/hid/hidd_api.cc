@@ -28,21 +28,25 @@
 #include "hidd_api.h"
 
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/address.h>
 #include <frameworks/proto_logging/stats/enums/bluetooth/enums.pb.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <cstdint>
+
+#include "hid_conn.h"
 #include "hidd_int.h"
 #include "hiddefs.h"
-#include "os/log.h"
+#include "internal_include/bt_target.h"
 #include "osi/include/allocator.h"
 #include "stack/include/bt_psm_types.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/sdp_api.h"
 #include "stack/include/sdpdefs.h"
-#include "stack/include/stack_metrics_logging.h"
-#include "types/raw_address.h"
+#include "stack/sdp/sdp_discovery_db.h"
 
 using namespace bluetooth;
 using namespace bluetooth::legacy::stack::sdp;
@@ -79,12 +83,12 @@ tHID_STATUS HID_DevRegister(tHID_DEV_HOST_CALLBACK* host_cback) {
   log::verbose("");
 
   if (hd_cb.reg_flag) {
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_ALREADY_REGISTERED, 1);
+    bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HIDD_ERR_ALREADY_REGISTERED);
     return HID_ERR_ALREADY_REGISTERED;
   }
 
   if (host_cback == NULL) {
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_HOST_CALLBACK_NULL, 1);
+    bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HIDD_ERR_HOST_CALLBACK_NULL);
     return HID_ERR_INVALID_PARAM;
   }
 
@@ -118,8 +122,8 @@ tHID_STATUS HID_DevDeregister(void) {
   log::verbose("");
 
   if (!hd_cb.reg_flag) {
-    log_counter_metrics(
-            android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_NOT_REGISTERED_AT_DEREGISTER, 1);
+    bluetooth::metrics::Counter(
+            bluetooth::metrics::CounterKey::HIDD_ERR_NOT_REGISTERED_AT_DEREGISTER);
     return HID_ERR_NOT_REGISTERED;
   }
 
@@ -253,37 +257,44 @@ tHID_STATUS HID_DevAddRecord(uint32_t handle, char* p_name, char* p_description,
     {
       static uint8_t cdt = 0x22;
       uint8_t* p_buf;
-      uint8_t seq_len = 4 + desc_len;
+
+      uint16_t seq_len = ((desc_len > 255) ? 5 : 4) + desc_len;
+      uint16_t buf_len = seq_len + 3;
 
       if (desc_len > HIDD_APP_DESCRIPTOR_LEN) {
         log::error("descriptor length = {}, larger than max {}", desc_len, HIDD_APP_DESCRIPTOR_LEN);
-        log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::
-                                    HIDD_ERR_NOT_REGISTERED_DUE_TO_DESCRIPTOR_LENGTH,
-                            1);
+        bluetooth::metrics::Counter(
+                bluetooth::metrics::CounterKey::HIDD_ERR_NOT_REGISTERED_DUE_TO_DESCRIPTOR_LENGTH);
         return HID_ERR_NOT_REGISTERED;
       };
 
-      p_buf = (uint8_t*)osi_malloc(HIDD_APP_DESCRIPTOR_LEN + 6);
+      p_buf = (uint8_t*)osi_malloc(buf_len);
 
       if (p_buf == NULL) {
-        log::error("Buffer allocation failure for size = 2048");
-        log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::
-                                    HIDD_ERR_NOT_REGISTERED_DUE_TO_BUFFER_ALLOCATION,
-                            1);
+        log::error("Buffer allocation failure for size = {}", buf_len);
+        bluetooth::metrics::Counter(
+                bluetooth::metrics::CounterKey::HIDD_ERR_NOT_REGISTERED_DUE_TO_BUFFER_ALLOCATION);
         return HID_ERR_NOT_REGISTERED;
       }
 
       p = p_buf;
 
-      UINT8_TO_BE_STREAM(p, (DATA_ELE_SEQ_DESC_TYPE << 3) | SIZE_IN_NEXT_BYTE);
+      UINT8_TO_BE_STREAM(p, (DATA_ELE_SEQ_DESC_TYPE << 3) | SIZE_IN_NEXT_WORD);
 
-      UINT8_TO_BE_STREAM(p, seq_len);
+      UINT16_TO_BE_STREAM(p, seq_len);
 
       UINT8_TO_BE_STREAM(p, (UINT_DESC_TYPE << 3) | SIZE_ONE_BYTE);
       UINT8_TO_BE_STREAM(p, cdt);
 
-      UINT8_TO_BE_STREAM(p, (TEXT_STR_DESC_TYPE << 3) | SIZE_IN_NEXT_BYTE);
-      UINT8_TO_BE_STREAM(p, desc_len);
+      // small descriptors should be written with SIZE_IN_NEXT_BYTE to preserve compatibility
+      if (desc_len > 255) {
+        UINT8_TO_BE_STREAM(p, (TEXT_STR_DESC_TYPE << 3) | SIZE_IN_NEXT_WORD);
+        UINT16_TO_BE_STREAM(p, desc_len);
+      } else {
+        UINT8_TO_BE_STREAM(p, (TEXT_STR_DESC_TYPE << 3) | SIZE_IN_NEXT_BYTE);
+        UINT8_TO_BE_STREAM(p, desc_len);
+      }
+
       ARRAY_TO_BE_STREAM(p, p_desc_data, (int)desc_len);
 
       result &= get_legacy_stack_sdp_api()->handle.SDP_AddAttribute(
@@ -333,8 +344,7 @@ tHID_STATUS HID_DevAddRecord(uint32_t handle, char* p_name, char* p_description,
 
   if (!result) {
     log::error("failed to complete SDP record");
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_NOT_REGISTERED_AT_SDP,
-                        1);
+    bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HIDD_ERR_NOT_REGISTERED_AT_SDP);
     return HID_ERR_NOT_REGISTERED;
   }
 
@@ -363,8 +373,7 @@ tHID_STATUS HID_DevSendReport(uint8_t channel, uint8_t type, uint8_t id, uint16_
     return hidd_conn_send_data(HID_CHANNEL_INTR, HID_TRANS_DATA, HID_PAR_REP_TYPE_INPUT, id, len,
                                p_data);
   }
-  log_counter_metrics(
-          android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_INVALID_PARAM_SEND_REPORT, 1);
+  bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HIDD_ERR_INVALID_PARAM_SEND_REPORT);
   return HID_ERR_INVALID_PARAM;
 }
 
@@ -431,19 +440,18 @@ tHID_STATUS HID_DevUnplugDevice(const RawAddress& addr) {
  ******************************************************************************/
 tHID_STATUS HID_DevConnect(void) {
   if (!hd_cb.reg_flag) {
-    log_counter_metrics(
-            android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_NOT_REGISTERED_AT_CONNECT, 1);
+    bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HIDD_ERR_NOT_REGISTERED_AT_CONNECT);
     return HID_ERR_NOT_REGISTERED;
   }
 
   if (!hd_cb.device.in_use) {
-    log_counter_metrics(
-            android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_DEVICE_NOT_IN_USE_AT_CONNECT, 1);
+    bluetooth::metrics::Counter(
+            bluetooth::metrics::CounterKey::HIDD_ERR_DEVICE_NOT_IN_USE_AT_CONNECT);
     return HID_ERR_INVALID_PARAM;
   }
 
   if (hd_cb.device.state != HIDD_DEV_NO_CONN) {
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_ALREADY_CONN, 1);
+    bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HIDD_ERR_ALREADY_CONN);
     return HID_ERR_ALREADY_CONN;
   }
 
@@ -461,15 +469,14 @@ tHID_STATUS HID_DevConnect(void) {
  ******************************************************************************/
 tHID_STATUS HID_DevDisconnect(void) {
   if (!hd_cb.reg_flag) {
-    log_counter_metrics(
-            android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_NOT_REGISTERED_AT_DISCONNECT, 1);
+    bluetooth::metrics::Counter(
+            bluetooth::metrics::CounterKey::HIDD_ERR_NOT_REGISTERED_AT_DISCONNECT);
     return HID_ERR_NOT_REGISTERED;
   }
 
   if (!hd_cb.device.in_use) {
-    log_counter_metrics(
-            android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_DEVICE_NOT_IN_USE_AT_DISCONNECT,
-            1);
+    bluetooth::metrics::Counter(
+            bluetooth::metrics::CounterKey::HIDD_ERR_DEVICE_NOT_IN_USE_AT_DISCONNECT);
     return HID_ERR_INVALID_PARAM;
   }
 
@@ -479,11 +486,11 @@ tHID_STATUS HID_DevDisconnect(void) {
       tHID_STATUS ret = hidd_conn_disconnect();
       hd_cb.device.conn.conn_state = HID_CONN_STATE_UNUSED;
       hd_cb.callback(hd_cb.device.addr, HID_DHOST_EVT_CLOSE, HID_ERR_DISCONNECTING, NULL);
-      log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_DISCONNECTING, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::HIDD_ERR_DISCONNECTING);
       return ret;
     }
-    log_counter_metrics(
-            android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_NO_CONNECTION_AT_DISCONNECT, 1);
+    bluetooth::metrics::Counter(
+            bluetooth::metrics::CounterKey::HIDD_ERR_NO_CONNECTION_AT_DISCONNECT);
     return HID_ERR_NO_CONNECTION;
   }
 
@@ -552,8 +559,8 @@ tHID_STATUS HID_DevGetDevice(RawAddress* addr) {
   if (hd_cb.device.in_use) {
     *addr = hd_cb.device.addr;
   } else {
-    log_counter_metrics(
-            android::bluetooth::CodePathCounterKeyEnum::HIDD_ERR_NOT_REGISTERED_AT_GET_DEVICE, 1);
+    bluetooth::metrics::Counter(
+            bluetooth::metrics::CounterKey::HIDD_ERR_NOT_REGISTERED_AT_GET_DEVICE);
     return HID_ERR_NOT_REGISTERED;
   }
 

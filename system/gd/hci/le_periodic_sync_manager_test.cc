@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -69,6 +69,12 @@ public:
       prom->set_value();
       delete prom;
     }
+  }
+
+  void EnqueueCommand(std::unique_ptr<LeScanningCommandBuilder> /* command */,
+                      common::ContextualOnceCallback<void(
+                              CommandStatusOrCompleteView)> /* on_status_or_complete */) override {
+    FAIL();
   }
 
   void SetCommandFuture() {
@@ -163,6 +169,21 @@ protected:
                      "assert failed: thread_->GetReactor()->WaitForIdle(2s)");
   }
 
+  // Runs `f` on the thread used by the manager under test. This will block until `f` has completed.
+  template <typename F>
+  void DoInThread(F f) {
+    ASSERT_FALSE(thread_->IsSameThread());
+
+    std::promise<void> result;
+    handler_->Call(
+            [](F* f, std::promise<void>* result) {
+              (*f)();
+              result->set_value();
+            },
+            &f, &result);
+    result.get_future().wait();
+  }
+
   class MockCallbacks : public bluetooth::hci::ScanningCallback {
   public:
     MOCK_METHOD(void, OnScannerRegistered,
@@ -225,7 +246,7 @@ TEST_F(PeriodicSyncManagerTest, start_sync_test) {
   uint16_t skip = 0x04;
   uint16_t sync_timeout = 0x0A;
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, skip, sync_timeout);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, skip, sync_timeout); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto packet_view =
@@ -255,7 +276,7 @@ TEST_F(PeriodicSyncManagerTest, handle_advertising_sync_established_test) {
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -274,7 +295,8 @@ TEST_F(PeriodicSyncManagerTest, handle_advertising_sync_established_test) {
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
   sync_handler();
 }
 
@@ -294,7 +316,7 @@ TEST_F(PeriodicSyncManagerTest,
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -313,7 +335,8 @@ TEST_F(PeriodicSyncManagerTest,
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
   sync_handler();
 }
 
@@ -332,7 +355,7 @@ TEST_F(PeriodicSyncManagerTest, stop_sync_test) {
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -351,11 +374,12 @@ TEST_F(PeriodicSyncManagerTest, stop_sync_test) {
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   // StopSync
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StopSync(sync_handle);
+  DoInThread([&] { periodic_sync_manager_->StopSync(sync_handle); });
   packet = test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC);
   auto packet_view =
           LePeriodicAdvertisingTerminateSyncView::Create(LeScanningCommandView::Create(packet));
@@ -379,7 +403,7 @@ TEST_F(PeriodicSyncManagerTest, cancel_create_sync_test) {
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -392,7 +416,9 @@ TEST_F(PeriodicSyncManagerTest, cancel_create_sync_test) {
 
   // Cancel crate sync
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->CancelCreateSync(advertiser_sid, address_with_type.GetAddress());
+  DoInThread([&] {
+    periodic_sync_manager_->CancelCreateSync(advertiser_sid, address_with_type.GetAddress());
+  });
   packet = test_le_scanning_interface_->GetCommand(
           OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC_CANCEL);
   auto packet_view =
@@ -409,8 +435,10 @@ TEST_F(PeriodicSyncManagerTest, transfer_sync_test) {
   uint16_t connection_handle = 0x12;
   int pa_source = 0x01;
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->TransferSync(address, service_data, sync_handle, pa_source,
-                                       connection_handle);
+  DoInThread([&] {
+    periodic_sync_manager_->TransferSync(address, service_data, sync_handle, pa_source,
+                                         connection_handle);
+  });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER);
   auto packet_view =
@@ -438,8 +466,10 @@ TEST_F(PeriodicSyncManagerTest, sync_set_info_test) {
   uint16_t connection_handle = 0x12;
   int pa_source = 0x01;
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->SyncSetInfo(address, service_data, advertising_handle, pa_source,
-                                      connection_handle);
+  DoInThread([&] {
+    periodic_sync_manager_->SyncSetInfo(address, service_data, advertising_handle, pa_source,
+                                        connection_handle);
+  });
   auto packet = test_le_scanning_interface_->GetCommand(
           OpCode::LE_PERIODIC_ADVERTISING_SET_INFO_TRANSFER);
   auto packet_view =
@@ -467,7 +497,8 @@ TEST_F(PeriodicSyncManagerTest, sync_tx_parameters_test) {
   uint16_t timeout = 0x12;
   int reg_id = 0x01;
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->SyncTxParameters(address, mode, skip, timeout, reg_id);
+  DoInThread(
+          [&] { periodic_sync_manager_->SyncTxParameters(address, mode, skip, timeout, reg_id); });
   auto packet = test_le_scanning_interface_->GetCommand(
           OpCode::LE_SET_DEFAULT_PERIODIC_ADVERTISING_SYNC_TRANSFER_PARAMETERS);
   auto packet_view = LeSetDefaultPeriodicAdvertisingSyncTransferParametersView::Create(
@@ -496,7 +527,7 @@ TEST_F(PeriodicSyncManagerTest, handle_sync_lost_test) {
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -515,7 +546,8 @@ TEST_F(PeriodicSyncManagerTest, handle_sync_lost_test) {
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   EXPECT_CALL(mock_callbacks_, OnPeriodicSyncLost);
 
@@ -524,14 +556,12 @@ TEST_F(PeriodicSyncManagerTest, handle_sync_lost_test) {
 
   auto event_view2 = LePeriodicAdvertisingSyncLostView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder2)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncLost(event_view2);
+  DoInThread([&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncLost(event_view2); });
 
   sync_handler();
 }
 
-TEST_F_WITH_FLAGS(PeriodicSyncManagerTest, handle_advertising_sync_established_after_error_test,
-                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(TEST_BT,
-                                                      leaudio_broadcast_feature_support))) {
+TEST_F(PeriodicSyncManagerTest, handle_advertising_sync_established_after_error_test) {
   uint16_t sync_handle = 0x12;
   uint8_t advertiser_sid = 0x02;
   // start scan
@@ -549,7 +579,7 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest, handle_advertising_sync_established_a
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -574,13 +604,14 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest, handle_advertising_sync_established_a
           SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   // Second request with the same data but different id
   int request_id_2 = 0x02;
   request.request_id = request_id_2;
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   packet = test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   temp_view = LePeriodicAdvertisingCreateSyncView::Create(LeScanningCommandView::Create(packet));
   ASSERT_TRUE(temp_view.IsValid());
@@ -600,15 +631,14 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest, handle_advertising_sync_established_a
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder2)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   sync_handler();
 }
 
-TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
-                  handle_advertising_sync_established_after_create_command_error_test,
-                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(
-                          TEST_BT, leaudio_broadcast_assistant_handle_command_statuses))) {
+TEST_F(PeriodicSyncManagerTest,
+       handle_advertising_sync_established_after_create_command_error_test) {
   uint16_t sync_handle = 0x12;
   Address address;
   Address::FromString("00:11:22:33:44:55", address);
@@ -625,7 +655,7 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -649,7 +679,7 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
   request.request_id = request_id_2;
   request.advertiser_sid = advertiser_sid_2;
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   packet = test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   temp_view = LePeriodicAdvertisingCreateSyncView::Create(LeScanningCommandView::Create(packet));
   ASSERT_TRUE(temp_view.IsValid());
@@ -669,15 +699,14 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   sync_handler();
 }
 
-TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
-                  handle_advertising_sync_established_after_cancel_command_error_test,
-                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(
-                          TEST_BT, leaudio_broadcast_assistant_handle_command_statuses))) {
+TEST_F(PeriodicSyncManagerTest,
+       handle_advertising_sync_established_after_cancel_command_error_test) {
   uint16_t sync_handle = 0x12;
   Address address;
   Address::FromString("00:11:22:33:44:55", address);
@@ -694,7 +723,7 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -712,7 +741,7 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
           .Times(1);
 
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->OnStartSyncTimeout();
+  DoInThread([&] { periodic_sync_manager_->OnStartSyncTimeout(); });
   packet = test_le_scanning_interface_->GetCommand(
           OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC_CANCEL);
   auto temp_view2 =
@@ -730,7 +759,7 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
   request.request_id = request_id_2;
   request.advertiser_sid = advertiser_sid_2;
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   packet = test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   temp_view = LePeriodicAdvertisingCreateSyncView::Create(LeScanningCommandView::Create(packet));
   ASSERT_TRUE(temp_view.IsValid());
@@ -750,13 +779,14 @@ TEST_F_WITH_FLAGS(PeriodicSyncManagerTest,
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder2)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   sync_handler();
 }
 
 TEST_F(PeriodicSyncManagerTest, onStartSyncTimeout_callWithoutPendingRequestsAndPeriodicSyncs) {
-  periodic_sync_manager_->OnStartSyncTimeout();
+  DoInThread([&] { periodic_sync_manager_->OnStartSyncTimeout(); });
   sync_handler();
 }
 
@@ -766,8 +796,8 @@ TEST_F(PeriodicSyncManagerTest, onStartSyncTimeout_callWithoutPeriodicSyncs) {
   Address::FromString("00:11:22:33:44:55", address);
   AddressWithType address_with_type = AddressWithType(address, AddressType::PUBLIC_DEVICE_ADDRESS);
 
-  uint8_t advertiser_sid_1 = 0x02;
   int request_id_1 = 0x01;
+  uint8_t advertiser_sid_1 = 0x02;
   PeriodicSyncStates request{
           .request_id = request_id_1,
           .advertiser_sid = advertiser_sid_1,
@@ -775,13 +805,12 @@ TEST_F(PeriodicSyncManagerTest, onStartSyncTimeout_callWithoutPeriodicSyncs) {
           .sync_handle = sync_handle,
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
-  ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
 
   // First timeout to erase periodic_syncs_
-  periodic_sync_manager_->OnStartSyncTimeout();
+  DoInThread([&] { periodic_sync_manager_->OnStartSyncTimeout(); });
   // Second to actual check
-  periodic_sync_manager_->OnStartSyncTimeout();
+  DoInThread([&] { periodic_sync_manager_->OnStartSyncTimeout(); });
   sync_handler();
 }
 
@@ -802,10 +831,10 @@ TEST_F(PeriodicSyncManagerTest,
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
 
   // Timeout to erase periodic_syncs_
-  periodic_sync_manager_->OnStartSyncTimeout();
+  DoInThread([&] { periodic_sync_manager_->OnStartSyncTimeout(); });
 
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
@@ -813,6 +842,73 @@ TEST_F(PeriodicSyncManagerTest,
   test_le_scanning_interface_->CommandStatusCallback(
           LePeriodicAdvertisingCreateSyncStatusBuilder::Create(ErrorCode::MEMORY_CAPACITY_EXCEEDED,
                                                                0x00));
+  sync_handler();
+}
+
+TEST_F(PeriodicSyncManagerTest, handleLePeriodicAdvertisingReport_callWithoutPeriodicSyncs) {
+  uint16_t sync_handle = 0x12;
+  ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
+
+  // Get LePeriodicAdvertisingReport
+  std::vector<uint8_t> data = {0x01, 0x02, 0x03};
+  auto builder = LePeriodicAdvertisingReportBuilder::Create(sync_handle, 0x1a, 0x1a,
+                                                            CteType::AOA_CONSTANT_TONE_EXTENSION,
+                                                            DataStatus::COMPLETE, data);
+  auto event_view = LePeriodicAdvertisingReportView::Create(
+          LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
+  DoInThread([&] { periodic_sync_manager_->HandleLePeriodicAdvertisingReport(event_view); });
+
+  // Check sync termination
+  auto packet =
+          test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC);
+  auto packet_view =
+          LePeriodicAdvertisingTerminateSyncView::Create(LeScanningCommandView::Create(packet));
+  ASSERT_TRUE(packet_view.IsValid());
+  ASSERT_EQ(sync_handle, packet_view.GetSyncHandle());
+  sync_handler();
+}
+
+TEST_F(PeriodicSyncManagerTest, handleLePeriodicAdvertisingSyncLost_callWithoutPeriodicSyncs) {
+  uint16_t sync_handle = 0x12;
+  ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
+
+  // Get LePeriodicAdvertisingSyncLost
+  auto builder = LePeriodicAdvertisingSyncLostBuilder::Create(sync_handle);
+
+  auto event_view = LePeriodicAdvertisingSyncLostView::Create(
+          LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
+  DoInThread([&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncLost(event_view); });
+
+  // Check sync termination
+  auto packet =
+          test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC);
+  auto packet_view =
+          LePeriodicAdvertisingTerminateSyncView::Create(LeScanningCommandView::Create(packet));
+  ASSERT_TRUE(packet_view.IsValid());
+  ASSERT_EQ(sync_handle, packet_view.GetSyncHandle());
+  sync_handler();
+}
+
+TEST_F(PeriodicSyncManagerTest, handleLeBigInfoAdvertisingReport_callWithoutPeriodicSyncs) {
+  uint16_t sync_handle = 0x12;
+  ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
+
+  // Get LeBigInfoAdvertisingReport
+  auto builder = LeBigInfoAdvertisingReportBuilder::Create(
+          sync_handle, 2, 9, 24, 3, 1, 2, 100, 10000, 100, static_cast<SecondaryPhyType>(2),
+          static_cast<Enable>(0), static_cast<Enable>(1));
+
+  auto event_view = LeBigInfoAdvertisingReportView::Create(
+          LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
+  DoInThread([&] { periodic_sync_manager_->HandleLeBigInfoAdvertisingReport(event_view); });
+
+  // Check sync termination
+  auto packet =
+          test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_TERMINATE_SYNC);
+  auto packet_view =
+          LePeriodicAdvertisingTerminateSyncView::Create(LeScanningCommandView::Create(packet));
+  ASSERT_TRUE(packet_view.IsValid());
+  ASSERT_EQ(sync_handle, packet_view.GetSyncHandle());
   sync_handler();
 }
 
@@ -832,7 +928,7 @@ TEST_F(PeriodicSyncManagerTest, syncEstablished_pendingCheckToCorrectTheOrder) {
           .sync_handle = sync_handle,
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
 
   EXPECT_CALL(
           mock_callbacks_,
@@ -841,12 +937,12 @@ TEST_F(PeriodicSyncManagerTest, syncEstablished_pendingCheckToCorrectTheOrder) {
           .Times(1);
 
   // First timeout
-  periodic_sync_manager_->OnStartSyncTimeout();
+  DoInThread([&] { periodic_sync_manager_->OnStartSyncTimeout(); });
 
   // Second request with the same data but different id
   int request_id_2 = 0x02;
   request.request_id = request_id_2;
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
 
   // Get LePeriodicAdvertisingSyncEstablished for the first request
   auto builder = LePeriodicAdvertisingSyncEstablishedBuilder::Create(
@@ -855,7 +951,8 @@ TEST_F(PeriodicSyncManagerTest, syncEstablished_pendingCheckToCorrectTheOrder) {
           SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   EXPECT_CALL(
           mock_callbacks_,
@@ -864,7 +961,7 @@ TEST_F(PeriodicSyncManagerTest, syncEstablished_pendingCheckToCorrectTheOrder) {
           .Times(1);
 
   // Second timeout
-  periodic_sync_manager_->OnStartSyncTimeout();
+  DoInThread([&] { periodic_sync_manager_->OnStartSyncTimeout(); });
 
   // Get LePeriodicAdvertisingSyncEstablished for the second request
   auto builder2 = LePeriodicAdvertisingSyncEstablishedBuilder::Create(
@@ -873,7 +970,8 @@ TEST_F(PeriodicSyncManagerTest, syncEstablished_pendingCheckToCorrectTheOrder) {
           SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder2)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
   sync_handler();
 }
 
@@ -892,7 +990,7 @@ TEST_F(PeriodicSyncManagerTest, handle_periodic_advertising_report_test) {
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -911,7 +1009,8 @@ TEST_F(PeriodicSyncManagerTest, handle_periodic_advertising_report_test) {
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   EXPECT_CALL(mock_callbacks_, OnPeriodicSyncReport);
 
@@ -923,7 +1022,7 @@ TEST_F(PeriodicSyncManagerTest, handle_periodic_advertising_report_test) {
 
   auto event_view2 = LePeriodicAdvertisingReportView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder2)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingReport(event_view2);
+  DoInThread([&] { periodic_sync_manager_->HandleLePeriodicAdvertisingReport(event_view2); });
 
   sync_handler();
 }
@@ -943,7 +1042,7 @@ TEST_F(PeriodicSyncManagerTest, handle_biginfo_advertising_report_test) {
           .sync_state = PeriodicSyncState::PERIODIC_SYNC_STATE_IDLE,
   };
   ASSERT_NO_FATAL_FAILURE(test_le_scanning_interface_->SetCommandFuture());
-  periodic_sync_manager_->StartSync(request, 0x04, 0x0A);
+  DoInThread([&] { periodic_sync_manager_->StartSync(request, 0x04, 0x0A); });
   auto packet =
           test_le_scanning_interface_->GetCommand(OpCode::LE_PERIODIC_ADVERTISING_CREATE_SYNC);
   auto temp_view =
@@ -962,7 +1061,8 @@ TEST_F(PeriodicSyncManagerTest, handle_biginfo_advertising_report_test) {
           address_with_type.GetAddress(), SecondaryPhyType::LE_1M, 0xFF, ClockAccuracy::PPM_250);
   auto event_view = LePeriodicAdvertisingSyncEstablishedView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder)))));
-  periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view);
+  DoInThread(
+          [&] { periodic_sync_manager_->HandleLePeriodicAdvertisingSyncEstablished(event_view); });
 
   EXPECT_CALL(mock_callbacks_, OnBigInfoReport);
 
@@ -973,7 +1073,7 @@ TEST_F(PeriodicSyncManagerTest, handle_biginfo_advertising_report_test) {
 
   auto event_view2 = LeBigInfoAdvertisingReportView::Create(
           LeMetaEventView::Create(EventView::Create(GetPacketView(std::move(builder2)))));
-  periodic_sync_manager_->HandleLeBigInfoAdvertisingReport(event_view2);
+  DoInThread([&] { periodic_sync_manager_->HandleLeBigInfoAdvertisingReport(event_view2); });
 
   sync_handler();
 }

@@ -27,8 +27,9 @@
 #ifndef BTIF_PAN_INTERNAL_H
 #define BTIF_PAN_INTERNAL_H
 
+#include <bluetooth/types/address.h>
+
 #include "internal_include/bt_target.h"
-#include "types/raw_address.h"
 
 /*******************************************************************************
  *  Constants & Macros
@@ -52,7 +53,7 @@
 typedef struct eth_hdr {
   RawAddress h_dest;
   RawAddress h_src;
-  short h_proto;
+  int16_t h_proto;
 } tETH_HDR;
 
 typedef struct {

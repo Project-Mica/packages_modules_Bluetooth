@@ -28,11 +28,22 @@
 #include <bluetooth/log.h>
 #include <string.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <ios>
+#include <mutex>
+#include <sstream>
+#include <string>
+
+#include "a2dp_aac_constants.h"
 #include "a2dp_aac_decoder.h"
 #include "a2dp_aac_encoder.h"
+#include "a2dp_api.h"
+#include "a2dp_codec_api.h"
+#include "a2dp_constants.h"
+#include "avdt_api.h"
+#include "hardware/bt_av.h"
 #include "internal_include/bt_trace.h"
-#include "os/log.h"
-#include "osi/include/osi.h"
 #include "osi/include/properties.h"
 #include "stack/include/bt_hdr.h"
 
@@ -593,36 +604,36 @@ std::string A2DP_CodecInfoStringAac(const uint8_t* p_codec_info) {
 
   // Object type
   field.clear();
-  AppendField(&field, (aac_cie.objectType == 0), "NONE");
-  AppendField(&field, (aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG2_LC), "(MPEG-2 AAC LC)");
-  AppendField(&field, (aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG4_LC), "(MPEG-4 AAC LC)");
-  AppendField(&field, (aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG4_LTP), "(MPEG-4 AAC LTP)");
-  AppendField(&field, (aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG4_SCALABLE),
+  AppendField(&field, aac_cie.objectType == 0, "NONE");
+  AppendField(&field, aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG2_LC, "(MPEG-2 AAC LC)");
+  AppendField(&field, aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG4_LC, "(MPEG-4 AAC LC)");
+  AppendField(&field, aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG4_LTP, "(MPEG-4 AAC LTP)");
+  AppendField(&field, aac_cie.objectType & A2DP_AAC_OBJECT_TYPE_MPEG4_SCALABLE,
               "(MPEG-4 AAC Scalable)");
   res << "\tobjectType: " << field << " (" << loghex(aac_cie.objectType) << ")\n";
 
   // Sample frequency
   field.clear();
-  AppendField(&field, (aac_cie.sampleRate == 0), "NONE");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_8000), "8000");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_11025), "11025");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_12000), "12000");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_16000), "16000");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_22050), "22050");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_24000), "24000");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_32000), "32000");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_44100), "44100");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_48000), "48000");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_64000), "64000");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_88200), "88200");
-  AppendField(&field, (aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_96000), "96000");
+  AppendField(&field, aac_cie.sampleRate == 0, "NONE");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_8000, "8000");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_11025, "11025");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_12000, "12000");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_16000, "16000");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_22050, "22050");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_24000, "24000");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_32000, "32000");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_44100, "44100");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_48000, "48000");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_64000, "64000");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_88200, "88200");
+  AppendField(&field, aac_cie.sampleRate & A2DP_AAC_SAMPLING_FREQ_96000, "96000");
   res << "\tsamp_freq: " << field << " (" << loghex(aac_cie.sampleRate) << ")\n";
 
   // Channel mode
   field.clear();
-  AppendField(&field, (aac_cie.channelMode == 0), "NONE");
-  AppendField(&field, (aac_cie.channelMode == A2DP_AAC_CHANNEL_MODE_MONO), "Mono");
-  AppendField(&field, (aac_cie.channelMode == A2DP_AAC_CHANNEL_MODE_STEREO), "Stereo");
+  AppendField(&field, aac_cie.channelMode == 0, "NONE");
+  AppendField(&field, aac_cie.channelMode == A2DP_AAC_CHANNEL_MODE_MONO, "Mono");
+  AppendField(&field, aac_cie.channelMode == A2DP_AAC_CHANNEL_MODE_STEREO, "Stereo");
   res << "\tch_mode: " << field << " (" << loghex(aac_cie.channelMode) << ")\n";
 
   // Variable bit rate support
@@ -635,8 +646,7 @@ std::string A2DP_CodecInfoStringAac(const uint8_t* p_codec_info) {
   return res.str();
 }
 
-const tA2DP_ENCODER_INTERFACE* A2DP_GetEncoderInterfaceAac(
-    const uint8_t* p_codec_info) {
+const tA2DP_ENCODER_INTERFACE* A2DP_GetEncoderInterfaceAac(const uint8_t* p_codec_info) {
   if (!A2DP_IsCodecValidAac(p_codec_info)) {
     return NULL;
   }
@@ -644,8 +654,7 @@ const tA2DP_ENCODER_INTERFACE* A2DP_GetEncoderInterfaceAac(
   return &a2dp_encoder_interface_aac;
 }
 
-const tA2DP_DECODER_INTERFACE* A2DP_GetDecoderInterfaceAac(
-    const uint8_t* p_codec_info) {
+const tA2DP_DECODER_INTERFACE* A2DP_GetDecoderInterfaceAac(const uint8_t* p_codec_info) {
   if (!A2DP_IsCodecValidAac(p_codec_info)) {
     return NULL;
   }
@@ -942,7 +951,6 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
 
   // Save the internal state
   btav_a2dp_codec_config_t saved_codec_config = codec_config_;
-  btav_a2dp_codec_config_t saved_codec_capability = codec_capability_;
   btav_a2dp_codec_config_t saved_codec_selectable_capability = codec_selectable_capability_;
   btav_a2dp_codec_config_t saved_codec_user_config = codec_user_config_;
   btav_a2dp_codec_config_t saved_codec_audio_config = codec_audio_config_;
@@ -1008,28 +1016,24 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
     case BTAV_A2DP_CODEC_SAMPLE_RATE_44100:
       if (sampleRate & A2DP_AAC_SAMPLING_FREQ_44100) {
         result_config_cie.sampleRate = A2DP_AAC_SAMPLING_FREQ_44100;
-        codec_capability_.sample_rate = codec_user_config_.sample_rate;
         codec_config_.sample_rate = codec_user_config_.sample_rate;
       }
       break;
     case BTAV_A2DP_CODEC_SAMPLE_RATE_48000:
       if (sampleRate & A2DP_AAC_SAMPLING_FREQ_48000) {
         result_config_cie.sampleRate = A2DP_AAC_SAMPLING_FREQ_48000;
-        codec_capability_.sample_rate = codec_user_config_.sample_rate;
         codec_config_.sample_rate = codec_user_config_.sample_rate;
       }
       break;
     case BTAV_A2DP_CODEC_SAMPLE_RATE_88200:
       if (sampleRate & A2DP_AAC_SAMPLING_FREQ_88200) {
         result_config_cie.sampleRate = A2DP_AAC_SAMPLING_FREQ_88200;
-        codec_capability_.sample_rate = codec_user_config_.sample_rate;
         codec_config_.sample_rate = codec_user_config_.sample_rate;
       }
       break;
     case BTAV_A2DP_CODEC_SAMPLE_RATE_96000:
       if (sampleRate & A2DP_AAC_SAMPLING_FREQ_96000) {
         result_config_cie.sampleRate = A2DP_AAC_SAMPLING_FREQ_96000;
-        codec_capability_.sample_rate = codec_user_config_.sample_rate;
         codec_config_.sample_rate = codec_user_config_.sample_rate;
       }
       break;
@@ -1038,7 +1042,6 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
     case BTAV_A2DP_CODEC_SAMPLE_RATE_16000:
     case BTAV_A2DP_CODEC_SAMPLE_RATE_24000:
     case BTAV_A2DP_CODEC_SAMPLE_RATE_NONE:
-      codec_capability_.sample_rate = BTAV_A2DP_CODEC_SAMPLE_RATE_NONE;
       codec_config_.sample_rate = BTAV_A2DP_CODEC_SAMPLE_RATE_NONE;
       break;
   }
@@ -1061,20 +1064,6 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
 
     if (codec_config_.sample_rate != BTAV_A2DP_CODEC_SAMPLE_RATE_NONE) {
       break;
-    }
-
-    // Compute the common capability
-    if (sampleRate & A2DP_AAC_SAMPLING_FREQ_44100) {
-      codec_capability_.sample_rate |= BTAV_A2DP_CODEC_SAMPLE_RATE_44100;
-    }
-    if (sampleRate & A2DP_AAC_SAMPLING_FREQ_48000) {
-      codec_capability_.sample_rate |= BTAV_A2DP_CODEC_SAMPLE_RATE_48000;
-    }
-    if (sampleRate & A2DP_AAC_SAMPLING_FREQ_88200) {
-      codec_capability_.sample_rate |= BTAV_A2DP_CODEC_SAMPLE_RATE_88200;
-    }
-    if (sampleRate & A2DP_AAC_SAMPLING_FREQ_96000) {
-      codec_capability_.sample_rate |= BTAV_A2DP_CODEC_SAMPLE_RATE_96000;
     }
 
     // No user preference - try the codec audio config
@@ -1114,27 +1103,23 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
     case BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16:
       if (bits_per_sample & BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16) {
         result_config_cie.bits_per_sample = codec_user_config_.bits_per_sample;
-        codec_capability_.bits_per_sample = codec_user_config_.bits_per_sample;
         codec_config_.bits_per_sample = codec_user_config_.bits_per_sample;
       }
       break;
     case BTAV_A2DP_CODEC_BITS_PER_SAMPLE_24:
       if (bits_per_sample & BTAV_A2DP_CODEC_BITS_PER_SAMPLE_24) {
         result_config_cie.bits_per_sample = codec_user_config_.bits_per_sample;
-        codec_capability_.bits_per_sample = codec_user_config_.bits_per_sample;
         codec_config_.bits_per_sample = codec_user_config_.bits_per_sample;
       }
       break;
     case BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32:
       if (bits_per_sample & BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32) {
         result_config_cie.bits_per_sample = codec_user_config_.bits_per_sample;
-        codec_capability_.bits_per_sample = codec_user_config_.bits_per_sample;
         codec_config_.bits_per_sample = codec_user_config_.bits_per_sample;
       }
       break;
     case BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE:
       result_config_cie.bits_per_sample = BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE;
-      codec_capability_.bits_per_sample = BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE;
       codec_config_.bits_per_sample = BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE;
       break;
   }
@@ -1147,9 +1132,6 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
     if (codec_config_.bits_per_sample != BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE) {
       break;
     }
-
-    // Compute the common capability
-    codec_capability_.bits_per_sample = bits_per_sample;
 
     // No user preference - the the codec audio config
     if (select_audio_bits_per_sample(&codec_audio_config_, p_a2dp_aac_caps->bits_per_sample,
@@ -1187,19 +1169,16 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
     case BTAV_A2DP_CODEC_CHANNEL_MODE_MONO:
       if (channelMode & A2DP_AAC_CHANNEL_MODE_MONO) {
         result_config_cie.channelMode = A2DP_AAC_CHANNEL_MODE_MONO;
-        codec_capability_.channel_mode = codec_user_config_.channel_mode;
         codec_config_.channel_mode = codec_user_config_.channel_mode;
       }
       break;
     case BTAV_A2DP_CODEC_CHANNEL_MODE_STEREO:
       if (channelMode & A2DP_AAC_CHANNEL_MODE_STEREO) {
         result_config_cie.channelMode = A2DP_AAC_CHANNEL_MODE_STEREO;
-        codec_capability_.channel_mode = codec_user_config_.channel_mode;
         codec_config_.channel_mode = codec_user_config_.channel_mode;
       }
       break;
     case BTAV_A2DP_CODEC_CHANNEL_MODE_NONE:
-      codec_capability_.channel_mode = BTAV_A2DP_CODEC_CHANNEL_MODE_NONE;
       codec_config_.channel_mode = BTAV_A2DP_CODEC_CHANNEL_MODE_NONE;
       break;
   }
@@ -1216,14 +1195,6 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
 
     if (codec_config_.channel_mode != BTAV_A2DP_CODEC_CHANNEL_MODE_NONE) {
       break;
-    }
-
-    // Compute the common capability
-    if (channelMode & A2DP_AAC_CHANNEL_MODE_MONO) {
-      codec_capability_.channel_mode |= BTAV_A2DP_CODEC_CHANNEL_MODE_MONO;
-    }
-    if (channelMode & A2DP_AAC_CHANNEL_MODE_STEREO) {
-      codec_capability_.channel_mode |= BTAV_A2DP_CODEC_CHANNEL_MODE_STEREO;
     }
 
     // No user preference - try the codec audio config
@@ -1316,7 +1287,6 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
 fail:
   // Restore the internal state
   codec_config_ = saved_codec_config;
-  codec_capability_ = saved_codec_capability;
   codec_selectable_capability_ = saved_codec_selectable_capability;
   codec_user_config_ = saved_codec_user_config;
   codec_audio_config_ = saved_codec_audio_config;

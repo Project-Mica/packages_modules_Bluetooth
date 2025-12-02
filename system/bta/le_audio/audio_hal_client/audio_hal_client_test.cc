@@ -30,6 +30,7 @@
 #include "common/message_loop_thread.h"
 #include "hardware/bluetooth.h"
 #include "osi/include/wakelock.h"
+#include "stack/include/main_thread.h"
 
 using ::testing::_;
 using ::testing::Assign;
@@ -51,18 +52,16 @@ using bluetooth::le_audio::LeAudioSourceAudioHalClient;
 
 using namespace bluetooth;
 
-bluetooth::common::MessageLoopThread message_loop_thread("test message loop");
+bluetooth::common::MessageLoopThread message_loop_thread(
+        "test message loop", bluetooth::os::Thread::Priority::REAL_TIME);
 bluetooth::common::MessageLoopThread* get_main_thread() { return &message_loop_thread; }
 bt_status_t do_in_main_thread(base::OnceClosure task) {
-  if (!message_loop_thread.DoInThread(FROM_HERE, std::move(task))) {
+  if (!message_loop_thread.DoInThread(std::move(task))) {
     log::error("failed to post task to task runner!");
     return BT_STATUS_FAIL;
   }
   return BT_STATUS_SUCCESS;
 }
-
-static base::MessageLoop* message_loop_;
-base::MessageLoop* get_main_message_loop() { return message_loop_; }
 
 static void init_message_loop_thread() {
   message_loop_thread.StartUp();
@@ -73,17 +72,9 @@ static void init_message_loop_thread() {
   if (!message_loop_thread.EnableRealTimeScheduling()) {
     log::error("Unable to set real time scheduling");
   }
-
-  message_loop_ = message_loop_thread.message_loop();
-  if (message_loop_ == nullptr) {
-    FAIL() << "unable to get message loop.";
-  }
 }
 
-static void cleanup_message_loop_thread() {
-  message_loop_ = nullptr;
-  message_loop_thread.ShutDown();
-}
+static void cleanup_message_loop_thread() { message_loop_thread.ShutDown(); }
 
 using bluetooth::audio::le_audio::LeAudioClientInterface;
 
@@ -97,13 +88,16 @@ public:
   MOCK_METHOD((void), StopSession, (), (override));
   MOCK_METHOD((void), ConfirmStreamingRequest, (), (override));
   MOCK_METHOD((void), CancelStreamingRequest, (), (override));
-  MOCK_METHOD((void), UpdateAudioConfigToHal, (const ::bluetooth::le_audio::offload_config&));
+  MOCK_METHOD((void), StreamSuspended, (), (override));
+  MOCK_METHOD((void), SetCodecPriority,
+              (const ::bluetooth::le_audio::types::LeAudioCodecId& codecId, int32_t priority),
+              (override));
+  MOCK_METHOD((void), UpdateAudioConfigToHal, (const ::bluetooth::le_audio::stream_config&));
   MOCK_METHOD((std::optional<::le_audio::broadcaster::BroadcastConfiguration>), GetBroadcastConfig,
               ((const std::vector<std::pair<::le_audio::types::LeAudioContextType, uint8_t>>&),
                (const std::optional<std::vector<::bluetooth::le_audio::types::acs_ac_record>>&)),
               (const));
-  MOCK_METHOD((std::optional<::le_audio::set_configurations::AudioSetConfiguration>),
-              GetUnicastConfig,
+  MOCK_METHOD((std::optional<::le_audio::types::AudioSetConfiguration>), GetUnicastConfig,
               (const ::bluetooth::le_audio::CodecManager::UnicastConfigurationRequirements&),
               (const));
   MOCK_METHOD((void), UpdateBroadcastAudioConfigToHal,
@@ -121,7 +115,11 @@ public:
   MOCK_METHOD((void), StopSession, (), (override));
   MOCK_METHOD((void), ConfirmStreamingRequest, (), (override));
   MOCK_METHOD((void), CancelStreamingRequest, (), (override));
-  MOCK_METHOD((void), UpdateAudioConfigToHal, (const ::bluetooth::le_audio::offload_config&));
+  MOCK_METHOD((void), StreamSuspended, (), (override));
+  MOCK_METHOD((void), SetCodecPriority,
+              (const ::bluetooth::le_audio::types::LeAudioCodecId& codecId, int32_t priority),
+              (override));
+  MOCK_METHOD((void), UpdateAudioConfigToHal, (const ::bluetooth::le_audio::stream_config&));
   MOCK_METHOD((size_t), Write, (const uint8_t* p_buf, uint32_t len));
 };
 
@@ -163,31 +161,34 @@ LeAudioClientInterface::Source* LeAudioClientInterface::GetSource(
   return interface_mock->GetSource(stream_cb, message_loop);
 }
 
-bool LeAudioClientInterface::ReleaseSink(LeAudioClientInterface::Sink* sink) { return true; }
-bool LeAudioClientInterface::ReleaseSource(LeAudioClientInterface::Source* source) { return true; }
+bool LeAudioClientInterface::ReleaseSink(LeAudioClientInterface::Sink* /*sink*/) { return true; }
+bool LeAudioClientInterface::ReleaseSource(LeAudioClientInterface::Source* /*source*/) {
+  return true;
+}
 
-void LeAudioClientInterface::SetAllowedDsaModes(DsaModes dsa_modes) { return; }
+void LeAudioClientInterface::SetAllowedDsaModes(DsaModes /*dsa_modes*/) { return; }
 
 void LeAudioClientInterface::Sink::Cleanup() {}
-void LeAudioClientInterface::Sink::SetPcmParameters(const PcmParameters& params) {}
-void LeAudioClientInterface::Sink::SetRemoteDelay(uint16_t delay_report_ms) {}
+void LeAudioClientInterface::Sink::SetPcmParameters(const PcmParameters& /*params*/) {}
+void LeAudioClientInterface::Sink::SetRemoteDelay(uint16_t /*delay_report_ms*/) {}
 void LeAudioClientInterface::Sink::StartSession() {}
 void LeAudioClientInterface::Sink::StopSession() {}
 void LeAudioClientInterface::Sink::ConfirmStreamingRequest() {}
 void LeAudioClientInterface::Sink::CancelStreamingRequest() {}
-void LeAudioClientInterface::Sink::ConfirmStreamingRequestV2() {}
-void LeAudioClientInterface::Sink::CancelStreamingRequestV2() {}
+void LeAudioClientInterface::Sink::StreamSuspended() {}
+void LeAudioClientInterface::Sink::SetCodecPriority(
+        const ::bluetooth::le_audio::types::LeAudioCodecId&, int32_t) {}
 void LeAudioClientInterface::Sink::UpdateAudioConfigToHal(
-        const ::bluetooth::le_audio::offload_config& config) {}
+        const ::bluetooth::le_audio::stream_config& /*config*/) {}
 void LeAudioClientInterface::Sink::UpdateBroadcastAudioConfigToHal(
-        const ::bluetooth::le_audio::broadcast_offload_config& config) {}
+        const ::bluetooth::le_audio::broadcast_offload_config& /*config*/) {}
 std::optional<::le_audio::broadcaster::BroadcastConfiguration>
 LeAudioClientInterface::Sink::GetBroadcastConfig(
         const std::vector<std::pair<::le_audio::types::LeAudioContextType, uint8_t>>& quality,
         const std::optional<std::vector<::bluetooth::le_audio::types::acs_ac_record>>& pacs) const {
   return sink_mock->GetBroadcastConfig(quality, pacs);
 }
-std::optional<::le_audio::set_configurations::AudioSetConfiguration>
+std::optional<::le_audio::types::AudioSetConfiguration>
 LeAudioClientInterface::Sink::GetUnicastConfig(
         const ::bluetooth::le_audio::CodecManager::UnicastConfigurationRequirements& requirements)
         const {
@@ -197,16 +198,17 @@ void LeAudioClientInterface::Sink::SuspendedForReconfiguration() {}
 void LeAudioClientInterface::Sink::ReconfigurationComplete() {}
 
 void LeAudioClientInterface::Source::Cleanup() {}
-void LeAudioClientInterface::Source::SetPcmParameters(const PcmParameters& params) {}
-void LeAudioClientInterface::Source::SetRemoteDelay(uint16_t delay_report_ms) {}
+void LeAudioClientInterface::Source::SetPcmParameters(const PcmParameters& /*params*/) {}
+void LeAudioClientInterface::Source::SetRemoteDelay(uint16_t /*delay_report_ms*/) {}
 void LeAudioClientInterface::Source::StartSession() {}
 void LeAudioClientInterface::Source::StopSession() {}
 void LeAudioClientInterface::Source::ConfirmStreamingRequest() {}
 void LeAudioClientInterface::Source::CancelStreamingRequest() {}
-void LeAudioClientInterface::Source::ConfirmStreamingRequestV2() {}
-void LeAudioClientInterface::Source::CancelStreamingRequestV2() {}
+void LeAudioClientInterface::Source::StreamSuspended() {}
+void LeAudioClientInterface::Source::SetCodecPriority(
+        const ::bluetooth::le_audio::types::LeAudioCodecId&, int32_t) {}
 void LeAudioClientInterface::Source::UpdateAudioConfigToHal(
-        const ::bluetooth::le_audio::offload_config& config) {}
+        const ::bluetooth::le_audio::stream_config& /*config*/) {}
 void LeAudioClientInterface::Source::SuspendedForReconfiguration() {}
 void LeAudioClientInterface::Source::ReconfigurationComplete() {}
 
@@ -243,6 +245,8 @@ public:
 class LeAudioClientAudioTest : public ::testing::Test {
 protected:
   void SetUp(void) override {
+    com::android::bluetooth::flags::provider_->reset_flags();
+
     init_message_loop_thread();
     bluetooth::audio::le_audio::interface_mock = &mock_client_interface_;
     bluetooth::audio::le_audio::sink_mock = &mock_hal_interface_audio_sink_;
@@ -292,8 +296,6 @@ protected:
   }
 
   void TearDown(void) override {
-    com::android::bluetooth::flags::provider_->reset_flags();
-
     /* We have to call Cleanup to tidy up some static variables.
      * If on the HAL end Source is running it means we are running the Sink
      * on our end, and vice versa.
@@ -423,6 +425,8 @@ TEST_F(LeAudioClientAudioTest, testLeAudioClientAudioSinkSuspend) {
    */
   EXPECT_CALL(mock_hal_source_event_receiver_, OnAudioSuspend()).Times(1);
   ASSERT_TRUE(source_audio_hal_stream_cb.on_suspend_());
+
+  audio_sink_instance_->Stop();
 }
 
 TEST_F(LeAudioClientAudioTest, testAudioHalClientSuspend) {
@@ -436,6 +440,8 @@ TEST_F(LeAudioClientAudioTest, testAudioHalClientSuspend) {
    */
   EXPECT_CALL(mock_hal_sink_event_receiver_, OnAudioSuspend()).Times(1);
   ASSERT_TRUE(sink_audio_hal_stream_cb.on_suspend_());
+
+  audio_source_instance_->Stop();
 }
 
 TEST_F(LeAudioClientAudioTest, testLeAudioClientAudioSinkResume) {
@@ -450,83 +456,8 @@ TEST_F(LeAudioClientAudioTest, testLeAudioClientAudioSinkResume) {
   EXPECT_CALL(mock_hal_source_event_receiver_, OnAudioResume()).Times(1);
   bool start_media_task = false;
   ASSERT_TRUE(source_audio_hal_stream_cb.on_resume_(start_media_task));
-}
 
-TEST_F(LeAudioClientAudioTest, testAudioHalClientResumeStartSourceTask_workerEnabled) {
-  com::android::bluetooth::flags::provider_->run_ble_audio_ticks_in_worker_thread(true);
-
-  const LeAudioCodecConfiguration codec_conf{
-          .num_channels = LeAudioCodecConfiguration::kChannelNumberStereo,
-          .sample_rate = LeAudioCodecConfiguration::kSampleRate16000,
-          .bits_per_sample = LeAudioCodecConfiguration::kBitsPerSample24,
-          .data_interval_us = LeAudioCodecConfiguration::kInterval10000Us,
-  };
-  ASSERT_TRUE(AcquireLeAudioSourceHalClient());
-  ASSERT_TRUE(audio_source_instance_->Start(codec_conf, &mock_hal_sink_event_receiver_));
-
-  std::promise<void> promise;
-  auto future = promise.get_future();
-
-  uint32_t calculated_bytes_per_tick = 0;
-  EXPECT_CALL(mock_hal_interface_audio_sink_, Read(_, _))
-          .Times(AtLeast(1))
-          .WillOnce(Invoke([&](uint8_t* p_buf, uint32_t len) -> uint32_t {
-            calculated_bytes_per_tick = len;
-
-            // fake some data from audio framework
-            for (uint32_t i = 0u; i < len; ++i) {
-              p_buf[i] = i;
-            }
-
-            // Return exactly as much data as requested
-            promise.set_value();
-            return len;
-          }))
-          .WillRepeatedly(Invoke([](uint8_t* p_buf, uint32_t len) -> uint32_t {
-            // fake some data from audio framework
-            for (uint32_t i = 0u; i < len; ++i) {
-              p_buf[i] = i;
-            }
-            return len;
-          }));
-
-  std::promise<void> data_promise;
-  auto data_future = data_promise.get_future();
-
-  /* Expect this callback to be called to Client by the HAL glue layer */
-  std::vector<uint8_t> media_data_to_send;
-  EXPECT_CALL(mock_hal_sink_event_receiver_, OnAudioDataReady(_))
-          .Times(AtLeast(1))
-          .WillOnce(Invoke([&](const std::vector<uint8_t>& data) -> void {
-            media_data_to_send = std::move(data);
-            data_promise.set_value();
-          }))
-          .WillRepeatedly(DoDefault());
-
-  /* Expect LeAudio registered event listener to get called when HAL calls the
-   * audio_hal_client's internal resume callback.
-   */
-  ASSERT_NE(sink_audio_hal_stream_cb.on_resume_, nullptr);
-  EXPECT_CALL(mock_hal_sink_event_receiver_, OnAudioResume()).Times(1);
-  bool start_media_task = true;
-  ASSERT_TRUE(sink_audio_hal_stream_cb.on_resume_(start_media_task));
-  audio_source_instance_->ConfirmStreamingRequest();
-
-  ASSERT_EQ(future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
-
-  ASSERT_EQ(data_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
-
-  // Check against expected payload size
-  // 24 bit audio stream is sent as unpacked, each sample takes 4 bytes.
-  const uint32_t channel_bytes_per_sample = 4;
-  const uint32_t channel_bytes_per_10ms_at_16000Hz =
-          ((10ms).count() * channel_bytes_per_sample * 16000 /*Hz*/) / (1000ms).count();
-
-  // Expect 2 channel (stereo) data
-  ASSERT_EQ(calculated_bytes_per_tick, 2 * channel_bytes_per_10ms_at_16000Hz);
-
-  // Verify if we got just right amount of data in the callback call
-  ASSERT_EQ(media_data_to_send.size(), calculated_bytes_per_tick);
+  audio_sink_instance_->Stop();
 }
 
 TEST_F(LeAudioClientAudioTest, testAudioHalClientResumeStartSourceTask) {
@@ -602,6 +533,8 @@ TEST_F(LeAudioClientAudioTest, testAudioHalClientResumeStartSourceTask) {
 
   // Verify if we got just right amount of data in the callback call
   ASSERT_EQ(media_data_to_send.size(), calculated_bytes_per_tick);
+
+  audio_source_instance_->Stop();
 }
 
 TEST_F(LeAudioClientAudioTest, testAudioHalClientResume) {
@@ -616,4 +549,6 @@ TEST_F(LeAudioClientAudioTest, testAudioHalClientResume) {
   EXPECT_CALL(mock_hal_sink_event_receiver_, OnAudioResume()).Times(1);
   bool start_media_task = false;
   ASSERT_TRUE(sink_audio_hal_stream_cb.on_resume_(start_media_task));
+
+  audio_source_instance_->Stop();
 }

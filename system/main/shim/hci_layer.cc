@@ -20,6 +20,7 @@
 
 #include <base/functional/bind.h>
 #include <bluetooth/log.h>
+#include <com_android_bluetooth_flags.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -77,6 +78,7 @@ bool register_event_code(bluetooth::hci::EventCode event_code) {
     case bluetooth::hci::EventCode::USER_PASSKEY_NOTIFICATION:
     case bluetooth::hci::EventCode::USER_CONFIRMATION_REQUEST:
     case bluetooth::hci::EventCode::USER_PASSKEY_REQUEST:
+    case bluetooth::hci::EventCode::ENCRYPTION_CHANGE_V2:
       return true;
     default:
       return false;
@@ -110,7 +112,7 @@ static bool register_subevent_code(bluetooth::hci::SubeventCode subevent_code) {
 }  // namespace
 
 namespace cpp {
-bluetooth::common::BidiQueueEnd<bluetooth::hci::IsoBuilder, bluetooth::hci::IsoView>*
+static bluetooth::common::BidiQueueEnd<bluetooth::hci::IsoBuilder, bluetooth::hci::IsoView>*
         hci_iso_queue_end = nullptr;
 static bluetooth::os::EnqueueBuffer<bluetooth::hci::IsoBuilder>* pending_iso_data = nullptr;
 
@@ -151,16 +153,34 @@ static void subevent_callback(bluetooth::hci::LeMetaEventView le_meta_event_view
   send_data_upwards.Run(WrapPacketAndCopy(MSG_HC_TO_STACK_HCI_EVT, &le_meta_event_view));
 }
 
-void OnTransmitPacketCommandComplete(command_complete_cb complete_callback, void* context,
-                                     bluetooth::hci::CommandCompleteView view) {
+static void event_callback_with_hop(bluetooth::hci::EventView event_packet_view) {
+  // Adding a hop to the GD thread before sending the event to the main thread.
+  log::verbose("Adding a hop to the GD thread for event_callback, event_code: {}",
+               event_packet_view.GetEventCode());
+
+  auto handler = bluetooth::shim::GetGdShimHandler();
+  handler->Call(event_callback, event_packet_view);
+}
+
+static void subevent_callback_with_hop(bluetooth::hci::LeMetaEventView le_meta_event_view) {
+  // Adding a hop to the GD thread before sending the subevent to the main thread.
+  log::verbose("Adding a hop to the GD thread for subevent_callback, subevent_code: {}",
+               le_meta_event_view.GetSubeventCode());
+
+  auto handler = bluetooth::shim::GetGdShimHandler();
+  handler->Call(subevent_callback, le_meta_event_view);
+}
+
+static void OnTransmitPacketCommandComplete(command_complete_cb complete_callback, void* context,
+                                            bluetooth::hci::CommandCompleteView view) {
   log::debug("Received cmd complete for {}", bluetooth::hci::OpCodeText(view.GetCommandOpCode()));
   BT_HDR* response = WrapPacketAndCopy(MSG_HC_TO_STACK_HCI_EVT, &view);
   complete_callback(response, context);
 }
 
-void OnTransmitPacketStatus(command_status_cb status_callback, void* context,
-                            std::unique_ptr<OsiObject> command,
-                            bluetooth::hci::CommandStatusView view) {
+static void OnTransmitPacketStatus(command_status_cb status_callback, void* context,
+                                   std::unique_ptr<OsiObject> command,
+                                   bluetooth::hci::CommandStatusView view) {
   log::debug("Received cmd status {} for {}", bluetooth::hci::ErrorCodeText(view.GetStatus()),
              bluetooth::hci::OpCodeText(view.GetCommandOpCode()));
   uint8_t status = static_cast<uint8_t>(view.GetStatus());
@@ -225,13 +245,31 @@ static void transmit_iso_fragment(const uint8_t* stream, size_t length) {
 
 static void register_event(bluetooth::hci::EventCode event_code) {
   auto handler = bluetooth::shim::GetGdShimHandler();
-  bluetooth::shim::GetHciLayer()->RegisterEventHandler(event_code, handler->Bind(event_callback));
+  // Register the event handler, but do not send it directly to main, instead do another hop on
+  // the GD thread.
+  if (!com_android_bluetooth_flags_add_hop_to_event_callback()) {
+    bluetooth::shim::GetHciLayer()->RegisterEventHandler(event_code, handler->Bind(event_callback));
+    return;
+  }
+
+  // Do not send it directly to main, instead do another hop on the GD thread.
+  bluetooth::shim::GetHciLayer()->RegisterEventHandler(event_code,
+                                                       handler->Bind(event_callback_with_hop));
 }
 
 static void register_le_event(bluetooth::hci::SubeventCode subevent_code) {
   auto handler = bluetooth::shim::GetGdShimHandler();
+  // Register the event handler, but do not send it directly to main, instead do another hop on the
+  // GD thread.
+  if (!com_android_bluetooth_flags_add_hop_to_event_callback()) {
+    bluetooth::shim::GetHciLayer()->RegisterLeEventHandler(subevent_code,
+                                                           handler->Bind(subevent_callback));
+    return;
+  }
+
+  // Do not send it directly to main, instead do another hop on the GD thread.
   bluetooth::shim::GetHciLayer()->RegisterLeEventHandler(subevent_code,
-                                                         handler->Bind(subevent_callback));
+                                                         handler->Bind(subevent_callback_with_hop));
 }
 
 static void iso_data_callback() {
@@ -263,8 +301,8 @@ static void register_for_iso() {
             auto iso = bluetooth::hci::IsoManager::GetInstance();
             if (iso) {
               auto reason = static_cast<uint8_t>(error_code);
-              log::info("ISO disconnection from GD, handle: 0x{:02x}, reason: 0x{:02x}", handle,
-                        reason);
+              log::info("ISO disconnection from GD, handle: 0x{:02x}, reason: {}", handle,
+                        bluetooth::hci::ErrorCodeText(error_code));
               iso->HandleDisconnect(handle, reason);
             }
           }));
@@ -283,10 +321,6 @@ static void on_shutting_down() {
 }
 
 }  // namespace cpp
-
-using bluetooth::common::Bind;
-using bluetooth::common::BindOnce;
-using bluetooth::common::Unretained;
 
 static void set_data_cb(base::Callback<void(BT_HDR*)> send_data_cb) {
   send_data_upwards = std::move(send_data_cb);

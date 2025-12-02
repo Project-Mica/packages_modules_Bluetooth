@@ -18,13 +18,15 @@
 
 #include <android_bluetooth_sysprop.h>
 #include <base/location.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
 #include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 #include <future>
 #include <optional>
 
-#include "hci/acl_manager.h"
+#include "hci/acl_manager/acl_manager_le.h"
 #include "hci/remote_name_request.h"
 #include "main/shim/acl.h"
 #include "main/shim/entry.h"
@@ -35,37 +37,21 @@
 #include "stack/btm/btm_sec.h"
 #include "stack/btm/security_device_record.h"
 #include "stack/include/bt_hdr.h"
+#include "stack/include/btm_log_history.h"
 #include "stack/include/main_thread.h"
+#include "stack/include/rnr_interface.h"
 #include "stack/rnr/remote_name_request.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
 #ifndef PROPERTY_BLE_PRIVACY_OWN_ADDRESS_ENABLED
 #define PROPERTY_BLE_PRIVACY_OWN_ADDRESS_ENABLED \
   "bluetooth.core.gap.le.privacy.own_address_type.enabled"
 #endif
 
-void bluetooth::shim::ACL_CreateClassicConnection(const RawAddress& raw_address) {
-  auto address = ToGdAddress(raw_address);
+void bluetooth::shim::ACL_CreateClassicConnection(const RawAddress& address) {
   Stack::GetInstance()->GetAcl()->CreateClassicConnection(address);
 }
 
-void bluetooth::shim::ACL_CancelClassicConnection(const RawAddress& raw_address) {
-  auto address = ToGdAddress(raw_address);
+void bluetooth::shim::ACL_CancelClassicConnection(const RawAddress& address) {
   Stack::GetInstance()->GetAcl()->CancelClassicConnection(address);
-}
-
-bool bluetooth::shim::ACL_AcceptLeConnectionFrom(const tBLE_BD_ADDR& legacy_address_with_type,
-                                                 bool is_direct) {
-  std::promise<bool> promise;
-  auto future = promise.get_future();
-  Stack::GetInstance()->GetAcl()->AcceptLeConnectionFrom(
-          ToAddressWithTypeFromLegacy(legacy_address_with_type), is_direct, std::move(promise));
-  return future.get();
-}
-
-void bluetooth::shim::ACL_IgnoreLeConnectionFrom(const tBLE_BD_ADDR& legacy_address_with_type) {
-  Stack::GetInstance()->GetAcl()->IgnoreLeConnectionFrom(
-          ToAddressWithTypeFromLegacy(legacy_address_with_type));
 }
 
 void bluetooth::shim::ACL_WriteData(uint16_t handle, BT_HDR* p_buf) {
@@ -92,7 +78,7 @@ void bluetooth::shim::ACL_ConfigureLePrivacy(bool is_le_privacy_enabled) {
   /* This is a Floss only flag. Android determines address policy according to
    * privacy mode, hence it is not necessary to enable resolvable address with
    * another sysprop */
-  if (com::android::bluetooth::flags::floss_separate_host_privacy_and_llprivacy()) {
+  if (com_android_bluetooth_flags_floss_separate_host_privacy_and_llprivacy()) {
     address_policy = hci::LeAddressManager::AddressPolicy::USE_PUBLIC_ADDRESS;
     if (osi_property_get_bool(PROPERTY_BLE_PRIVACY_OWN_ADDRESS_ENABLED, is_le_privacy_enabled)) {
       address_policy = hci::LeAddressManager::AddressPolicy::USE_RESOLVABLE_ADDRESS;
@@ -109,11 +95,8 @@ void bluetooth::shim::ACL_ConfigureLePrivacy(bool is_le_privacy_enabled) {
   auto maximum_rotation_time = std::chrono::minutes(
           android::sysprop::bluetooth::Ble::random_address_rotation_interval_max().value_or(15));
 
-  Stack::GetInstance()
-          ->GetStackManager()
-          ->GetInstance<bluetooth::hci::AclManager>()
-          ->SetPrivacyPolicyForInitiatorAddress(address_policy, empty_address_with_type,
-                                                minimum_rotation_time, maximum_rotation_time);
+  Stack::GetInstance()->GetAclManagerLe()->SetPrivacyPolicyForInitiatorAddress(
+          address_policy, empty_address_with_type, minimum_rotation_time, maximum_rotation_time);
 }
 
 void bluetooth::shim::ACL_Disconnect(uint16_t handle, bool is_classic, tHCI_STATUS reason,
@@ -124,14 +107,13 @@ void bluetooth::shim::ACL_Disconnect(uint16_t handle, bool is_classic, tHCI_STAT
 
 void bluetooth::shim::ACL_Shutdown() { Stack::GetInstance()->GetAcl()->Shutdown(); }
 
-void bluetooth::shim::ACL_IgnoreAllLeConnections() {
-  return Stack::GetInstance()->GetAcl()->ClearFilterAcceptList();
-}
-
 void bluetooth::shim::ACL_ReadConnectionAddress(uint16_t handle, RawAddress& conn_addr,
                                                 tBLE_ADDR_TYPE* p_addr_type, bool ota_address) {
-  auto local_address =
-          Stack::GetInstance()->GetAcl()->GetConnectionLocalAddress(handle, ota_address);
+  std::promise<bluetooth::hci::AddressWithType> promise;
+  auto future = promise.get_future();
+  Stack::GetInstance()->GetAcl()->GetConnectionLocalAddress(handle, ota_address,
+                                                            std::move(promise));
+  auto local_address = future.get();
 
   conn_addr = ToRawAddress(local_address.GetAddress());
   *p_addr_type = static_cast<tBLE_ADDR_TYPE>(local_address.GetAddressType());
@@ -139,43 +121,24 @@ void bluetooth::shim::ACL_ReadConnectionAddress(uint16_t handle, RawAddress& con
 
 void bluetooth::shim::ACL_ReadPeerConnectionAddress(uint16_t handle, RawAddress& conn_addr,
                                                     tBLE_ADDR_TYPE* p_addr_type, bool ota_address) {
-  auto remote_ota_address =
-          Stack::GetInstance()->GetAcl()->GetConnectionPeerAddress(handle, ota_address);
+  std::promise<bluetooth::hci::AddressWithType> promise;
+  auto future = promise.get_future();
+  Stack::GetInstance()->GetAcl()->GetConnectionPeerAddress(handle, ota_address, std::move(promise));
+  auto remote_ota_address = future.get();
 
   conn_addr = ToRawAddress(remote_ota_address.GetAddress());
   *p_addr_type = static_cast<tBLE_ADDR_TYPE>(remote_ota_address.GetAddressType());
 }
 
 std::optional<uint8_t> bluetooth::shim::ACL_GetAdvertisingSetConnectedTo(const RawAddress& addr) {
-  return Stack::GetInstance()->GetAcl()->GetAdvertisingSetConnectedTo(addr);
-}
-
-void bluetooth::shim::ACL_AddToAddressResolution(const tBLE_BD_ADDR& legacy_address_with_type,
-                                                 const Octet16& peer_irk,
-                                                 const Octet16& local_irk) {
-  Stack::GetInstance()->GetAcl()->AddToAddressResolution(
-          ToAddressWithType(legacy_address_with_type.bda, legacy_address_with_type.type), peer_irk,
-          local_irk);
-}
-
-void bluetooth::shim::ACL_RemoveFromAddressResolution(
-        const tBLE_BD_ADDR& legacy_address_with_type) {
-  Stack::GetInstance()->GetAcl()->RemoveFromAddressResolution(
-          ToAddressWithType(legacy_address_with_type.bda, legacy_address_with_type.type));
-}
-
-void bluetooth::shim::ACL_ClearAddressResolution() {
-  Stack::GetInstance()->GetAcl()->ClearAddressResolution();
+  std::promise<std::optional<uint8_t>> promise;
+  auto future = promise.get_future();
+  Stack::GetInstance()->GetAcl()->GetAdvertisingSetConnectedTo(addr, std::move(promise));
+  return future.get();
 }
 
 void bluetooth::shim::ACL_ClearFilterAcceptList() {
   Stack::GetInstance()->GetAcl()->ClearFilterAcceptList();
-}
-void bluetooth::shim::ACL_LeSetDefaultSubrate(uint16_t subrate_min, uint16_t subrate_max,
-                                              uint16_t max_latency, uint16_t cont_num,
-                                              uint16_t sup_tout) {
-  Stack::GetInstance()->GetAcl()->LeSetDefaultSubrate(subrate_min, subrate_max, max_latency,
-                                                      cont_num, sup_tout);
 }
 
 void bluetooth::shim::ACL_LeSubrateRequest(uint16_t hci_handle, uint16_t subrate_min,
@@ -188,9 +151,9 @@ void bluetooth::shim::ACL_LeSubrateRequest(uint16_t hci_handle, uint16_t subrate
 void bluetooth::shim::ACL_RemoteNameRequest(const RawAddress& addr, uint8_t page_scan_rep_mode,
                                             uint8_t /* page_scan_mode */, uint16_t clock_offset) {
   bluetooth::shim::GetRemoteNameRequest()->StartRemoteNameRequest(
-          ToGdAddress(addr),
+          addr,
           hci::RemoteNameRequestBuilder::Create(
-                  ToGdAddress(addr), hci::PageScanRepetitionMode(page_scan_rep_mode),
+                  addr, hci::PageScanRepetitionMode(page_scan_rep_mode),
                   clock_offset & (~BTM_CLOCK_OFFSET_VALID),
                   (clock_offset & BTM_CLOCK_OFFSET_VALID) ? hci::ClockOffsetValid::VALID
                                                           : hci::ClockOffsetValid::INVALID),
@@ -203,8 +166,8 @@ void bluetooth::shim::ACL_RemoteNameRequest(const RawAddress& addr, uint8_t page
                         // Callsites that want the address should use
                         // StartRemoteNameRequest() directly, rather
                         // than going through this shim.
-                        btm_process_remote_name(nullptr, nullptr, 0,
-                                                static_cast<tHCI_STATUS>(status));
+                        get_stack_rnr_interface().btm_process_remote_name(
+                                nullptr, nullptr, 0, static_cast<tHCI_STATUS>(status));
                         btm_sec_rmt_name_request_complete(nullptr, nullptr,
                                                           static_cast<tHCI_STATUS>(status));
                       },
@@ -220,20 +183,20 @@ void bluetooth::shim::ACL_RemoteNameRequest(const RawAddress& addr, uint8_t page
                   addr),
           GetGdShimHandler()->BindOnce(
                   [](RawAddress addr, hci::ErrorCode status, std::array<uint8_t, 248> name) {
-                    do_in_main_thread(
-                            base::BindOnce(
-                                    [](RawAddress addr, hci::ErrorCode status,
-                                       std::array<uint8_t, 248> name) {
-                                      btm_process_remote_name(&addr, name.data(), name.size(),
-                                                              static_cast<tHCI_STATUS>(status));
-                                      btm_sec_rmt_name_request_complete(
-                                              &addr, name.data(), static_cast<tHCI_STATUS>(status));
-                                    },
-                                    addr, status, name));
+                    do_in_main_thread(base::BindOnce(
+                            [](RawAddress addr, hci::ErrorCode status,
+                               std::array<uint8_t, 248> name) {
+                              get_stack_rnr_interface().btm_process_remote_name(
+                                      &addr, name.data(), name.size(),
+                                      static_cast<tHCI_STATUS>(status));
+                              btm_sec_rmt_name_request_complete(&addr, name.data(),
+                                                                static_cast<tHCI_STATUS>(status));
+                            },
+                            addr, status, name));
                   },
                   addr));
 }
 
 void bluetooth::shim::ACL_CancelRemoteNameRequest(const RawAddress& addr) {
-  bluetooth::shim::GetRemoteNameRequest()->CancelRemoteNameRequest(ToGdAddress(addr));
+  bluetooth::shim::GetRemoteNameRequest()->CancelRemoteNameRequest(addr);
 }

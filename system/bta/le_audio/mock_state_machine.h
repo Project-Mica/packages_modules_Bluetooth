@@ -41,7 +41,14 @@ public:
                bluetooth::le_audio::types::LeAudioContextType context_type,
                const bluetooth::le_audio::types::BidirectionalPair<
                        bluetooth::le_audio::types::AudioContexts>& metadata_context_types,
-               bluetooth::le_audio::types::BidirectionalPair<std::vector<uint8_t>> ccid_lists),
+               bluetooth::le_audio::types::BidirectionalPair<std::vector<uint8_t>> ccid_lists,
+               bool configure_qos),
+              (override));
+  MOCK_METHOD((bool), EnableStreamingDirection,
+              (bluetooth::le_audio::LeAudioDeviceGroup * group, uint8_t remote_direction),
+              (override));
+  MOCK_METHOD((bool), DisableStreamingDirection,
+              (bluetooth::le_audio::LeAudioDeviceGroup * group, uint8_t remote_direction),
               (override));
   MOCK_METHOD((void), StopStream, (bluetooth::le_audio::LeAudioDeviceGroup * group), (override));
   MOCK_METHOD((void), ProcessGattNotifEvent,
@@ -49,9 +56,9 @@ public:
                bluetooth::le_audio::LeAudioDevice* leAudioDevice,
                bluetooth::le_audio::LeAudioDeviceGroup* group),
               (override));
-
   MOCK_METHOD((void), ProcessGattCtpNotification,
-              (bluetooth::le_audio::LeAudioDeviceGroup * group, uint8_t* value, uint16_t len),
+              (bluetooth::le_audio::LeAudioDeviceGroup * group,
+               bluetooth::le_audio::LeAudioDevice* leAudioDevice, uint8_t* value, uint16_t len),
               (override));
   MOCK_METHOD((void), ProcessHciNotifOnCigCreate,
               (bluetooth::le_audio::LeAudioDeviceGroup * group, uint8_t status, uint8_t cig_id,

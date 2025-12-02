@@ -23,33 +23,44 @@
  ******************************************************************************/
 
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/bluetooth_event.h>
+#include <bluetooth/types/bt_transport.h>
 #include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 #include <cstring>
 
+#include "ag/bta_ag_at.h"
 #include "bta/ag/bta_ag_int.h"
 #include "bta/include/bta_dm_api.h"
 #include "bta/include/bta_hfp_api.h"
+#include "bta_ag_api.h"
 #include "bta_ag_swb_aptx.h"
-#include "internal_include/bt_trace.h"
+#include "bta_api.h"
+#include "bta_sys.h"
+#include "btm_api_types.h"
+#include "device/include/device_iot_conf_defs.h"
+#include "osi/include/alarm.h"
+#include "sdp_status.h"
 
 #ifdef __ANDROID__
-#include "bta/le_audio/devices.h"
 #endif
+
+#include <bluetooth/types/address.h>
 
 #include "btif/include/btif_config.h"
 #include "device/include/device_iot_config.h"
+#include "device/include/interop_config.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_sec_api_types.h"
-#include "stack/include/l2c_api.h"
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/port_api.h"
 #include "stack/include/sdp_api.h"
 #include "storage/config_keys.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 using namespace bluetooth::legacy::stack::sdp;
+using namespace metrics;
 
 /*****************************************************************************
  *  Constants
@@ -61,6 +72,8 @@ using namespace bluetooth::legacy::stack::sdp;
 /* maximum AT command length */
 #define BTA_AG_CMD_MAX 512
 
+/* SLC TIMER exception for IOT devices */
+#define SLC_EXCEPTION_TIMEOUT_MS 10000
 const uint16_t bta_ag_uuid[BTA_AG_NUM_IDX] = {UUID_SERVCLASS_HEADSET_AUDIO_GATEWAY,
                                               UUID_SERVCLASS_AG_HANDSFREE};
 
@@ -96,6 +109,7 @@ static void bta_ag_cback_open(tBTA_AG_SCB* p_scb, const RawAddress& bd_addr,
   open.hdr.handle = bta_ag_scb_to_idx(p_scb);
   open.hdr.app_id = p_scb->app_id;
   open.status = status;
+  LogMetricAgOpenStatus(bd_addr, open.status);
   open.service_id = bta_ag_svc_id[p_scb->conn_service];
   open.bd_addr = bd_addr;
 
@@ -145,7 +159,7 @@ void bta_ag_register(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
  * Returns          void
  *
  ******************************************************************************/
-void bta_ag_deregister(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
+void bta_ag_deregister(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /*data*/) {
   /* set dealloc */
   p_scb->dealloc = true;
 
@@ -155,6 +169,10 @@ void bta_ag_deregister(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
   /* remove rfcomm servers */
   bta_ag_close_servers(p_scb, p_scb->reg_services);
 
+  if (com_android_bluetooth_flags_hfp_sco_state_reset_when_profile_restart()) {
+    /* reset sco state */
+    bta_ag_sco_reset(p_scb);
+  }
   /* dealloc */
   bta_ag_scb_dealloc(p_scb);
 }
@@ -169,7 +187,7 @@ void bta_ag_deregister(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
  * Returns          void
  *
  ******************************************************************************/
-void bta_ag_start_dereg(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
+void bta_ag_start_dereg(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /*data*/) {
   /* set dealloc */
   p_scb->dealloc = true;
 
@@ -192,23 +210,12 @@ void bta_ag_start_open(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
   p_scb->open_services = p_scb->reg_services;
 
   /* Check if RFCOMM has any incoming connection to avoid collision. */
-  if (com::android::bluetooth::flags::rfcomm_prevent_unnecessary_collisions()) {
-    if (PORT_IsCollisionDetected(p_scb->peer_addr)) {
-      /* Let the incoming connection go through.                           */
-      /* Issue collision for this scb for now.                             */
-      /* We will decide what to do when we find incoming connection later. */
-      bta_ag_collision_cback(BTA_SYS_CONN_OPEN, BTA_ID_AG, 0, p_scb->peer_addr);
-      return;
-    }
-  } else {
-    RawAddress pending_bd_addr = RawAddress::kEmpty;
-    if (PORT_IsOpening(&pending_bd_addr)) {
-      /* Let the incoming connection go through.                           */
-      /* Issue collision for this scb for now.                             */
-      /* We will decide what to do when we find incoming connection later. */
-      bta_ag_collision_cback(BTA_SYS_CONN_OPEN, BTA_ID_AG, 0, p_scb->peer_addr);
-      return;
-    }
+  if (PORT_IsCollisionDetected(p_scb->peer_addr)) {
+    /* Let the incoming connection go through.                           */
+    /* Issue collision for this scb for now.                             */
+    /* We will decide what to do when we find incoming connection later. */
+    bta_ag_collision_cback(BTA_SYS_CONN_OPEN, BTA_ID_AG, 0, p_scb->peer_addr);
+    return;
   }
 
   /* close servers */
@@ -357,10 +364,23 @@ void bta_ag_open_fail(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
 void bta_ag_rfc_fail(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
   log::info("reset p_scb with index={}", bta_ag_scb_to_idx(p_scb));
   RawAddress peer_addr = p_scb->peer_addr;
-  /* reinitialize stuff */
-  if (com::android::bluetooth::flags::reset_ag_state_on_collision()) {
-    p_scb->state = BTA_AG_INIT_ST;
+
+  if (com_android_bluetooth_flags_release_port_in_bta_ag_rfc_fail_before_reset_context()) {
+    for (uint8_t i = 0; i < BTA_AG_NUM_IDX; i++) {
+      if (p_scb->serv_handle[i] != 0) {
+        log::info("SCB idx {}: Removing server on serv_handle[{}] = {}",
+                  bta_ag_scb_to_idx(p_scb), i, p_scb->serv_handle[i]);
+        if (RFCOMM_RemoveServer(p_scb->serv_handle[i]) != PORT_SUCCESS) {
+          log::warn("RFCOMM_RemoveServer failed for handle {}",
+                    p_scb->serv_handle[i]);
+        }
+        p_scb->serv_handle[i] = 0;
+      }
+    }
   }
+
+  /* reinitialize stuff */
+  p_scb->state = BTA_AG_INIT_ST;
   p_scb->conn_handle = 0;
   p_scb->conn_service = 0;
   p_scb->peer_features = 0;
@@ -396,6 +416,7 @@ void bta_ag_rfc_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
   int i, num_active_conn = 0;
 
   /* reinitialize stuff */
+  p_scb->clip[0] = 0;
   p_scb->conn_service = 0;
   p_scb->peer_features = 0;
   p_scb->masked_features = p_scb->features;
@@ -405,7 +426,6 @@ void bta_ag_rfc_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
   p_scb->codec_updated = false;
   p_scb->codec_fallback = false;
   p_scb->trying_cvsd_safe_settings = false;
-  p_scb->retransmission_effort_retries = 0;
   p_scb->codec_msbc_settings = BTA_AG_SCO_MSBC_SETTINGS_T2;
   p_scb->codec_cvsd_settings = BTA_AG_SCO_CVSD_SETTINGS_S4;
   p_scb->codec_aptx_settings = BTA_AG_SCO_APTX_SWB_SETTINGS_Q0;
@@ -475,7 +495,11 @@ void bta_ag_rfc_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
     if (RFCOMM_RemoveServer(p_scb->conn_handle) != PORT_SUCCESS) {
       log::warn("Unable to remove RFCOMM server peer:{} handle:{}", p_scb->peer_addr,
                 p_scb->conn_handle);
-    };
+    }
+    if (com_android_bluetooth_flags_hfp_sco_state_reset_when_profile_restart()) {
+      /* reset sco state */
+      bta_ag_sco_reset(p_scb);
+    }
     bta_ag_scb_dealloc(p_scb);
   }
 }
@@ -536,9 +560,16 @@ void bta_ag_rfc_open(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
 
   bta_ag_cback_open(p_scb, p_scb->peer_addr, BTA_AG_SUCCESS);
 
+  int ag_conn_timeout = p_bta_ag_cfg->conn_tout;
+  if (interop_match_addr(INTEROP_INCREASE_AG_CONN_TIMEOUT, &p_scb->peer_addr)) {
+    /* use higher value for ag conn timeout */
+    ag_conn_timeout = SLC_EXCEPTION_TIMEOUT_MS;
+  }
+
+  log::verbose("bta_ag_rfc_open: ag_conn_timeout: {}", ag_conn_timeout);
   if (p_scb->conn_service == BTA_AG_HFP) {
     /* if hfp start timer for service level conn */
-    bta_sys_start_timer(p_scb->ring_timer, p_bta_ag_cfg->conn_tout, BTA_AG_SVC_TIMEOUT_EVT,
+    bta_sys_start_timer(p_scb->ring_timer, ag_conn_timeout, BTA_AG_SVC_TIMEOUT_EVT,
                         bta_ag_scb_to_idx(p_scb));
   } else {
     /* else service level conn is open */
@@ -568,6 +599,9 @@ void bta_ag_rfc_acp_open(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
   int status = PORT_CheckConnection(data.rfc.port_handle, &dev_addr, &lcid);
   if (status != PORT_SUCCESS) {
     log::error("PORT_CheckConnection returned {}", status);
+    if (com_android_bluetooth_flags_rfcomm_fix_bta_ag_rfc_acp_open_error()) {
+      bta_ag_rfc_fail(p_scb, tBTA_AG_DATA::kEmpty);
+    }
     return;
   }
 
@@ -594,7 +628,7 @@ void bta_ag_rfc_acp_open(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
           log::warn("RFCOMM_RemoveConnection failed for {}, handle {}, error {}", dev_addr,
                     ag_scb.conn_handle, status);
         }
-      } else if (com::android::bluetooth::flags::reset_after_collision()) {
+      } else {
         // As no existing outgoing rfcomm connection, then manual reset current
         // state, and use the incoming one
         bta_ag_rfc_fail(&ag_scb, tBTA_AG_DATA::kEmpty);
@@ -699,7 +733,8 @@ void bta_ag_rfc_data(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
 void bta_ag_start_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
   /* Take the link out of sniff and set L2C idle time to 0 */
   bta_dm_pm_active(p_scb->peer_addr);
-  if (!L2CA_SetIdleTimeoutByBdAddr(p_scb->peer_addr, 0, BT_TRANSPORT_BR_EDR)) {
+  if (!stack::l2cap::get_interface().L2CA_SetIdleTimeoutByBdAddr(p_scb->peer_addr, 0,
+                                                                 BT_TRANSPORT_BR_EDR)) {
     log::warn("Unable to set idle timeout peer:{}", p_scb->peer_addr);
   }
 

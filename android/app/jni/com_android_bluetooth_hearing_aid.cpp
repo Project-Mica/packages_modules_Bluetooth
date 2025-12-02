@@ -1,5 +1,5 @@
 /*
- * Copyright 2018 The Android Open Source Project
+ * Copyright (C) 2018 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,16 +16,25 @@
 
 #define LOG_TAG "BluetoothHearingAidServiceJni"
 
-#include <string.h>
+#include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <jni.h>
+#include <nativehelper/JNIHelp.h>
+#include <nativehelper/scoped_local_ref.h>
 
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <shared_mutex>
 
 #include "com_android_bluetooth.h"
+#include "hardware/bluetooth.h"
 #include "hardware/bt_hearing_aid.h"
 
-using bluetooth::hearing_aid::ConnectionState;
-using bluetooth::hearing_aid::HearingAidCallbacks;
-using bluetooth::hearing_aid::HearingAidInterface;
+using bluetooth::asha::ConnectionState;
+using bluetooth::asha::HearingAidCallbacks;
+using bluetooth::asha::HearingAidInterface;
 
 namespace android {
 static jmethodID method_onConnectionStateChanged;

@@ -25,21 +25,30 @@
  ******************************************************************************/
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+#include <com_android_bluetooth_flags.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "bta/hf_client/bta_hf_client_int.h"
 #include "bta/include/bta_hf_client_api.h"
+#include "bta/include/bta_rfcomm_metrics.h"
 #include "bta/include/bta_rfcomm_scn.h"
 #include "bta/sys/bta_sys.h"
+#include "bta_hfp_api.h"
+#include "common/bind.h"
+#include "common/time_util.h"
 #include "internal_include/bt_target.h"
-#include "os/log.h"
 #include "osi/include/allocator.h"
+#include "sdp_status.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/sdp_api.h"
 #include "stack/include/sdpdefs.h"
-#include "types/bluetooth/uuid.h"
+#include "stack/sdp/sdp_discovery_db.h"
 
 using bluetooth::Uuid;
 using namespace bluetooth::legacy::stack::sdp;
@@ -79,6 +88,10 @@ static void bta_hf_client_sdp_cback(tBTA_HF_CLIENT_CB* client_cb, const RawAddre
   p_buf->hdr.event = event;
   p_buf->hdr.layer_specific = client_cb->handle;
   p_buf->status = status;
+
+  client_cb->sdp_metrics.status =
+          (status == tSDP_STATUS::SDP_SUCCESS) ? tBTA_JV_STATUS::SUCCESS : tBTA_JV_STATUS::FAILURE;
+  client_cb->sdp_metrics.sdp_end_ms = common::time_gettimeofday_us() / 1000;
 
   bta_sys_sendmsg(p_buf);
 }
@@ -336,14 +349,25 @@ void bta_hf_client_do_disc(tBTA_HF_CLIENT_CB* client_cb) {
     attr_list[3] = ATTR_ID_SUPPORTED_FEATURES;
     num_attr = 4;
     uuid_list[0] = Uuid::From16Bit(UUID_SERVCLASS_AG_HANDSFREE);
-  }
-  /* acceptor; get features */
-  else {
+  } else {
+    /* acceptor; get features */
     attr_list[0] = ATTR_ID_SERVICE_CLASS_ID_LIST;
     attr_list[1] = ATTR_ID_BT_PROFILE_DESC_LIST;
     attr_list[2] = ATTR_ID_SUPPORTED_FEATURES;
     num_attr = 3;
     uuid_list[0] = Uuid::From16Bit(UUID_SERVCLASS_AG_HANDSFREE);
+  }
+
+  /* If we already have a non-null discovery database at this point, we can get
+   * into a race condition leading to UAF once this connection is closed.
+   * This should only happen with malicious modifications to a client. */
+  if (client_cb->p_disc_db != NULL) {
+    log::error("Tried to set up a HF client with a preexisting discovery database.");
+    client_cb->p_disc_db = NULL;
+    // We manually set the state here because it's possible to call this from an
+    // OPEN state, in which case the discovery fail event will be ignored.
+    client_cb->state = 0;  // BTA_HF_CLIENT_INIT_ST
+    return;
   }
 
   /* allocate buffer for sdp database */
@@ -362,6 +386,8 @@ void bta_hf_client_do_disc(tBTA_HF_CLIENT_CB* client_cb) {
 
   if (!db_inited) {
     log::warn("Unable to start SDP service search request peer:{}", client_cb->peer_addr);
+    bta_collect_rfc_metrics_after_sdp_fail(tBTA_JV_STATUS::FAILURE, client_cb->peer_addr, 0,
+                                           BTA_SEC_AUTHENTICATE | BTA_SEC_ENCRYPT, false, 0);
     /*free discover db */
     osi_free_and_reset((void**)&client_cb->p_disc_db);
     /* sent failed event */
@@ -369,6 +395,9 @@ void bta_hf_client_do_disc(tBTA_HF_CLIENT_CB* client_cb) {
     msg.hdr.layer_specific = client_cb->handle;
     bta_hf_client_sm_execute(BTA_HF_CLIENT_DISC_FAIL_EVT, &msg);
   }
+
+  // Successfully started - record time SDP started
+  client_cb->sdp_metrics.sdp_start_ms = common::time_gettimeofday_us() / 1000;
 }
 
 /*******************************************************************************

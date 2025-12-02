@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "common/os_utils.h"
+
 #ifdef __ANDROID__
 #include <private/android_filesystem_config.h>
 #include <unistd.h>

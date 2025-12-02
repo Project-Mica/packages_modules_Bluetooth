@@ -28,20 +28,27 @@
 #include <base/functional/bind.h>
 #include <base/strings/string_number_conversions.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
 #include <com_android_bluetooth_flags.h>
+#include <hardware/ble_scanner.h>
 
+#include <bitset>
 #include <cstdint>
 #include <list>
 #include <memory>
 #include <type_traits>
 #include <vector>
 
+#include "ble_appearance.h"
 #include "bta/include/bta_api.h"
+#include "btif/include/btif_gatt.h"
 #include "common/time_util.h"
 #include "hci/controller.h"
-#include "hci/controller_interface.h"
 #include "main/shim/acl_api.h"
+#include "main/shim/ble_scanner_interface_impl.h"
 #include "main/shim/entry.h"
+#include "main/shim/le_scanning_manager.h"
 #include "osi/include/allocator.h"
 #include "osi/include/properties.h"
 #include "osi/include/stack_power_telemetry.h"
@@ -51,6 +58,7 @@
 #include "stack/btm/btm_int_types.h"
 #include "stack/btm/btm_sec.h"
 #include "stack/btm/btm_sec_cb.h"
+#include "stack/btm/internal/btm_api.h"
 #include "stack/include/acl_api.h"
 #include "stack/include/advertise_data_parser.h"
 #include "stack/include/ble_scanner.h"
@@ -66,15 +74,9 @@
 #include "stack/include/gattdefs.h"
 #include "stack/include/hci_error_code.h"
 #include "stack/include/inq_hci_link_interface.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
+#include "stack/rnr/remote_name_request.h"
 
 using namespace bluetooth;
-
-extern tBTM_CB btm_cb;
-
-void btm_inq_remote_name_timer_timeout(void* data);
-void btm_ble_adv_filter_init(void);
 
 #define BTM_EXT_BLE_RMT_NAME_TIMEOUT_MS (30 * 1000)
 #define MIN_ADV_LENGTH 2
@@ -87,6 +89,10 @@ void btm_ble_adv_filter_init(void);
 static const char kPropertyInquiryScanInterval[] = "bluetooth.core.le.inquiry_scan_interval";
 static const char kPropertyInquiryScanWindow[] = "bluetooth.core.le.inquiry_scan_window";
 
+/* Error codes for toggling MSFT-based scanning */
+const uint8_t MSFT_FILTER_ENABLE_SUCCESS = 0x00;
+const uint8_t MSFT_FILTER_ENABLE_CMD_DISALLOWED = 0x0C;
+
 #ifndef PROPERTY_BLE_PRIVACY_OWN_ADDRESS_ENABLED
 #define PROPERTY_BLE_PRIVACY_OWN_ADDRESS_ENABLED \
   "bluetooth.core.gap.le.privacy.own_address_type.enabled"
@@ -94,8 +100,8 @@ static const char kPropertyInquiryScanWindow[] = "bluetooth.core.le.inquiry_scan
 
 static void btm_ble_start_scan();
 static void btm_ble_stop_scan();
-static tBTM_STATUS btm_ble_stop_adv(void);
-static tBTM_STATUS btm_ble_start_adv(void);
+
+static ::BleScannerInterface* scanner = bluetooth::shim::get_ble_scanner_instance();
 
 using bluetooth::shim::GetController;
 
@@ -103,11 +109,13 @@ namespace {
 
 constexpr char kBtmLogTag[] = "SCAN";
 
-constexpr uint8_t BLE_EVT_CONNECTABLE_BIT = 0;
-constexpr uint8_t BLE_EVT_SCANNABLE_BIT = 1;
-constexpr uint8_t BLE_EVT_DIRECTED_BIT = 2;
-constexpr uint8_t BLE_EVT_SCAN_RESPONSE_BIT = 3;
-constexpr uint8_t BLE_EVT_LEGACY_BIT = 4;
+enum : uint8_t {
+  BLE_EVT_CONNECTABLE_MASK = 1 << 0,
+  BLE_EVT_SCANNABLE_MASK = 1 << 1,
+  BLE_EVT_DIRECTED_MASK = 1 << 2,
+  BLE_EVT_SCAN_RESPONSE_MASK = 1 << 3,
+  BLE_EVT_LEGACY_MASK = 1 << 4,
+};
 
 class AdvertisingCache {
 public:
@@ -193,12 +201,11 @@ AdvertisingCache cache;
 
 }  // namespace
 
-bool ble_vnd_is_included() {
+static bool ble_vnd_is_included() {
   // replace build time config BLE_VND_INCLUDED with runtime
   return android::sysprop::bluetooth::Ble::vnd_included().value_or(true);
 }
 
-static tBTM_BLE_CTRL_FEATURES_CBACK* p_ctrl_le_feature_rd_cmpl_cback = NULL;
 /**********PAST & PS *******************/
 using StartSyncCb = base::Callback<void(
         uint8_t /*status*/, uint16_t /*sync_handle*/, uint8_t /*advertising_sid*/,
@@ -219,7 +226,7 @@ typedef enum {
   PERIODIC_SYNC_LOST,
 } tBTM_BLE_PERIODIC_SYNC_STATE;
 
-struct alarm_t* sync_timeout_alarm;
+static struct alarm_t* sync_timeout_alarm;
 typedef struct {
   uint8_t sid;
   RawAddress remote_bda;
@@ -263,9 +270,8 @@ typedef struct {
   tBTM_BLE_PERIODIC_SYNC p_sync[MAX_SYNC_TRANSACTION];
   tBTM_BLE_PERIODIC_SYNC_TRANSFER sync_transfer[MAX_SYNC_TRANSACTION];
 } tBTM_BLE_PA_SYNC_TX_CB;
-tBTM_BLE_PA_SYNC_TX_CB btm_ble_pa_sync_cb;
-StartSyncCb sync_rcvd_cb;
-static bool syncRcvdCbRegistered = false;
+static tBTM_BLE_PA_SYNC_TX_CB btm_ble_pa_sync_cb;
+
 static int btm_ble_get_psync_index(uint8_t adv_sid, RawAddress addr);
 static void btm_ble_start_sync_timeout(void* data);
 
@@ -273,21 +279,10 @@ static void btm_ble_start_sync_timeout(void* data);
 /*******************************************************************************
  *  Local functions
  ******************************************************************************/
-static void btm_ble_update_adv_flag(uint8_t flag);
-void btm_ble_process_adv_pkt_cont(uint16_t evt_type, tBLE_ADDR_TYPE addr_type,
-                                  const RawAddress& bda, uint8_t primary_phy, uint8_t secondary_phy,
-                                  uint8_t advertising_sid, int8_t tx_power, int8_t rssi,
-                                  uint16_t periodic_adv_int, uint8_t data_len, const uint8_t* data,
-                                  const RawAddress& original_bda);
-static uint8_t btm_set_conn_mode_adv_init_addr(RawAddress& p_peer_addr_ptr,
-                                               tBLE_ADDR_TYPE* p_peer_addr_type,
-                                               tBLE_ADDR_TYPE* p_own_addr_type);
 static void btm_ble_stop_observe(void);
-static void btm_ble_fast_adv_timer_timeout(void* data);
-static void btm_ble_start_slow_adv(void);
-static void btm_ble_inquiry_timer_gap_limited_discovery_timeout(void* data);
 static void btm_ble_inquiry_timer_timeout(void* data);
 static void btm_ble_observer_timer_timeout(void* data);
+static DEV_CLASS btm_ble_appearance_to_cod(uint16_t appearance);
 
 enum : uint8_t {
   BTM_BLE_NOT_SCANNING = 0x00,
@@ -296,183 +291,22 @@ enum : uint8_t {
 };
 
 static bool ble_evt_type_is_connectable(uint16_t evt_type) {
-  return evt_type & (1 << BLE_EVT_CONNECTABLE_BIT);
+  return evt_type & BLE_EVT_CONNECTABLE_MASK;
 }
 
 static bool ble_evt_type_is_scannable(uint16_t evt_type) {
-  return evt_type & (1 << BLE_EVT_SCANNABLE_BIT);
-}
-
-static bool ble_evt_type_is_directed(uint16_t evt_type) {
-  return evt_type & (1 << BLE_EVT_DIRECTED_BIT);
+  return evt_type & BLE_EVT_SCANNABLE_MASK;
 }
 
 static bool ble_evt_type_is_scan_resp(uint16_t evt_type) {
-  return evt_type & (1 << BLE_EVT_SCAN_RESPONSE_BIT);
+  return evt_type & BLE_EVT_SCAN_RESPONSE_MASK;
 }
 
 static bool ble_evt_type_is_legacy(uint16_t evt_type) {
-  return evt_type & (1 << BLE_EVT_LEGACY_BIT);
+  return evt_type & BLE_EVT_LEGACY_MASK;
 }
 
 static uint8_t ble_evt_type_data_status(uint16_t evt_type) { return (evt_type >> 5) & 3; }
-
-constexpr uint8_t UNSUPPORTED = 255;
-
-/* LE states combo bit to check */
-const uint8_t btm_le_state_combo_tbl[BTM_BLE_STATE_MAX][BTM_BLE_STATE_MAX] = {
-        {
-                /* single state support */
-                HCI_LE_STATES_CONN_ADV_BIT,        /* conn_adv */
-                HCI_LE_STATES_INIT_BIT,            /* init */
-                HCI_LE_STATES_INIT_BIT,            /* central */
-                HCI_LE_STATES_PERIPHERAL_BIT,      /* peripheral */
-                UNSUPPORTED,                       /* todo: lo du dir adv, not covered ? */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_BIT, /* hi duty dir adv */
-                HCI_LE_STATES_NON_CONN_ADV_BIT,    /* non connectable adv */
-                HCI_LE_STATES_PASS_SCAN_BIT,       /*  passive scan */
-                HCI_LE_STATES_ACTIVE_SCAN_BIT,     /*   active scan */
-                HCI_LE_STATES_SCAN_ADV_BIT         /* scanable adv */
-        },
-        {
-                /* conn_adv =0 */
-                UNSUPPORTED,                            /* conn_adv */
-                HCI_LE_STATES_CONN_ADV_INIT_BIT,        /* init: 32 */
-                HCI_LE_STATES_CONN_ADV_CENTRAL_BIT,     /* central: 35 */
-                HCI_LE_STATES_CONN_ADV_PERIPHERAL_BIT,  /* peripheral: 38,*/
-                UNSUPPORTED,                            /* lo du dir adv */
-                UNSUPPORTED,                            /* hi duty dir adv */
-                UNSUPPORTED,                            /* non connectable adv */
-                HCI_LE_STATES_CONN_ADV_PASS_SCAN_BIT,   /*  passive scan */
-                HCI_LE_STATES_CONN_ADV_ACTIVE_SCAN_BIT, /*   active scan */
-                UNSUPPORTED                             /* scanable adv */
-        },
-        {
-                /* init */
-                HCI_LE_STATES_CONN_ADV_INIT_BIT,           /* conn_adv: 32 */
-                UNSUPPORTED,                               /* init */
-                HCI_LE_STATES_INIT_CENTRAL_BIT,            /* central 28 */
-                HCI_LE_STATES_INIT_CENTRAL_PERIPHERAL_BIT, /* peripheral 41 */
-                HCI_LE_STATES_LO_DUTY_DIR_ADV_INIT_BIT,    /* lo du dir adv 34 */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_INIT_BIT,    /* hi duty dir adv 33 */
-                HCI_LE_STATES_NON_CONN_INIT_BIT,           /*  non connectable adv */
-                HCI_LE_STATES_PASS_SCAN_INIT_BIT,          /* passive scan */
-                HCI_LE_STATES_ACTIVE_SCAN_INIT_BIT,        /*  active scan */
-                HCI_LE_STATES_SCAN_ADV_INIT_BIT            /* scanable adv */
-
-        },
-        {
-                /* central */
-                HCI_LE_STATES_CONN_ADV_CENTRAL_BIT,        /* conn_adv: 35 */
-                HCI_LE_STATES_INIT_CENTRAL_BIT,            /* init 28 */
-                HCI_LE_STATES_INIT_CENTRAL_BIT,            /* central 28 */
-                HCI_LE_STATES_CONN_ADV_INIT_BIT,           /* peripheral: 32 */
-                HCI_LE_STATES_LO_DUTY_DIR_ADV_CENTRAL_BIT, /* lo duty cycle adv 37 */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_CENTRAL_BIT, /* hi duty cycle adv 36 */
-                HCI_LE_STATES_NON_CONN_ADV_CENTRAL_BIT,    /*  non connectable adv*/
-                HCI_LE_STATES_PASS_SCAN_CENTRAL_BIT,       /*  passive scan */
-                HCI_LE_STATES_ACTIVE_SCAN_CENTRAL_BIT,     /*   active scan */
-                HCI_LE_STATES_SCAN_ADV_CENTRAL_BIT         /*  scanable adv */
-
-        },
-        {
-                /* peripheral */
-                HCI_LE_STATES_CONN_ADV_PERIPHERAL_BIT,        /* conn_adv: 38,*/
-                HCI_LE_STATES_INIT_CENTRAL_PERIPHERAL_BIT,    /* init 41 */
-                HCI_LE_STATES_INIT_CENTRAL_PERIPHERAL_BIT,    /* central 41 */
-                HCI_LE_STATES_CONN_ADV_PERIPHERAL_BIT,        /* peripheral: 38,*/
-                HCI_LE_STATES_LO_DUTY_DIR_ADV_PERIPHERAL_BIT, /* lo duty cycle adv 40 */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_PERIPHERAL_BIT, /* hi duty cycle adv 39 */
-                HCI_LE_STATES_NON_CONN_ADV_PERIPHERAL_BIT,    /* non connectable adv */
-                HCI_LE_STATES_PASS_SCAN_PERIPHERAL_BIT,       /* passive scan */
-                HCI_LE_STATES_ACTIVE_SCAN_PERIPHERAL_BIT,     /*  active scan */
-                HCI_LE_STATES_SCAN_ADV_PERIPHERAL_BIT         /* scanable adv */
-
-        },
-        {
-                /* lo duty cycle adv */
-                UNSUPPORTED,                                  /* conn_adv: 38,*/
-                HCI_LE_STATES_LO_DUTY_DIR_ADV_INIT_BIT,       /* init 34 */
-                HCI_LE_STATES_LO_DUTY_DIR_ADV_CENTRAL_BIT,    /* central 37 */
-                HCI_LE_STATES_LO_DUTY_DIR_ADV_PERIPHERAL_BIT, /* peripheral: 40 */
-                UNSUPPORTED,                                  /* lo duty cycle adv 40 */
-                UNSUPPORTED,                                  /* hi duty cycle adv 39 */
-                UNSUPPORTED,                                  /*  non connectable adv */
-                UNSUPPORTED,                                  /* TODO: passive scan, not covered? */
-                UNSUPPORTED,                                  /* TODO:  active scan, not covered? */
-                UNSUPPORTED                                   /*  scanable adv */
-        },
-        {
-                /* hi duty cycle adv */
-                UNSUPPORTED,                                   /* conn_adv: 38,*/
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_INIT_BIT,        /* init 33 */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_CENTRAL_BIT,     /* central 36 */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_PERIPHERAL_BIT,  /* peripheral: 39*/
-                UNSUPPORTED,                                   /* lo duty cycle adv 40 */
-                UNSUPPORTED,                                   /* hi duty cycle adv 39 */
-                UNSUPPORTED,                                   /* non connectable adv */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_PASS_SCAN_BIT,   /* passive scan */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_ACTIVE_SCAN_BIT, /* active scan */
-                UNSUPPORTED                                    /* scanable adv */
-        },
-        {
-                /* non connectable adv */
-                UNSUPPORTED,                                /* conn_adv: */
-                HCI_LE_STATES_NON_CONN_INIT_BIT,            /* init  */
-                HCI_LE_STATES_NON_CONN_ADV_CENTRAL_BIT,     /* central  */
-                HCI_LE_STATES_NON_CONN_ADV_PERIPHERAL_BIT,  /* peripheral: */
-                UNSUPPORTED,                                /* lo duty cycle adv */
-                UNSUPPORTED,                                /* hi duty cycle adv */
-                UNSUPPORTED,                                /* non connectable adv */
-                HCI_LE_STATES_NON_CONN_ADV_PASS_SCAN_BIT,   /* passive scan */
-                HCI_LE_STATES_NON_CONN_ADV_ACTIVE_SCAN_BIT, /* active scan */
-                UNSUPPORTED                                 /* scanable adv */
-        },
-        {
-                /* passive scan */
-                HCI_LE_STATES_CONN_ADV_PASS_SCAN_BIT,        /* conn_adv: */
-                HCI_LE_STATES_PASS_SCAN_INIT_BIT,            /* init  */
-                HCI_LE_STATES_PASS_SCAN_CENTRAL_BIT,         /* central  */
-                HCI_LE_STATES_PASS_SCAN_PERIPHERAL_BIT,      /* peripheral: */
-                UNSUPPORTED,                                 /* lo duty cycle adv */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_PASS_SCAN_BIT, /* hi duty cycle adv */
-                HCI_LE_STATES_NON_CONN_ADV_PASS_SCAN_BIT,    /* non connectable adv */
-                UNSUPPORTED,                                 /* passive scan */
-                UNSUPPORTED,                                 /* active scan */
-                HCI_LE_STATES_SCAN_ADV_PASS_SCAN_BIT         /* scanable adv */
-        },
-        {
-                /* active scan */
-                HCI_LE_STATES_CONN_ADV_ACTIVE_SCAN_BIT,        /* conn_adv: */
-                HCI_LE_STATES_ACTIVE_SCAN_INIT_BIT,            /* init  */
-                HCI_LE_STATES_ACTIVE_SCAN_CENTRAL_BIT,         /* central  */
-                HCI_LE_STATES_ACTIVE_SCAN_PERIPHERAL_BIT,      /* peripheral: */
-                UNSUPPORTED,                                   /* lo duty cycle adv */
-                HCI_LE_STATES_HI_DUTY_DIR_ADV_ACTIVE_SCAN_BIT, /* hi duty cycle adv */
-                HCI_LE_STATES_NON_CONN_ADV_ACTIVE_SCAN_BIT,    /*  non connectable adv */
-                UNSUPPORTED,                                   /* TODO: passive scan */
-                UNSUPPORTED,                                   /* TODO:  active scan */
-                HCI_LE_STATES_SCAN_ADV_ACTIVE_SCAN_BIT         /*  scanable adv */
-        },
-        {
-                /* scanable adv */
-                UNSUPPORTED,                            /* conn_adv: */
-                HCI_LE_STATES_SCAN_ADV_INIT_BIT,        /* init  */
-                HCI_LE_STATES_SCAN_ADV_CENTRAL_BIT,     /* central  */
-                HCI_LE_STATES_SCAN_ADV_PERIPHERAL_BIT,  /* peripheral: */
-                UNSUPPORTED,                            /* lo duty cycle adv */
-                UNSUPPORTED,                            /* hi duty cycle adv */
-                UNSUPPORTED,                            /* non connectable adv */
-                HCI_LE_STATES_SCAN_ADV_PASS_SCAN_BIT,   /*  passive scan */
-                HCI_LE_STATES_SCAN_ADV_ACTIVE_SCAN_BIT, /*  active scan */
-                UNSUPPORTED                             /* scanable adv */
-        }};
-
-/* check LE combo state supported */
-inline bool BTM_LE_STATES_SUPPORTED(const uint64_t x, uint8_t bit_num) {
-  uint64_t mask = 1 << bit_num;
-  return (x)&mask;
-}
 
 void BTM_BleOpportunisticObserve(bool enable, tBTM_INQ_RESULTS_CB* p_results_cb) {
   if (enable) {
@@ -490,7 +324,7 @@ void BTM_BleTargetAnnouncementObserve(bool enable, tBTM_INQ_RESULTS_CB* p_result
   }
 }
 
-std::pair<uint16_t /* interval */, uint16_t /* window */> get_low_latency_scan_params() {
+static std::pair<uint16_t /* interval */, uint16_t /* window */> get_low_latency_scan_params() {
   uint16_t scan_interval =
           osi_property_get_int32(kPropertyInquiryScanInterval, BTM_BLE_LOW_LATENCY_SCAN_INT);
   uint16_t scan_window =
@@ -517,8 +351,7 @@ std::pair<uint16_t /* interval */, uint16_t /* window */> get_low_latency_scan_p
 tBTM_STATUS BTM_BleObserve(bool start, uint8_t duration, tBTM_INQ_RESULTS_CB* p_results_cb,
                            tBTM_CMPL_CB* p_cmpl_cb) {
   tBTM_STATUS status = tBTM_STATUS::BTM_WRONG_MODE;
-  uint8_t scan_phy = !btm_cb.ble_ctr_cb.inq_var.scan_phy ? BTM_BLE_DEFAULT_PHYS
-                                                         : btm_cb.ble_ctr_cb.inq_var.scan_phy;
+  uint8_t scan_phy = btm_cb.ble_ctr_cb.inq_var.scan_phy | BTM_BLE_DEFAULT_PHYS;
 
   // use low latency scanning
   uint16_t ll_scan_interval, ll_scan_window;
@@ -545,10 +378,12 @@ tBTM_STATUS BTM_BleObserve(bool start, uint8_t duration, tBTM_INQ_RESULTS_CB* p_
       }
       /*
        * we stop current observation request for below scenarios
-       * 1. current ongoing scanning is low latency
+       * 1. current ongoing scanning on 1m phy is low latency
        */
-      bool is_ongoing_low_latency = btm_cb.ble_ctr_cb.inq_var.scan_interval == ll_scan_interval &&
-                                    btm_cb.ble_ctr_cb.inq_var.scan_window == ll_scan_window;
+      bool is_ongoing_low_latency =
+              btm_cb.ble_ctr_cb.inq_var.is_1m_phy_configured() &&
+              btm_cb.ble_ctr_cb.inq_var.scan_interval_1m == ll_scan_interval &&
+              btm_cb.ble_ctr_cb.inq_var.scan_window_1m == ll_scan_window;
       if (is_ongoing_low_latency) {
         log::warn("Observer was already active, is_low_latency: {}", is_ongoing_low_latency);
         return tBTM_STATUS::BTM_CMD_STARTED;
@@ -569,11 +404,11 @@ tBTM_STATUS BTM_BleObserve(bool start, uint8_t duration, tBTM_INQ_RESULTS_CB* p_
               (btm_cb.ble_ctr_cb.inq_var.scan_type == BTM_BLE_SCAN_MODE_NONE)
                       ? BTM_BLE_SCAN_MODE_ACTI
                       : btm_cb.ble_ctr_cb.inq_var.scan_type;
-      btm_send_hci_set_scan_params(btm_cb.ble_ctr_cb.inq_var.scan_type, (uint16_t)ll_scan_interval,
-                                   (uint8_t)ll_scan_window, (uint16_t)scan_phy,
-                                   btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type,
-                                   BTM_BLE_DEFAULT_SFP);
-
+      btm_send_hci_set_scan_params(
+              btm_cb.ble_ctr_cb.inq_var.scan_type, (uint16_t)ll_scan_interval,
+              (uint8_t)ll_scan_window, btm_cb.ble_ctr_cb.inq_var.scan_interval_coded,
+              btm_cb.ble_ctr_cb.inq_var.scan_window_coded, (uint16_t)scan_phy,
+              btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type, BTM_BLE_DEFAULT_SFP);
       btm_ble_start_scan();
     }
 
@@ -595,12 +430,12 @@ tBTM_STATUS BTM_BleObserve(bool start, uint8_t duration, tBTM_INQ_RESULTS_CB* p_
       }
     }
   } else if (btm_cb.ble_ctr_cb.is_ble_observe_active()) {
-    const unsigned long long duration_timestamp =
+    const uint64_t duration_timestamp =
             timestamper_in_milliseconds.GetTimestamp() - btm_cb.neighbor.le_observe.start_time_ms;
-    BTM_LogHistory(kBtmLogTag, RawAddress::kEmpty, "Le observe stopped",
-                   base::StringPrintf("duration_s:%6.3f results:%-3lu",
-                                      (double)duration_timestamp / 1000.0,
-                                      btm_cb.neighbor.le_observe.results));
+    BTM_LogHistory(
+            kBtmLogTag, RawAddress::kEmpty, "Le observe stopped",
+            std::format("duration_s:{:6.3f} results:{:<3}", (double)duration_timestamp / 1000.0,
+                        btm_cb.neighbor.le_observe.results));
     status = tBTM_STATUS::BTM_CMD_STARTED;
     btm_ble_stop_observe();
   } else {
@@ -661,7 +496,7 @@ void BTM_BleReadControllerFeatures(tBTM_BLE_CTRL_FEATURES_CBACK* p_vsc_cback) {
   log::verbose("BTM_BleReadControllerFeatures");
 
   btm_cb.cmn_ble_vsc_cb.values_read = true;
-  bluetooth::hci::ControllerInterface::VendorCapabilities vendor_capabilities =
+  bluetooth::hci::Controller::VendorCapabilities vendor_capabilities =
           GetController()->GetVendorCapabilities();
 
   btm_cb.cmn_ble_vsc_cb.adv_inst_max = vendor_capabilities.max_advt_instances_;
@@ -755,7 +590,7 @@ bool BTM_BleConfigPrivacy(bool privacy_mode) {
     btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type = BLE_ADDR_PUBLIC;
     /* This is a Floss only flag. Allow host use random address when privacy
      * mode is not enabled by setting the sysprop true */
-    if (com::android::bluetooth::flags::floss_separate_host_privacy_and_llprivacy()) {
+    if (com_android_bluetooth_flags_floss_separate_host_privacy_and_llprivacy()) {
       if (osi_property_get_bool(PROPERTY_BLE_PRIVACY_OWN_ADDRESS_ENABLED, privacy_mode)) {
         btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type = BLE_ADDR_RANDOM;
       }
@@ -768,7 +603,7 @@ bool BTM_BleConfigPrivacy(bool privacy_mode) {
     btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type = BLE_ADDR_RANDOM;
     /* This is a Floss only flag. Allow host use public address when privacy
      * mode is enabled by setting the sysprop false */
-    if (com::android::bluetooth::flags::floss_separate_host_privacy_and_llprivacy()) {
+    if (com_android_bluetooth_flags_floss_separate_host_privacy_and_llprivacy()) {
       /* use public address if own address privacy is false in sysprop */
       if (!osi_property_get_bool(PROPERTY_BLE_PRIVACY_OWN_ADDRESS_ENABLED, privacy_mode)) {
         btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type = BLE_ADDR_PUBLIC;
@@ -803,16 +638,6 @@ bool BTM_BleConfigPrivacy(bool privacy_mode) {
  *
  ******************************************************************************/
 bool BTM_BleLocalPrivacyEnabled(void) { return btm_cb.ble_ctr_cb.privacy_mode != BTM_PRIVACY_NONE; }
-
-static bool is_resolving_list_bit_set(void* data, void* /* context */) {
-  tBTM_SEC_DEV_REC* p_dev_rec = static_cast<tBTM_SEC_DEV_REC*>(data);
-
-  if ((p_dev_rec->ble.in_controller_list & BTM_RESOLVING_LIST_BIT) != 0) {
-    return false;
-  }
-
-  return true;
-}
 
 /*******************************************************************************
  * PAST and Periodic Sync helper functions
@@ -864,7 +689,8 @@ static void sync_queue_cleanup(remove_sync_node_t* p_param) {
   }
 }
 
-void btm_ble_start_sync_request(uint8_t sid, RawAddress addr, uint16_t skip, uint16_t timeout) {
+static void btm_ble_start_sync_request(uint8_t sid, RawAddress addr, uint16_t skip,
+                                       uint16_t timeout) {
   tBLE_ADDR_TYPE address_type = BLE_ADDR_RANDOM;
   tINQ_DB_ENT* p_i = btm_inq_db_find(addr);
   if (p_i) {
@@ -1047,7 +873,7 @@ void btm_ble_periodic_adv_sync_established(uint8_t status, uint16_t sync_handle,
  *
  * Function        btm_ble_periodic_adv_report
  *
- * Description     This callback is received when controller estalishes sync
+ * Description     This callback is received when controller establishes sync
  *                 to a PA requested from host
  *
  ******************************************************************************/
@@ -1098,365 +924,6 @@ void btm_ble_periodic_adv_sync_lost(uint16_t sync_handle) {
   ps->remote_bda = RawAddress::kEmpty;
 }
 
-/*******************************************************************************
- *
- * Function         btm_set_conn_mode_adv_init_addr
- *
- * Description      set initiator address type and local address type based on
- *                  adv mode.
- *
- *
- ******************************************************************************/
-static uint8_t btm_set_conn_mode_adv_init_addr(RawAddress& p_peer_addr_ptr,
-                                               tBLE_ADDR_TYPE* p_peer_addr_type,
-                                               tBLE_ADDR_TYPE* p_own_addr_type) {
-  uint8_t evt_type;
-  tBTM_SEC_DEV_REC* p_dev_rec;
-
-  if (btm_cb.ble_ctr_cb.inq_var.connectable_mode == BTM_BLE_NON_CONNECTABLE) {
-    if (btm_cb.ble_ctr_cb.inq_var.scan_rsp) {
-      evt_type = BTM_BLE_DISCOVER_EVT;
-    } else {
-      evt_type = BTM_BLE_NON_CONNECT_EVT;
-    }
-  } else {
-    evt_type = BTM_BLE_CONNECT_EVT;
-  }
-
-  if (evt_type == BTM_BLE_CONNECT_EVT) {
-    log::assert_that(p_peer_addr_type != nullptr, "assert failed: p_peer_addr_type != nullptr");
-    const tBLE_BD_ADDR ble_bd_addr = {
-            .type = *p_peer_addr_type,
-            .bda = p_peer_addr_ptr,
-    };
-    log::debug("Received BLE connect event {}", ble_bd_addr);
-
-    evt_type = btm_cb.ble_ctr_cb.inq_var.directed_conn;
-
-    if (static_cast<std::underlying_type_t<tBTM_BLE_EVT>>(
-                btm_cb.ble_ctr_cb.inq_var.directed_conn) == BTM_BLE_CONNECT_DIR_EVT ||
-        static_cast<std::underlying_type_t<tBTM_BLE_EVT>>(
-                btm_cb.ble_ctr_cb.inq_var.directed_conn) == BTM_BLE_CONNECT_LO_DUTY_DIR_EVT) {
-      /* for privacy 1.2, convert peer address as static, own address set as ID
-       * addr */
-      if (btm_cb.ble_ctr_cb.privacy_mode == BTM_PRIVACY_1_2 ||
-          btm_cb.ble_ctr_cb.privacy_mode == BTM_PRIVACY_MIXED) {
-        /* only do so for bonded device */
-        if ((p_dev_rec = btm_find_or_alloc_dev(btm_cb.ble_ctr_cb.inq_var.direct_bda.bda)) != NULL &&
-            p_dev_rec->ble.in_controller_list & BTM_RESOLVING_LIST_BIT) {
-          p_peer_addr_ptr = p_dev_rec->ble.identity_address_with_type.bda;
-          *p_peer_addr_type = p_dev_rec->ble.identity_address_with_type.type;
-          *p_own_addr_type = BLE_ADDR_RANDOM_ID;
-          return evt_type;
-        }
-        /* otherwise fall though as normal directed adv */
-      }
-      /* direct adv mode does not have privacy, if privacy is not enabled  */
-      *p_peer_addr_type = btm_cb.ble_ctr_cb.inq_var.direct_bda.type;
-      p_peer_addr_ptr = btm_cb.ble_ctr_cb.inq_var.direct_bda.bda;
-      return evt_type;
-    }
-  }
-
-  /* undirect adv mode or non-connectable mode*/
-  /* when privacy 1.2 privacy only mode is used, or mixed mode */
-  if ((btm_cb.ble_ctr_cb.privacy_mode == BTM_PRIVACY_1_2 &&
-       btm_cb.ble_ctr_cb.inq_var.afp != AP_SCAN_CONN_ALL) ||
-      btm_cb.ble_ctr_cb.privacy_mode == BTM_PRIVACY_MIXED) {
-    list_node_t* n = list_foreach(btm_sec_cb.sec_dev_rec, is_resolving_list_bit_set, NULL);
-    if (n) {
-      /* if enhanced privacy is required, set Identity address and matching IRK
-       * peer */
-      tBTM_SEC_DEV_REC* p_dev_rec = static_cast<tBTM_SEC_DEV_REC*>(list_node(n));
-      p_peer_addr_ptr = p_dev_rec->ble.identity_address_with_type.bda;
-      *p_peer_addr_type = p_dev_rec->ble.identity_address_with_type.type;
-
-      *p_own_addr_type = BLE_ADDR_RANDOM_ID;
-    } else {
-      /* resolving list is empty, not enabled */
-      *p_own_addr_type = BLE_ADDR_RANDOM;
-    }
-  }
-  /* privacy 1.1, or privacy 1.2, general discoverable/connectable mode, disable
-     privacy in */
-  /* controller fall back to host based privacy */
-  else if (btm_cb.ble_ctr_cb.privacy_mode != BTM_PRIVACY_NONE) {
-    *p_own_addr_type = BLE_ADDR_RANDOM;
-  }
-
-  /* if no privacy,do not set any peer address,*/
-  /* local address type go by global privacy setting */
-  return evt_type;
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_select_adv_interval
- *
- * Description      select adv interval based on device mode
- *
- * Returns          void
- *
- ******************************************************************************/
-static void btm_ble_select_adv_interval(uint8_t evt_type, uint16_t* p_adv_int_min,
-                                        uint16_t* p_adv_int_max) {
-  switch (evt_type) {
-    case BTM_BLE_CONNECT_EVT:
-    case BTM_BLE_CONNECT_LO_DUTY_DIR_EVT:
-      *p_adv_int_min = *p_adv_int_max = BTM_BLE_GAP_ADV_FAST_INT_1;
-      break;
-
-    case BTM_BLE_NON_CONNECT_EVT:
-    case BTM_BLE_DISCOVER_EVT:
-      *p_adv_int_min = *p_adv_int_max = BTM_BLE_GAP_ADV_FAST_INT_2;
-      break;
-
-      /* connectable directed event */
-    case BTM_BLE_CONNECT_DIR_EVT:
-      *p_adv_int_min = BTM_BLE_GAP_ADV_DIR_MIN_INT;
-      *p_adv_int_max = BTM_BLE_GAP_ADV_DIR_MAX_INT;
-      break;
-
-    default:
-      *p_adv_int_min = *p_adv_int_max = BTM_BLE_GAP_ADV_SLOW_INT;
-      break;
-  }
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_update_dmt_flag_bits
- *
- * Description      Obtain updated adv flag value based on connect and
- *                  discoverability mode. Also, setup DMT support value in the
- *                  flag based on whether the controller supports both LE and
- *                  BR/EDR.
- *
- * Parameters:      flag_value (Input / Output) - flag value
- *                  connect_mode (Input) - Connect mode value
- *                  disc_mode (Input) - discoverability mode
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_ble_update_dmt_flag_bits(uint8_t* adv_flag_value, const uint16_t connect_mode,
-                                  const uint16_t disc_mode) {
-  /* BR/EDR non-discoverable , non-connectable */
-  if ((disc_mode & BTM_DISCOVERABLE_MASK) == 0 && (connect_mode & BTM_CONNECTABLE_MASK) == 0) {
-    *adv_flag_value |= BTM_BLE_BREDR_NOT_SPT;
-  } else {
-    *adv_flag_value &= ~BTM_BLE_BREDR_NOT_SPT;
-  }
-
-  /* if local controller support, mark both controller and host support in flag
-   */
-  if (bluetooth::shim::GetController()->SupportsSimultaneousLeBrEdr()) {
-    *adv_flag_value |= (BTM_BLE_DMT_CONTROLLER_SPT | BTM_BLE_DMT_HOST_SPT);
-  } else {
-    *adv_flag_value &= ~(BTM_BLE_DMT_CONTROLLER_SPT | BTM_BLE_DMT_HOST_SPT);
-  }
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_set_adv_flag
- *
- * Description      Set adv flag in adv data.
- *
- * Parameters:      connect_mode (Input)- Connect mode value
- *                  disc_mode (Input) - discoverability mode
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_ble_set_adv_flag(uint16_t connect_mode, uint16_t disc_mode) {
-  uint8_t flag = 0, old_flag = 0;
-  tBTM_BLE_LOCAL_ADV_DATA* p_adv_data = &btm_cb.ble_ctr_cb.inq_var.adv_data;
-
-  if (p_adv_data->p_flags != NULL) {
-    flag = old_flag = *(p_adv_data->p_flags);
-  }
-
-  btm_ble_update_dmt_flag_bits(&flag, connect_mode, disc_mode);
-
-  log::info("disc_mode {:04x}", disc_mode);
-  /* update discoverable flag */
-  if (disc_mode & BTM_BLE_LIMITED_DISCOVERABLE) {
-    flag &= ~BTM_BLE_GEN_DISC_FLAG;
-    flag |= BTM_BLE_LIMIT_DISC_FLAG;
-  } else if (disc_mode & BTM_BLE_GENERAL_DISCOVERABLE) {
-    flag |= BTM_BLE_GEN_DISC_FLAG;
-    flag &= ~BTM_BLE_LIMIT_DISC_FLAG;
-  } else /* remove all discoverable flags */
-  {
-    flag &= ~(BTM_BLE_LIMIT_DISC_FLAG | BTM_BLE_GEN_DISC_FLAG);
-  }
-
-  if (flag != old_flag) {
-    btm_ble_update_adv_flag(flag);
-  }
-}
-/*******************************************************************************
- *
- * Function         btm_ble_set_discoverability
- *
- * Description      This function is called to set BLE discoverable mode.
- *
- * Parameters:      combined_mode: discoverability mode.
- *
- * Returns          tBTM_STATUS::BTM_SUCCESS is status set successfully; otherwise failure.
- *
- ******************************************************************************/
-tBTM_STATUS btm_ble_set_discoverability(uint16_t combined_mode) {
-  tBTM_LE_RANDOM_CB* p_addr_cb = &btm_cb.ble_ctr_cb.addr_mgnt_cb;
-  uint16_t mode = (combined_mode & BTM_BLE_DISCOVERABLE_MASK);
-  uint8_t new_mode = BTM_BLE_ADV_ENABLE;
-  uint8_t evt_type;
-  tBTM_STATUS status = tBTM_STATUS::BTM_SUCCESS;
-  RawAddress address = RawAddress::kEmpty;
-  tBLE_ADDR_TYPE init_addr_type = BLE_ADDR_PUBLIC, own_addr_type = p_addr_cb->own_addr_type;
-  uint16_t adv_int_min, adv_int_max;
-
-  log::verbose("mode=0x{:0x} combined_mode=0x{:x}", mode, combined_mode);
-
-  /*** Check mode parameter ***/
-  if (mode > BTM_BLE_MAX_DISCOVERABLE) {
-    return tBTM_STATUS::BTM_ILLEGAL_VALUE;
-  }
-
-  btm_cb.ble_ctr_cb.inq_var.discoverable_mode = mode;
-
-  evt_type = btm_set_conn_mode_adv_init_addr(address, &init_addr_type, &own_addr_type);
-
-  if (btm_cb.ble_ctr_cb.inq_var.connectable_mode == BTM_BLE_NON_CONNECTABLE &&
-      mode == BTM_BLE_NON_DISCOVERABLE) {
-    new_mode = BTM_BLE_ADV_DISABLE;
-  }
-
-  btm_ble_select_adv_interval(evt_type, &adv_int_min, &adv_int_max);
-
-  alarm_cancel(btm_cb.ble_ctr_cb.inq_var.fast_adv_timer);
-
-  /* update adv params if start advertising */
-  log::verbose("evt_type=0x{:x} p-cb->evt_type=0x{:x}", evt_type,
-               btm_cb.ble_ctr_cb.inq_var.evt_type);
-
-  if (new_mode == BTM_BLE_ADV_ENABLE) {
-    btm_ble_set_adv_flag(btm_cb.btm_inq_vars.connectable_mode, combined_mode);
-
-    if (evt_type != btm_cb.ble_ctr_cb.inq_var.evt_type ||
-        btm_cb.ble_ctr_cb.inq_var.adv_addr_type != own_addr_type ||
-        !btm_cb.ble_ctr_cb.inq_var.fast_adv_on) {
-      btm_ble_stop_adv();
-
-      /* update adv params */
-      btsnd_hcic_ble_write_adv_params(
-              adv_int_min, adv_int_max, evt_type, own_addr_type, init_addr_type, address,
-              btm_cb.ble_ctr_cb.inq_var.adv_chnl_map, btm_cb.ble_ctr_cb.inq_var.afp);
-      btm_cb.ble_ctr_cb.inq_var.evt_type = evt_type;
-      btm_cb.ble_ctr_cb.inq_var.adv_addr_type = own_addr_type;
-    }
-  }
-
-  if (status == tBTM_STATUS::BTM_SUCCESS && btm_cb.ble_ctr_cb.inq_var.adv_mode != new_mode) {
-    if (new_mode == BTM_BLE_ADV_ENABLE) {
-      status = btm_ble_start_adv();
-    } else {
-      status = btm_ble_stop_adv();
-    }
-  }
-
-  if (btm_cb.ble_ctr_cb.inq_var.adv_mode == BTM_BLE_ADV_ENABLE) {
-    btm_cb.ble_ctr_cb.inq_var.fast_adv_on = true;
-    /* start initial GAP mode adv timer */
-    alarm_set_on_mloop(btm_cb.ble_ctr_cb.inq_var.fast_adv_timer, BTM_BLE_GAP_FAST_ADV_TIMEOUT_MS,
-                       btm_ble_fast_adv_timer_timeout, NULL);
-  }
-
-  /* set up stop advertising timer */
-  if (status == tBTM_STATUS::BTM_SUCCESS && mode == BTM_BLE_LIMITED_DISCOVERABLE) {
-    log::verbose("start timer for limited disc mode duration={} ms", BTM_BLE_GAP_LIM_TIMEOUT_MS);
-    /* start Tgap(lim_timeout) */
-    alarm_set_on_mloop(btm_cb.ble_ctr_cb.inq_var.inquiry_timer, BTM_BLE_GAP_LIM_TIMEOUT_MS,
-                       btm_ble_inquiry_timer_gap_limited_discovery_timeout, NULL);
-  }
-  return status;
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_set_connectability
- *
- * Description      This function is called to set BLE connectability mode.
- *
- * Parameters:      combined_mode: connectability mode.
- *
- * Returns          tBTM_STATUS::BTM_SUCCESS is status set successfully; otherwise failure.
- *
- ******************************************************************************/
-tBTM_STATUS btm_ble_set_connectability(uint16_t combined_mode) {
-  tBTM_LE_RANDOM_CB* p_addr_cb = &btm_cb.ble_ctr_cb.addr_mgnt_cb;
-  uint16_t mode = (combined_mode & BTM_BLE_CONNECTABLE_MASK);
-  uint8_t new_mode = BTM_BLE_ADV_ENABLE;
-  uint8_t evt_type;
-  tBTM_STATUS status = tBTM_STATUS::BTM_SUCCESS;
-  RawAddress address = RawAddress::kEmpty;
-  tBLE_ADDR_TYPE peer_addr_type = BLE_ADDR_PUBLIC, own_addr_type = p_addr_cb->own_addr_type;
-  uint16_t adv_int_min, adv_int_max;
-
-  log::verbose("mode=0x{:0x} combined_mode=0x{:x}", mode, combined_mode);
-
-  /*** Check mode parameter ***/
-  if (mode > BTM_BLE_MAX_CONNECTABLE) {
-    return tBTM_STATUS::BTM_ILLEGAL_VALUE;
-  }
-
-  btm_cb.ble_ctr_cb.inq_var.connectable_mode = mode;
-
-  evt_type = btm_set_conn_mode_adv_init_addr(address, &peer_addr_type, &own_addr_type);
-
-  if (mode == BTM_BLE_NON_CONNECTABLE &&
-      btm_cb.ble_ctr_cb.inq_var.discoverable_mode == BTM_BLE_NON_DISCOVERABLE) {
-    new_mode = BTM_BLE_ADV_DISABLE;
-  }
-
-  btm_ble_select_adv_interval(evt_type, &adv_int_min, &adv_int_max);
-
-  alarm_cancel(btm_cb.ble_ctr_cb.inq_var.fast_adv_timer);
-  /* update adv params if needed */
-  if (new_mode == BTM_BLE_ADV_ENABLE) {
-    btm_ble_set_adv_flag(combined_mode, btm_cb.btm_inq_vars.discoverable_mode);
-    if (btm_cb.ble_ctr_cb.inq_var.evt_type != evt_type ||
-        btm_cb.ble_ctr_cb.inq_var.adv_addr_type != p_addr_cb->own_addr_type ||
-        !btm_cb.ble_ctr_cb.inq_var.fast_adv_on) {
-      btm_ble_stop_adv();
-
-      btsnd_hcic_ble_write_adv_params(
-              adv_int_min, adv_int_max, evt_type, own_addr_type, peer_addr_type, address,
-              btm_cb.ble_ctr_cb.inq_var.adv_chnl_map, btm_cb.ble_ctr_cb.inq_var.afp);
-      btm_cb.ble_ctr_cb.inq_var.evt_type = evt_type;
-      btm_cb.ble_ctr_cb.inq_var.adv_addr_type = own_addr_type;
-    }
-  }
-
-  /* update advertising mode */
-  if (status == tBTM_STATUS::BTM_SUCCESS && new_mode != btm_cb.ble_ctr_cb.inq_var.adv_mode) {
-    if (new_mode == BTM_BLE_ADV_ENABLE) {
-      status = btm_ble_start_adv();
-    } else {
-      status = btm_ble_stop_adv();
-    }
-  }
-
-  if (btm_cb.ble_ctr_cb.inq_var.adv_mode == BTM_BLE_ADV_ENABLE) {
-    btm_cb.ble_ctr_cb.inq_var.fast_adv_on = true;
-    /* start initial GAP mode adv timer */
-    alarm_set_on_mloop(btm_cb.ble_ctr_cb.inq_var.fast_adv_timer, BTM_BLE_GAP_FAST_ADV_TIMEOUT_MS,
-                       btm_ble_fast_adv_timer_timeout, NULL);
-  }
-  return status;
-}
-
 static void btm_send_hci_scan_enable(uint8_t enable, uint8_t filter_duplicates) {
   if (bluetooth::shim::GetController()->SupportsBleExtendedAdvertising()) {
     btsnd_hcic_ble_set_extended_scan_enable(enable, filter_duplicates, 0x0000, 0x0000);
@@ -1465,46 +932,84 @@ static void btm_send_hci_scan_enable(uint8_t enable, uint8_t filter_duplicates) 
   }
 }
 
-void btm_send_hci_set_scan_params(uint8_t scan_type, uint16_t scan_int, uint16_t scan_win,
+void btm_send_hci_set_scan_params(uint8_t scan_type, uint16_t scan_int_1m, uint16_t scan_win_1m,
+                                  uint16_t scan_int_coded, uint16_t scan_win_coded,
                                   uint8_t scan_phy, tBLE_ADDR_TYPE addr_type_own,
                                   uint8_t scan_filter_policy) {
   if (bluetooth::shim::GetController()->SupportsBleExtendedAdvertising()) {
-    if (com::android::bluetooth::flags::phy_to_native()) {
-      int phy_cnt = std::bitset<std::numeric_limits<uint8_t>::digits>(scan_phy).count();
-
-      scanning_phy_cfg phy_cfgs[phy_cnt];
-
-      for (int i = 0; i < phy_cnt; i++) {
-        phy_cfgs[i].scan_type = scan_type;
-        phy_cfgs[i].scan_int = scan_int;
-        phy_cfgs[i].scan_win = scan_win;
-      }
-
-      btsnd_hcic_ble_set_extended_scan_params(addr_type_own, scan_filter_policy, scan_phy,
-                                              phy_cfgs);
-    } else {
+    std::vector<scanning_phy_cfg> phy_cfgs;
+    if ((scan_phy & BTM_BLE_1M_PHY_MASK) != 0) {
       scanning_phy_cfg phy_cfg;
       phy_cfg.scan_type = scan_type;
-      phy_cfg.scan_int = scan_int;
-      phy_cfg.scan_win = scan_win;
-
-      btsnd_hcic_ble_set_extended_scan_params(addr_type_own, scan_filter_policy, 1, &phy_cfg);
+      phy_cfg.scan_int = scan_int_1m;
+      phy_cfg.scan_win = scan_win_1m;
+      phy_cfgs.push_back(phy_cfg);
     }
+    if ((scan_phy & BTM_BLE_CODED_PHY_MASK) != 0) {
+      scanning_phy_cfg phy_cfg;
+      phy_cfg.scan_type = scan_type;
+      phy_cfg.scan_int = scan_int_coded;
+      phy_cfg.scan_win = scan_win_coded;
+      phy_cfgs.push_back(phy_cfg);
+    }
+
+    btsnd_hcic_ble_set_extended_scan_params(addr_type_own, scan_filter_policy, scan_phy,
+                                            phy_cfgs.data());
   } else {
-    btsnd_hcic_ble_set_scan_params(scan_type, scan_int, scan_win, addr_type_own,
+    btsnd_hcic_ble_set_scan_params(scan_type, scan_int_1m, scan_win_1m, addr_type_own,
                                    scan_filter_policy);
+  }
+}
+
+/* MSFT advertisement enable callback */
+static void msft_adv_mon_enable_cb(bool /* enable */, uint8_t status) {
+  if (status == MSFT_FILTER_ENABLE_SUCCESS) {
+    return;
+  }
+
+  if (status == MSFT_FILTER_ENABLE_CMD_DISALLOWED) {
+    log::warn("Toggling MSFT advertisement monitor failed because it's already enabled/disabled");
+  } else {
+    log::error("Toggling MSFT advertisement monitor failed with status: {}", status);
+  }
+}
+
+/* Update MSFT-based scan to align with active scan requirements */
+static void btm_ble_update_msft_scan(tBTM_BLE_SCAN_COND_OP action) {
+  if (!com_android_bluetooth_flags_le_scan_msft_support() ||
+      !osi_property_get_bool("bluetooth.core.le.use_msft_hci_ext", false) ||
+      !scanner->IsMsftSupported()) {
+    return;
+  }
+
+  switch (action) {
+    case BTM_BLE_SCAN_COND_ADD:
+      log::debug("Disabling MSFT advertisement monitor");
+      scanner->MsftAdvMonitorEnable(false, base::Bind(msft_adv_mon_enable_cb));
+      break;
+
+    case BTM_BLE_SCAN_COND_DELETE:
+      log::debug("Enabling MSFT advertisement monitor");
+      scanner->MsftAdvMonitorEnable(true, base::Bind(msft_adv_mon_enable_cb));
+      break;
+
+    default:
+      break;
   }
 }
 
 /* Scan filter param config event */
 static void btm_ble_scan_filt_param_cfg_evt(uint8_t /* avbl_space */,
-                                            tBTM_BLE_SCAN_COND_OP /* action_type */,
+                                            tBTM_BLE_SCAN_COND_OP action_type,
                                             tBTM_STATUS btm_status) {
-  if (btm_status != tBTM_STATUS::BTM_SUCCESS) {
-    log::error("{}", btm_status_text(btm_status));
-  } else {
+  if (btm_status == tBTM_STATUS::BTM_SUCCESS) {
     log::verbose("");
+    return;
   }
+  log::warn("{}", btm_status_text(btm_status));
+
+  // If APCF-based scan filtering is not supported, try MSFT-based filtering
+  btm_ble_update_msft_scan(action_type);
 }
 
 /*******************************************************************************
@@ -1515,9 +1020,8 @@ static void btm_ble_scan_filt_param_cfg_evt(uint8_t /* avbl_space */,
  *                  If the duration is zero, the periodic inquiry mode is
  *                  cancelled.
  *
- * Parameters:      duration - Duration of inquiry in seconds. With flag
- *                             le_inquiry_duration duration is a multiplier for
- *                             1.28 seconds.
+ * Parameters:      duration - Duration of inquiry as a multiplier for 1.28
+ *                             seconds.
  *
  * Returns          tBTM_STATUS::BTM_CMD_STARTED if successfully started
  *                  tBTM_STATUS::BTM_BUSY - if an inquiry is already active
@@ -1556,19 +1060,19 @@ tBTM_STATUS btm_ble_start_inquiry(uint8_t duration) {
 
   if (!btm_cb.ble_ctr_cb.is_ble_scan_active()) {
     cache.ClearAll();
-    btm_send_hci_set_scan_params(BTM_BLE_SCAN_MODE_ACTI, scan_interval, scan_window, scan_phy,
+    btm_send_hci_set_scan_params(BTM_BLE_SCAN_MODE_ACTI, scan_interval, scan_window, 0, 0, scan_phy,
                                  btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type, SP_ADV_ALL);
     btm_cb.ble_ctr_cb.inq_var.scan_type = BTM_BLE_SCAN_MODE_ACTI;
     btm_ble_start_scan();
-  } else if ((btm_cb.ble_ctr_cb.inq_var.scan_interval != scan_interval) ||
-             (btm_cb.ble_ctr_cb.inq_var.scan_window != scan_window)) {
+  } else if (!btm_cb.ble_ctr_cb.inq_var.is_1m_phy_configured() ||
+             (btm_cb.ble_ctr_cb.inq_var.scan_interval_1m != scan_interval) ||
+             (btm_cb.ble_ctr_cb.inq_var.scan_window_1m != scan_window)) {
     log::verbose("restart LE scan with low latency scan params");
-    if (!com::android::bluetooth::flags::le_inquiry_duration()) {
-      btm_cb.ble_ctr_cb.inq_var.scan_interval = scan_interval;
-      btm_cb.ble_ctr_cb.inq_var.scan_window = scan_window;
-    }
     btm_send_hci_scan_enable(BTM_BLE_SCAN_DISABLE, BTM_BLE_DUPLICATE_ENABLE);
-    btm_send_hci_set_scan_params(BTM_BLE_SCAN_MODE_ACTI, scan_interval, scan_window, scan_phy,
+    btm_send_hci_set_scan_params(BTM_BLE_SCAN_MODE_ACTI, scan_interval, scan_window,
+                                 btm_cb.ble_ctr_cb.inq_var.scan_interval_coded,
+                                 btm_cb.ble_ctr_cb.inq_var.scan_window_coded,
+                                 btm_cb.ble_ctr_cb.inq_var.scan_phy | scan_phy,
                                  btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type, SP_ADV_ALL);
     btm_send_hci_scan_enable(BTM_BLE_SCAN_ENABLE, BTM_BLE_DUPLICATE_DISABLE);
   }
@@ -1580,8 +1084,7 @@ tBTM_STATUS btm_ble_start_inquiry(uint8_t duration) {
 
   if (duration != 0) {
     /* start inquiry timer */
-    uint64_t duration_ms =
-            duration * (com::android::bluetooth::flags::le_inquiry_duration() ? 1280 : 1000);
+    uint64_t duration_ms = duration * 1280;
     alarm_set_on_mloop(btm_cb.ble_ctr_cb.inq_var.inquiry_timer, duration_ms,
                        btm_ble_inquiry_timer_timeout, NULL);
   }
@@ -1604,8 +1107,8 @@ tBTM_STATUS btm_ble_start_inquiry(uint8_t duration) {
  * Returns          void
  *
  ******************************************************************************/
-void btm_ble_read_remote_name_cmpl(bool status, const RawAddress& bda, uint16_t length,
-                                   char* p_name) {
+static void btm_ble_read_remote_name_cmpl(bool status, const RawAddress& bda, uint16_t length,
+                                          char* p_name) {
   tHCI_STATUS hci_status = HCI_SUCCESS;
   BD_NAME bd_name;
   bd_name_from_char_pointer(bd_name, p_name);
@@ -1614,7 +1117,7 @@ void btm_ble_read_remote_name_cmpl(bool status, const RawAddress& bda, uint16_t 
     hci_status = HCI_ERR_HOST_TIMEOUT;
   }
 
-  btm_process_remote_name(&bda, bd_name, length + 1, hci_status);
+  get_stack_rnr_interface().btm_process_remote_name(&bda, bd_name, length + 1, hci_status);
   btm_sec_rmt_name_request_complete(&bda, (const uint8_t*)p_name, hci_status);
 }
 
@@ -1637,8 +1140,13 @@ tBTM_STATUS btm_ble_read_remote_name(const RawAddress& remote_bda, tBTM_NAME_CMP
 
   tINQ_DB_ENT* p_i = btm_inq_db_find(remote_bda);
   if (p_i && !ble_evt_type_is_connectable(p_i->inq_info.results.ble_evt_type)) {
-    log::verbose("name request to non-connectable device failed.");
-    return tBTM_STATUS::BTM_ERR_PROCESSING;
+    if (com_android_bluetooth_flags_ble_rnr_when_connected() &&
+        BTM_IsAclConnectionUp(remote_bda, BT_TRANSPORT_LE)) {
+      log::verbose("name request to non-connectable device, but already connected");
+    } else {
+      log::verbose("name request to non-connectable device failed.");
+      return tBTM_STATUS::BTM_ERR_PROCESSING;
+    }
   }
 
   /* read remote device name using GATT procedure */
@@ -1660,6 +1168,61 @@ tBTM_STATUS btm_ble_read_remote_name(const RawAddress& remote_bda, tBTM_NAME_CMP
   alarm_set_on_mloop(btm_cb.rnr.remote_name_timer, BTM_EXT_BLE_RMT_NAME_TIMEOUT_MS,
                      btm_inq_remote_name_timer_timeout, NULL);
 
+  return tBTM_STATUS::BTM_CMD_STARTED;
+}
+
+/*******************************************************************************
+ *
+ * Function         btm_ble_read_remote_appearance_cmpl
+ *
+ * Description      This function is called when peer's appearance value is received.
+ *
+ * Returns          void
+ *
+ ******************************************************************************/
+static void btm_ble_read_remote_appearance_cmpl(bool status, const RawAddress& bda, uint16_t length,
+                                                char* data) {
+  if (!status) {
+    log::error("Failed to read appearance of {}", bda);
+    return;
+  }
+  if (length != 2 || data == nullptr) {
+    log::error("Invalid appearance value size {} for {}", length, bda);
+    return;
+  }
+
+  uint16_t appearance = data[0] + (data[1] << 8);
+  DEV_CLASS cod = btm_ble_appearance_to_cod(appearance);
+  log::info("Appearance 0x{:04x}, Class of Device {} found for {}", appearance, dev_class_text(cod),
+            bda);
+
+  tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bda);
+  if (p_dev_rec != nullptr) {
+    p_dev_rec->dev_class = cod;
+  }
+}
+
+/*******************************************************************************
+ *
+ * Function         btm_ble_read_remote_cod
+ *
+ * Description      Finds Class of Device by reading GATT appearance characteristic
+ *
+ * Parameters:      Device address
+ *
+ * Returns          void
+ *
+ ******************************************************************************/
+tBTM_STATUS btm_ble_read_remote_cod(const RawAddress& remote_bda) {
+  if (!bluetooth::shim::GetController()->SupportsBle()) {
+    return tBTM_STATUS::BTM_ERR_PROCESSING;
+  }
+
+  if (!GAP_BleReadPeerAppearance(remote_bda, btm_ble_read_remote_appearance_cmpl)) {
+    return tBTM_STATUS::BTM_BUSY;
+  }
+
+  log::verbose("Reading appearance characteristic {}", remote_bda);
   return tBTM_STATUS::BTM_CMD_STARTED;
 }
 
@@ -1687,49 +1250,6 @@ bool btm_ble_cancel_remote_name(const RawAddress& remote_bda) {
   return status;
 }
 
-/*******************************************************************************
- *
- * Function         btm_ble_update_adv_flag
- *
- * Description      This function update the limited discoverable flag in the
- *                  adv data.
- *
- * Parameters:       None.
- *
- * Returns          void
- *
- ******************************************************************************/
-static void btm_ble_update_adv_flag(uint8_t flag) {
-  tBTM_BLE_LOCAL_ADV_DATA* p_adv_data = &btm_cb.ble_ctr_cb.inq_var.adv_data;
-  uint8_t* p;
-
-  log::verbose("btm_ble_update_adv_flag new=0x{:x}", flag);
-
-  if (p_adv_data->p_flags != NULL) {
-    log::verbose("btm_ble_update_adv_flag old=0x{:x}", *p_adv_data->p_flags);
-    *p_adv_data->p_flags = flag;
-  } else /* no FLAGS in ADV data*/
-  {
-    p = (p_adv_data->p_pad == NULL) ? p_adv_data->ad_data : p_adv_data->p_pad;
-    /* need 3 bytes space to stuff in the flags, if not */
-    /* erase all written data, just for flags */
-    if ((BTM_BLE_AD_DATA_LEN - (p - p_adv_data->ad_data)) < 3) {
-      p = p_adv_data->p_pad = p_adv_data->ad_data;
-      memset(p_adv_data->ad_data, 0, BTM_BLE_AD_DATA_LEN);
-    }
-
-    *p++ = 2;
-    *p++ = BTM_BLE_AD_TYPE_FLAG;
-    p_adv_data->p_flags = p;
-    *p++ = flag;
-    p_adv_data->p_pad = p;
-  }
-
-  btsnd_hcic_ble_set_adv_data((uint8_t)(p_adv_data->p_pad - p_adv_data->ad_data),
-                              p_adv_data->ad_data);
-  p_adv_data->data_mask |= BTM_BLE_AD_BIT_FLAGS;
-}
-
 /**
  * Check ADV flag to make sure device is discoverable and match the search
  * condition
@@ -1738,7 +1258,7 @@ static uint8_t btm_ble_is_discoverable(const RawAddress& /* bda */,
                                        std::vector<uint8_t> const& adv_data) {
   uint8_t scan_state = BTM_BLE_NOT_SCANNING;
 
-  /* for observer, always "discoverable */
+  /* Set observe bit to 1 when observe is active */
   if (btm_cb.ble_ctr_cb.is_ble_observe_active()) {
     scan_state |= BTM_BLE_OBS_RESULT;
   }
@@ -1751,6 +1271,8 @@ static uint8_t btm_ble_is_discoverable(const RawAddress& /* bda */,
     if (p_flag != NULL && data_len != 0) {
       flag = *p_flag;
 
+      /* Set inquiry bit to 1 when inquiry is active, and GENERAL DISCOVERABLE or LIMITED
+       * DISCOVERABLE is true */
       if ((btm_cb.btm_inq_vars.inq_active & BTM_BLE_GENERAL_INQUIRY) &&
           (flag & (BTM_BLE_LIMIT_DISC_FLAG | BTM_BLE_GEN_DISC_FLAG)) != 0) {
         scan_state |= BTM_BLE_INQ_RESULT;
@@ -1760,139 +1282,18 @@ static uint8_t btm_ble_is_discoverable(const RawAddress& /* bda */,
   return scan_state;
 }
 
+/**
+ * Converts BLE appearance value to Class of Device
+ * Note: To add mapping for a new BLE appearance value for a category, add the
+ *  mapping under the appropriate APPEARANCE_TO_COD_XXXX macro.
+ */
 static DEV_CLASS btm_ble_appearance_to_cod(uint16_t appearance) {
-  DEV_CLASS dev_class = kDevClassEmpty;
-
   switch (appearance) {
-    case BTM_BLE_APPEARANCE_GENERIC_PHONE:
-      dev_class[1] = BTM_COD_MAJOR_PHONE;
-      dev_class[2] = BTM_COD_MINOR_UNCLASSIFIED;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_COMPUTER:
-      dev_class[1] = BTM_COD_MAJOR_COMPUTER;
-      dev_class[2] = BTM_COD_MINOR_UNCLASSIFIED;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_REMOTE:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_REMOTE_CONTROL;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_THERMOMETER:
-    case BTM_BLE_APPEARANCE_THERMOMETER_EAR:
-      dev_class[1] = BTM_COD_MAJOR_HEALTH;
-      dev_class[2] = BTM_COD_MINOR_THERMOMETER;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_HEART_RATE:
-    case BTM_BLE_APPEARANCE_HEART_RATE_BELT:
-      dev_class[1] = BTM_COD_MAJOR_HEALTH;
-      dev_class[2] = BTM_COD_MINOR_HEART_PULSE_MONITOR;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_BLOOD_PRESSURE:
-    case BTM_BLE_APPEARANCE_BLOOD_PRESSURE_ARM:
-    case BTM_BLE_APPEARANCE_BLOOD_PRESSURE_WRIST:
-      dev_class[1] = BTM_COD_MAJOR_HEALTH;
-      dev_class[2] = BTM_COD_MINOR_BLOOD_MONITOR;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_PULSE_OXIMETER:
-    case BTM_BLE_APPEARANCE_PULSE_OXIMETER_FINGERTIP:
-    case BTM_BLE_APPEARANCE_PULSE_OXIMETER_WRIST:
-      dev_class[1] = BTM_COD_MAJOR_HEALTH;
-      dev_class[2] = BTM_COD_MINOR_PULSE_OXIMETER;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_GLUCOSE:
-      dev_class[1] = BTM_COD_MAJOR_HEALTH;
-      dev_class[2] = BTM_COD_MINOR_GLUCOSE_METER;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_WEIGHT:
-      dev_class[1] = BTM_COD_MAJOR_HEALTH;
-      dev_class[2] = BTM_COD_MINOR_WEIGHING_SCALE;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_WALKING:
-    case BTM_BLE_APPEARANCE_WALKING_IN_SHOE:
-    case BTM_BLE_APPEARANCE_WALKING_ON_SHOE:
-    case BTM_BLE_APPEARANCE_WALKING_ON_HIP:
-      dev_class[1] = BTM_COD_MAJOR_HEALTH;
-      dev_class[2] = BTM_COD_MINOR_STEP_COUNTER;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_WATCH:
-    case BTM_BLE_APPEARANCE_SPORTS_WATCH:
-      dev_class[1] = BTM_COD_MAJOR_WEARABLE;
-      dev_class[2] = BTM_COD_MINOR_WRIST_WATCH;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_EYEGLASSES:
-      dev_class[1] = BTM_COD_MAJOR_WEARABLE;
-      dev_class[2] = BTM_COD_MINOR_GLASSES;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_DISPLAY:
-      dev_class[1] = BTM_COD_MAJOR_IMAGING;
-      dev_class[2] = BTM_COD_MINOR_DISPLAY;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_MEDIA_PLAYER:
-      dev_class[1] = BTM_COD_MAJOR_AUDIO;
-      dev_class[2] = BTM_COD_MINOR_UNCLASSIFIED;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_WEARABLE_AUDIO_DEVICE:
-    case BTM_BLE_APPEARANCE_WEARABLE_AUDIO_DEVICE_EARBUD:
-    case BTM_BLE_APPEARANCE_WEARABLE_AUDIO_DEVICE_HEADSET:
-    case BTM_BLE_APPEARANCE_WEARABLE_AUDIO_DEVICE_HEADPHONES:
-    case BTM_BLE_APPEARANCE_WEARABLE_AUDIO_DEVICE_NECK_BAND:
-      dev_class[0] = (BTM_COD_SERVICE_AUDIO | BTM_COD_SERVICE_RENDERING) >> 8;
-      dev_class[1] = (BTM_COD_MAJOR_AUDIO | BTM_COD_SERVICE_LE_AUDIO);
-      dev_class[2] = BTM_COD_MINOR_WEARABLE_HEADSET;
-      break;
-    case BTM_BLE_APPEARANCE_GENERIC_BARCODE_SCANNER:
-    case BTM_BLE_APPEARANCE_HID_BARCODE_SCANNER:
-    case BTM_BLE_APPEARANCE_GENERIC_HID:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_UNCLASSIFIED;
-      break;
-    case BTM_BLE_APPEARANCE_HID_KEYBOARD:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_KEYBOARD;
-      break;
-    case BTM_BLE_APPEARANCE_HID_MOUSE:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_POINTING;
-      break;
-    case BTM_BLE_APPEARANCE_HID_JOYSTICK:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_JOYSTICK;
-      break;
-    case BTM_BLE_APPEARANCE_HID_GAMEPAD:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_GAMEPAD;
-      break;
-    case BTM_BLE_APPEARANCE_HID_DIGITIZER_TABLET:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_DIGITIZING_TABLET;
-      break;
-    case BTM_BLE_APPEARANCE_HID_CARD_READER:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_CARD_READER;
-      break;
-    case BTM_BLE_APPEARANCE_HID_DIGITAL_PEN:
-      dev_class[1] = BTM_COD_MAJOR_PERIPHERAL;
-      dev_class[2] = BTM_COD_MINOR_DIGITAL_PAN;
-      break;
-    case BTM_BLE_APPEARANCE_UKNOWN:
-    case BTM_BLE_APPEARANCE_GENERIC_CLOCK:
-    case BTM_BLE_APPEARANCE_GENERIC_TAG:
-    case BTM_BLE_APPEARANCE_GENERIC_KEYRING:
-    case BTM_BLE_APPEARANCE_GENERIC_CYCLING:
-    case BTM_BLE_APPEARANCE_CYCLING_COMPUTER:
-    case BTM_BLE_APPEARANCE_CYCLING_SPEED:
-    case BTM_BLE_APPEARANCE_CYCLING_CADENCE:
-    case BTM_BLE_APPEARANCE_CYCLING_POWER:
-    case BTM_BLE_APPEARANCE_CYCLING_SPEED_CADENCE:
-    case BTM_BLE_APPEARANCE_GENERIC_OUTDOOR_SPORTS:
-    case BTM_BLE_APPEARANCE_OUTDOOR_SPORTS_LOCATION:
-    case BTM_BLE_APPEARANCE_OUTDOOR_SPORTS_LOCATION_AND_NAV:
-    case BTM_BLE_APPEARANCE_OUTDOOR_SPORTS_LOCATION_POD:
-    case BTM_BLE_APPEARANCE_OUTDOOR_SPORTS_LOCATION_POD_AND_NAV:
-    default:
-      dev_class[1] = BTM_COD_MAJOR_UNCLASSIFIED;
-      dev_class[2] = BTM_COD_MINOR_UNCLASSIFIED;
+    APPEARANCE_TO_COD(ADD_APPEARANCE_TO_COD_CASE);
+    // No need of adding default case
   };
-  return dev_class;
+
+  return kDevClassEmpty;
 }
 
 DEV_CLASS btm_ble_get_appearance_as_cod(std::vector<uint8_t> const& data) {
@@ -1941,6 +1342,7 @@ static void btm_ble_update_inq_result(tINQ_DB_ENT* p_i, uint8_t addr_type,
 
   /* Save the info */
   p_cur->inq_result_type |= BT_DEVICE_TYPE_BLE;
+  p_cur->last_inq_result_transport = BT_TRANSPORT_LE;
   p_cur->ble_addr_type = static_cast<tBLE_ADDR_TYPE>(addr_type);
   p_cur->rssi = rssi;
   p_cur->ble_primary_phy = primary_phy;
@@ -2007,37 +1409,16 @@ static void btm_ble_update_inq_result(tINQ_DB_ENT* p_i, uint8_t addr_type,
         break;
       }
     }
-    if (com::android::bluetooth::flags::ensure_valid_adv_flag()) {
-      // Non-connectable packets may omit flags entirely, in which case nothing
-      // should be assumed about their values (CSSv10, 1.3.1). Thus, do not
-      // interpret the device type unless this packet has the flags set or is
-      // connectable.
-      if (ble_evt_type_is_connectable(evt_type) && !has_advertising_flags) {
-        // Assume that all-zero flags were received
-        has_advertising_flags = true;
-        local_flag = 0;
-      }
-      if (has_advertising_flags && (local_flag & BTM_BLE_BREDR_NOT_SPT) == 0) {
-        if (p_cur->ble_addr_type != BLE_ADDR_RANDOM) {
-          log::verbose("NOT_BR_EDR support bit not set, treat device as DUMO");
-          p_cur->device_type |= BT_DEVICE_TYPE_DUMO;
-        } else {
-          log::verbose("Random address, treat device as LE only");
-        }
-      } else {
-        log::verbose("NOT_BR/EDR support bit set, treat device as LE only");
-      }
-    }
-  }
-
-  if (!com::android::bluetooth::flags::ensure_valid_adv_flag()) {
     // Non-connectable packets may omit flags entirely, in which case nothing
     // should be assumed about their values (CSSv10, 1.3.1). Thus, do not
     // interpret the device type unless this packet has the flags set or is
     // connectable.
-    bool should_process_flags = has_advertising_flags || ble_evt_type_is_connectable(evt_type);
-    if (should_process_flags && (p_cur->flag & BTM_BLE_BREDR_NOT_SPT) == 0 &&
-        !ble_evt_type_is_directed(evt_type)) {
+    if (ble_evt_type_is_connectable(evt_type) && !has_advertising_flags) {
+      // Assume that all-zero flags were received
+      has_advertising_flags = true;
+      local_flag = 0;
+    }
+    if (has_advertising_flags && (local_flag & BTM_BLE_BREDR_NOT_SPT) == 0) {
       if (p_cur->ble_addr_type != BLE_ADDR_RANDOM) {
         log::verbose("NOT_BR_EDR support bit not set, treat device as DUMO");
         p_cur->device_type |= BT_DEVICE_TYPE_DUMO;
@@ -2093,9 +1474,9 @@ void btm_ble_process_adv_pkt_cont(uint16_t evt_type, tBLE_ADDR_TYPE addr_type,
   bool is_scan_resp = ble_evt_type_is_scan_resp(evt_type);
   bool is_legacy = ble_evt_type_is_legacy(evt_type);
 
-  // We might receive a legacy scan response without receving a ADV_IND
+  // We might receive a legacy scan response without receiving a ADV_IND
   // or ADV_SCAN_IND before. Only parsing the scan response data which
-  // has no ad flag, the device will be set to DUMO mode. The createbond
+  // has no ad flag, the device will be set to DUMO mode. The create bond
   // procedure will use the wrong device mode.
   // In such case no necessary to report scan response
   if (is_legacy && is_scan_resp && !cache.Exist(addr_type, bda)) {
@@ -2215,7 +1596,7 @@ void btm_ble_process_adv_pkt_cont(uint16_t evt_type, tBLE_ADDR_TYPE addr_type,
                        const_cast<uint8_t*>(adv_data.data()), adv_data.size());
   }
 
-  // Pass address up to GattService#onScanResult
+  // Pass address up to ScanController#onScanResult
   p_i->inq_info.results.original_bda = original_bda;
 
   tBTM_INQ_RESULTS_CB* p_obs_results_cb = btm_cb.ble_ctr_cb.p_obs_results_cb;
@@ -2252,23 +1633,24 @@ void btm_ble_process_adv_pkt_cont_for_inquiry(uint16_t evt_type, tBLE_ADDR_TYPE 
 
   /* Check if this address has already been processed for this inquiry */
   if (btm_inq_find_bdaddr(bda)) {
-    /* never been report as an LE device */
+    /* never been reported as an LE device */
     if (p_i && (!(p_i->inq_info.results.device_type & BT_DEVICE_TYPE_BLE) ||
                 /* scan response to be updated */
                 (!p_i->scan_rsp) || (!p_i->inq_info.results.include_rsi && include_rsi) ||
-                (com::android::bluetooth::flags::update_inquiry_result_on_flag_change() &&
-                 !p_i->inq_info.results.flag && p_flag && *p_flag))) {
+                /* previous report had null flag and current report has flag value */
+                (!p_i->inq_info.results.flag && p_flag && *p_flag))) {
       update = true;
     } else if (btm_cb.ble_ctr_cb.is_ble_observe_active()) {
       btm_cb.neighbor.le_observe.results++;
       update = false;
     } else {
       /* if yes, skip it */
+      log::debug("Address has already been processed for this inquiry, and no update on flag");
       return; /* assumption: one result per event */
     }
   }
 
-  /* If existing entry, use that, else get  a new one (possibly reusing the
+  /* If existing entry, use that, else get a new one (possibly reusing the
    * oldest) */
   if (p_i == NULL) {
     p_i = btm_inq_db_new(bda, true);
@@ -2278,7 +1660,7 @@ void btm_ble_process_adv_pkt_cont_for_inquiry(uint16_t evt_type, tBLE_ADDR_TYPE 
       btm_cb.neighbor.le_inquiry.results++;
       btm_cb.neighbor.le_legacy_scan.results++;
     } else {
-      log::warn("Unable to allocate entry for inquiry result");
+      log::debug("Unable to allocate entry for inquiry result");
       return;
     }
   } else if (p_i->inq_count !=
@@ -2314,10 +1696,13 @@ void btm_ble_process_adv_pkt_cont_for_inquiry(uint16_t evt_type, tBLE_ADDR_TYPE 
 
   uint8_t result = btm_ble_is_discoverable(bda, advertising_data);
   if (result == 0) {
+    log::debug("BLE is not scanning");
     return;
   }
 
   if (!update) {
+    /* This will result in no inquiry result callback being sent */
+    log::verbose("There was no update from the previous inquiry result, so removing inquiry bit");
     result &= ~BTM_BLE_INQ_RESULT;
   }
 
@@ -2346,12 +1731,42 @@ static void btm_ble_start_scan() {
 
   /* start scan, disable duplicate filtering */
   btm_send_hci_scan_enable(BTM_BLE_SCAN_ENABLE, BTM_BLE_DUPLICATE_DISABLE);
+}
 
-  if (btm_cb.ble_ctr_cb.inq_var.scan_type == BTM_BLE_SCAN_MODE_ACTI) {
-    btm_ble_set_topology_mask(BTM_BLE_STATE_ACTIVE_SCAN_BIT);
-  } else {
-    btm_ble_set_topology_mask(BTM_BLE_STATE_PASSIVE_SCAN_BIT);
-  }
+/*******************************************************************************
+ *
+ * Function         btm_update_scanner_filter_policy
+ *
+ * Description      This function updates the filter policy of scanner
+ ******************************************************************************/
+static void btm_update_scanner_filter_policy(tBTM_BLE_SFP scan_policy) {
+  uint32_t scan_interval_1m = !btm_cb.ble_ctr_cb.inq_var.scan_interval_1m
+                                      ? BTM_BLE_GAP_DISC_SCAN_INT
+                                      : btm_cb.ble_ctr_cb.inq_var.scan_interval_1m;
+  uint32_t scan_window_1m = !btm_cb.ble_ctr_cb.inq_var.scan_window_1m
+                                    ? BTM_BLE_GAP_DISC_SCAN_WIN
+                                    : btm_cb.ble_ctr_cb.inq_var.scan_window_1m;
+  uint32_t scan_interval_coded = !btm_cb.ble_ctr_cb.inq_var.scan_interval_coded
+                                         ? BTM_BLE_GAP_DISC_SCAN_INT
+                                         : btm_cb.ble_ctr_cb.inq_var.scan_interval_coded;
+  uint32_t scan_window_coded = !btm_cb.ble_ctr_cb.inq_var.scan_window_coded
+                                       ? BTM_BLE_GAP_DISC_SCAN_WIN
+                                       : btm_cb.ble_ctr_cb.inq_var.scan_window_coded;
+  uint8_t scan_phy = !btm_cb.ble_ctr_cb.inq_var.scan_phy ? BTM_BLE_DEFAULT_PHYS
+                                                         : btm_cb.ble_ctr_cb.inq_var.scan_phy;
+
+  log::verbose("");
+
+  btm_cb.ble_ctr_cb.inq_var.sfp = scan_policy;
+  btm_cb.ble_ctr_cb.inq_var.scan_type =
+          btm_cb.ble_ctr_cb.inq_var.scan_type == BTM_BLE_SCAN_MODE_NONE
+                  ? BTM_BLE_SCAN_MODE_ACTI
+                  : btm_cb.ble_ctr_cb.inq_var.scan_type;
+
+  btm_send_hci_set_scan_params(btm_cb.ble_ctr_cb.inq_var.scan_type, (uint16_t)scan_interval_1m,
+                               (uint16_t)scan_window_1m, (uint16_t)scan_interval_coded,
+                               (uint16_t)scan_window_coded, (uint8_t)scan_phy,
+                               btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type, scan_policy);
 }
 
 /*******************************************************************************
@@ -2364,22 +1779,16 @@ static void btm_ble_start_scan() {
  *
  ******************************************************************************/
 static void btm_ble_stop_scan(void) {
-  if (btm_cb.ble_ctr_cb.inq_var.scan_type == BTM_BLE_SCAN_MODE_ACTI) {
-    btm_ble_clear_topology_mask(BTM_BLE_STATE_ACTIVE_SCAN_BIT);
-  } else {
-    btm_ble_clear_topology_mask(BTM_BLE_STATE_PASSIVE_SCAN_BIT);
-  }
-
   /* Clear the inquiry callback if set */
   btm_cb.ble_ctr_cb.inq_var.scan_type = BTM_BLE_SCAN_MODE_NONE;
 
   /* stop discovery now */
-  const unsigned long long duration_timestamp =
+  const uint64_t duration_timestamp =
           timestamper_in_milliseconds.GetTimestamp() - btm_cb.neighbor.le_legacy_scan.start_time_ms;
   BTM_LogHistory(
           kBtmLogTag, RawAddress::kEmpty, "Le legacy scan stopped",
-          base::StringPrintf("duration_s:%6.3f results:%-3lu", (double)duration_timestamp / 1000.0,
-                             btm_cb.neighbor.le_legacy_scan.results));
+          std::format("duration_s:{:6.3f} results:{:<3}", (double)duration_timestamp / 1000.0,
+                      btm_cb.neighbor.le_legacy_scan.results));
   btm_send_hci_scan_enable(BTM_BLE_SCAN_DISABLE, BTM_BLE_DUPLICATE_ENABLE);
 
   btm_update_scanner_filter_policy(SP_ADV_ALL);
@@ -2396,12 +1805,12 @@ static void btm_ble_stop_scan(void) {
 void btm_ble_stop_inquiry(void) {
   alarm_cancel(btm_cb.ble_ctr_cb.inq_var.inquiry_timer);
 
-  const unsigned long long duration_timestamp =
+  const uint64_t duration_timestamp =
           timestamper_in_milliseconds.GetTimestamp() - btm_cb.neighbor.le_inquiry.start_time_ms;
   BTM_LogHistory(
           kBtmLogTag, RawAddress::kEmpty, "Le inquiry stopped",
-          base::StringPrintf("duration_s:%6.3f results:%-3lu", (double)duration_timestamp / 1000.0,
-                             btm_cb.neighbor.le_inquiry.results));
+          std::format("duration_s:{:6.3f} results:{:<3}", (double)duration_timestamp / 1000.0,
+                      btm_cb.neighbor.le_inquiry.results));
   btm_cb.ble_ctr_cb.reset_ble_inquiry();
 
   /* Cleanup anything remaining on index 0 */
@@ -2411,10 +1820,16 @@ void btm_ble_stop_inquiry(void) {
   /* If no more scan activity, stop LE scan now */
   if (!btm_cb.ble_ctr_cb.is_ble_scan_active()) {
     btm_ble_stop_scan();
-  } else if (get_low_latency_scan_params() != std::pair(btm_cb.ble_ctr_cb.inq_var.scan_interval,
-                                                        btm_cb.ble_ctr_cb.inq_var.scan_window)) {
-    log::verbose("setting default params for ongoing observe");
+  } else if (!btm_cb.ble_ctr_cb.inq_var.is_1m_phy_configured() ||
+             get_low_latency_scan_params() != std::pair(btm_cb.ble_ctr_cb.inq_var.scan_interval_1m,
+                                                        btm_cb.ble_ctr_cb.inq_var.scan_window_1m)) {
+    log::verbose("Setting scan parameters to values requested previously from ongoing observer");
     btm_ble_stop_scan();
+    btm_send_hci_set_scan_params(
+            BTM_BLE_SCAN_MODE_ACTI, btm_cb.ble_ctr_cb.inq_var.scan_interval_1m,
+            btm_cb.ble_ctr_cb.inq_var.scan_window_1m, btm_cb.ble_ctr_cb.inq_var.scan_interval_coded,
+            btm_cb.ble_ctr_cb.inq_var.scan_window_coded, btm_cb.ble_ctr_cb.inq_var.scan_phy,
+            btm_cb.ble_ctr_cb.addr_mgnt_cb.own_addr_type, SP_ADV_ALL);
     btm_ble_start_scan();
   }
 
@@ -2454,132 +1869,6 @@ static void btm_ble_stop_observe(void) {
   if (p_obs_cb) {
     (p_obs_cb)(&btm_cb.btm_inq_vars.inq_cmpl_info);
   }
-}
-/*******************************************************************************
- *
- * Function         btm_ble_adv_states_operation
- *
- * Description      Set or clear adv states in topology mask
- *
- * Returns          operation status. true if sucessful, false otherwise.
- *
- ******************************************************************************/
-typedef bool(BTM_TOPOLOGY_FUNC_PTR)(tBTM_BLE_STATE_MASK);
-static bool btm_ble_adv_states_operation(BTM_TOPOLOGY_FUNC_PTR* p_handler, uint8_t adv_evt) {
-  bool rt = false;
-
-  switch (adv_evt) {
-    case BTM_BLE_CONNECT_EVT:
-      rt = (*p_handler)(BTM_BLE_STATE_CONN_ADV_BIT);
-      break;
-
-    case BTM_BLE_NON_CONNECT_EVT:
-      rt = (*p_handler)(BTM_BLE_STATE_NON_CONN_ADV_BIT);
-      break;
-    case BTM_BLE_CONNECT_DIR_EVT:
-      rt = (*p_handler)(BTM_BLE_STATE_HI_DUTY_DIR_ADV_BIT);
-      break;
-
-    case BTM_BLE_DISCOVER_EVT:
-      rt = (*p_handler)(BTM_BLE_STATE_SCAN_ADV_BIT);
-      break;
-
-    case BTM_BLE_CONNECT_LO_DUTY_DIR_EVT:
-      rt = (*p_handler)(BTM_BLE_STATE_LO_DUTY_DIR_ADV_BIT);
-      break;
-
-    default:
-      log::error("unknown adv event : {}", adv_evt);
-      break;
-  }
-
-  return rt;
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_start_adv
- *
- * Description      start the BLE advertising.
- *
- * Returns          void
- *
- ******************************************************************************/
-static tBTM_STATUS btm_ble_start_adv(void) {
-  if (!btm_ble_adv_states_operation(btm_ble_topology_check, btm_cb.ble_ctr_cb.inq_var.evt_type)) {
-    return tBTM_STATUS::BTM_WRONG_MODE;
-  }
-
-  btsnd_hcic_ble_set_adv_enable(BTM_BLE_ADV_ENABLE);
-  btm_cb.ble_ctr_cb.inq_var.adv_mode = BTM_BLE_ADV_ENABLE;
-  btm_ble_adv_states_operation(btm_ble_set_topology_mask, btm_cb.ble_ctr_cb.inq_var.evt_type);
-  power_telemetry::GetInstance().LogBleAdvStarted();
-
-  return tBTM_STATUS::BTM_SUCCESS;
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_stop_adv
- *
- * Description      Stop the BLE advertising.
- *
- * Returns          void
- *
- ******************************************************************************/
-static tBTM_STATUS btm_ble_stop_adv(void) {
-  if (btm_cb.ble_ctr_cb.inq_var.adv_mode == BTM_BLE_ADV_ENABLE) {
-    btsnd_hcic_ble_set_adv_enable(BTM_BLE_ADV_DISABLE);
-
-    btm_cb.ble_ctr_cb.inq_var.fast_adv_on = false;
-    btm_cb.ble_ctr_cb.inq_var.adv_mode = BTM_BLE_ADV_DISABLE;
-    /* clear all adv states */
-    btm_ble_clear_topology_mask(BTM_BLE_STATE_ALL_ADV_MASK);
-    power_telemetry::GetInstance().LogBleAdvStopped();
-  }
-  return tBTM_STATUS::BTM_SUCCESS;
-}
-
-static void btm_ble_fast_adv_timer_timeout(void* /* data */) {
-  /* fast adv is completed, fall back to slow adv interval */
-  btm_ble_start_slow_adv();
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_start_slow_adv
- *
- * Description      Restart adv with slow adv interval
- *
- * Returns          void
- *
- ******************************************************************************/
-static void btm_ble_start_slow_adv(void) {
-  if (btm_cb.ble_ctr_cb.inq_var.adv_mode == BTM_BLE_ADV_ENABLE) {
-    tBTM_LE_RANDOM_CB* p_addr_cb = &btm_cb.ble_ctr_cb.addr_mgnt_cb;
-    RawAddress address = RawAddress::kEmpty;
-    tBLE_ADDR_TYPE init_addr_type = BLE_ADDR_PUBLIC;
-    tBLE_ADDR_TYPE own_addr_type = p_addr_cb->own_addr_type;
-
-    btm_ble_stop_adv();
-
-    btm_cb.ble_ctr_cb.inq_var.evt_type =
-            btm_set_conn_mode_adv_init_addr(address, &init_addr_type, &own_addr_type);
-
-    /* slow adv mode never goes into directed adv */
-    btsnd_hcic_ble_write_adv_params(BTM_BLE_GAP_ADV_SLOW_INT, BTM_BLE_GAP_ADV_SLOW_INT,
-                                    btm_cb.ble_ctr_cb.inq_var.evt_type, own_addr_type,
-                                    init_addr_type, address, btm_cb.ble_ctr_cb.inq_var.adv_chnl_map,
-                                    btm_cb.ble_ctr_cb.inq_var.afp);
-
-    btm_ble_start_adv();
-  }
-}
-
-static void btm_ble_inquiry_timer_gap_limited_discovery_timeout(void* /* data */) {
-  /* lim_timeout expired, limited discovery should exit now */
-  btm_cb.btm_inq_vars.discoverable_mode &= ~BTM_BLE_LIMITED_DISCOVERABLE;
-  btm_ble_set_adv_flag(btm_cb.btm_inq_vars.connectable_mode, btm_cb.btm_inq_vars.discoverable_mode);
 }
 
 static void btm_ble_inquiry_timer_timeout(void* /* data */) { btm_ble_stop_inquiry(); }
@@ -2639,119 +1928,13 @@ err_out:
   log::error("Bogus event packet, too short");
 }
 
-/*******************************************************************************
- *
- * Function         btm_ble_write_adv_enable_complete
- *
- * Description      This function process the write adv enable command complete.
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_ble_write_adv_enable_complete(uint8_t* p, uint16_t evt_len) {
-  /* if write adv enable/disbale not succeed */
-  if (evt_len < 1 || *p != HCI_SUCCESS) {
-    /* toggle back the adv mode */
-    btm_cb.ble_ctr_cb.inq_var.adv_mode = !btm_cb.ble_ctr_cb.inq_var.adv_mode;
-  }
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_set_topology_mask
- *
- * Description      set BLE topology mask
- *
- * Returns          true is request is allowed, false otherwise.
- *
- ******************************************************************************/
-bool btm_ble_set_topology_mask(tBTM_BLE_STATE_MASK request_state_mask) {
-  request_state_mask &= BTM_BLE_STATE_ALL_MASK;
-  btm_cb.ble_ctr_cb.cur_states |= (request_state_mask & BTM_BLE_STATE_ALL_MASK);
-  return true;
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_clear_topology_mask
- *
- * Description      Clear BLE topology bit mask
- *
- * Returns          true is request is allowed, false otherwise.
- *
- ******************************************************************************/
-bool btm_ble_clear_topology_mask(tBTM_BLE_STATE_MASK request_state_mask) {
-  request_state_mask &= BTM_BLE_STATE_ALL_MASK;
-  btm_cb.ble_ctr_cb.cur_states &= ~request_state_mask;
-  return true;
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_update_link_topology_mask
- *
- * Description      This function update the link topology mask
- *
- * Returns          void
- *
- ******************************************************************************/
-static void btm_ble_update_link_topology_mask(uint8_t link_role, bool increase) {
-  btm_ble_clear_topology_mask(BTM_BLE_STATE_ALL_CONN_MASK);
-
-  if (increase) {
-    btm_cb.ble_ctr_cb.link_count[link_role]++;
-  } else if (btm_cb.ble_ctr_cb.link_count[link_role] > 0) {
-    btm_cb.ble_ctr_cb.link_count[link_role]--;
-  }
-
-  if (btm_cb.ble_ctr_cb.link_count[HCI_ROLE_CENTRAL]) {
-    btm_ble_set_topology_mask(BTM_BLE_STATE_CENTRAL_BIT);
-  }
-
-  if (btm_cb.ble_ctr_cb.link_count[HCI_ROLE_PERIPHERAL]) {
-    btm_ble_set_topology_mask(BTM_BLE_STATE_PERIPHERAL_BIT);
-  }
-
-  if (link_role == HCI_ROLE_PERIPHERAL && increase) {
-    btm_cb.ble_ctr_cb.inq_var.adv_mode = BTM_BLE_ADV_DISABLE;
-    /* make device fall back into undirected adv mode by default */
-    btm_cb.ble_ctr_cb.inq_var.directed_conn = BTM_BLE_ADV_IND_EVT;
-    /* clear all adv states */
-    btm_ble_clear_topology_mask(BTM_BLE_STATE_ALL_ADV_MASK);
-  }
-}
-
 void btm_ble_increment_link_topology_mask(uint8_t link_role) {
-  btm_ble_update_link_topology_mask(link_role, true);
+  btm_cb.ble_ctr_cb.link_count[link_role]++;
 }
 
 void btm_ble_decrement_link_topology_mask(uint8_t link_role) {
-  btm_ble_update_link_topology_mask(link_role, false);
-}
-
-/*******************************************************************************
- *
- * Function         btm_ble_update_mode_operation
- *
- * Description      This function update the GAP role operation when a link
- *                  status is updated.
- *
- * Returns          void
- *
- ******************************************************************************/
-void btm_ble_update_mode_operation(uint8_t /* link_role */, const RawAddress* /* bd_addr */,
-                                   tHCI_STATUS status) {
-  if (status == HCI_ERR_ADVERTISING_TIMEOUT) {
-    btm_cb.ble_ctr_cb.inq_var.adv_mode = BTM_BLE_ADV_DISABLE;
-    /* make device fall back into undirected adv mode by default */
-    btm_cb.ble_ctr_cb.inq_var.directed_conn = BTM_BLE_ADV_IND_EVT;
-    /* clear all adv states */
-    btm_ble_clear_topology_mask(BTM_BLE_STATE_ALL_ADV_MASK);
-  }
-
-  if (btm_cb.ble_ctr_cb.inq_var.connectable_mode == BTM_BLE_CONNECTABLE) {
-    btm_ble_set_connectability(btm_cb.btm_inq_vars.connectable_mode |
-                               btm_cb.ble_ctr_cb.inq_var.connectable_mode);
+  if (btm_cb.ble_ctr_cb.link_count[link_role] > 0) {
+    btm_cb.ble_ctr_cb.link_count[link_role]--;
   }
 }
 
@@ -2768,22 +1951,16 @@ void btm_ble_init(void) {
   log::verbose("");
 
   alarm_free(btm_cb.ble_ctr_cb.observer_timer);
-  alarm_free(btm_cb.ble_ctr_cb.inq_var.fast_adv_timer);
   memset(&btm_cb.ble_ctr_cb, 0, sizeof(tBTM_BLE_CB));
   memset(&(btm_cb.cmn_ble_vsc_cb), 0, sizeof(tBTM_BLE_VSC_CB));
   btm_cb.cmn_ble_vsc_cb.values_read = false;
 
   btm_cb.ble_ctr_cb.observer_timer = alarm_new("btm_ble.observer_timer");
-  btm_cb.ble_ctr_cb.cur_states = 0;
 
-  btm_cb.ble_ctr_cb.inq_var.adv_mode = BTM_BLE_ADV_DISABLE;
   btm_cb.ble_ctr_cb.inq_var.scan_type = BTM_BLE_SCAN_MODE_NONE;
   btm_cb.ble_ctr_cb.inq_var.adv_chnl_map = BTM_BLE_DEFAULT_ADV_CHNL_MAP;
   btm_cb.ble_ctr_cb.inq_var.afp = BTM_BLE_DEFAULT_AFP;
   btm_cb.ble_ctr_cb.inq_var.sfp = BTM_BLE_DEFAULT_SFP;
-  btm_cb.ble_ctr_cb.inq_var.connectable_mode = BTM_BLE_NON_CONNECTABLE;
-  btm_cb.ble_ctr_cb.inq_var.discoverable_mode = BTM_BLE_NON_DISCOVERABLE;
-  btm_cb.ble_ctr_cb.inq_var.fast_adv_timer = alarm_new("btm_ble_inq.fast_adv_timer");
   btm_cb.ble_ctr_cb.inq_var.inquiry_timer = alarm_new("btm_ble_inq.inquiry_timer");
 
   btm_cb.ble_ctr_cb.inq_var.evt_type = BTM_BLE_NON_CONNECT_EVT;
@@ -2799,62 +1976,3 @@ void btm_ble_init(void) {
 
 // Clean up btm ble control block
 void btm_ble_free() { alarm_free(btm_cb.ble_ctr_cb.addr_mgnt_cb.refresh_raddr_timer); }
-
-/*******************************************************************************
- *
- * Function         btm_ble_topology_check
- *
- * Description      check to see requested state is supported. One state check
- *                  at a time is supported
- *
- * Returns          true is request is allowed, false otherwise.
- *
- ******************************************************************************/
-bool btm_ble_topology_check(tBTM_BLE_STATE_MASK request_state_mask) {
-  bool rt = false;
-
-  uint8_t state_offset = 0;
-  uint16_t cur_states = btm_cb.ble_ctr_cb.cur_states;
-  uint8_t request_state = 0;
-
-  /* check only one bit is set and within valid range */
-  if (request_state_mask == BTM_BLE_STATE_INVALID ||
-      request_state_mask > BTM_BLE_STATE_SCAN_ADV_BIT ||
-      (request_state_mask & (request_state_mask - 1)) != 0) {
-    log::error("illegal state requested: {}", request_state_mask);
-    return rt;
-  }
-
-  while (request_state_mask) {
-    request_state_mask >>= 1;
-    request_state++;
-  }
-
-  /* check if the requested state is supported or not */
-  uint8_t bit_num = btm_le_state_combo_tbl[0][request_state - 1];
-  uint64_t ble_supported_states = bluetooth::shim::GetController()->GetLeSupportedStates();
-
-  if (!BTM_LE_STATES_SUPPORTED(ble_supported_states, bit_num)) {
-    log::error("state requested not supported: {}", request_state);
-    return rt;
-  }
-
-  rt = true;
-  /* make sure currently active states are all supported in conjunction with the
-     requested state. If the bit in table is UNSUPPORTED, the combination is not
-     supported */
-  while (cur_states != 0) {
-    if (cur_states & 0x01) {
-      uint8_t bit_num = btm_le_state_combo_tbl[request_state][state_offset];
-      if (bit_num != UNSUPPORTED) {
-        if (!BTM_LE_STATES_SUPPORTED(ble_supported_states, bit_num)) {
-          rt = false;
-          break;
-        }
-      }
-    }
-    cur_states >>= 1;
-    state_offset++;
-  }
-  return rt;
-}

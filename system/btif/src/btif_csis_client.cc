@@ -18,18 +18,21 @@
 #include <base/functional/bind.h>
 #include <base/location.h>
 #include <bluetooth/log.h>
-#include <hardware/bluetooth.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 #include <hardware/bt_csis.h>
+
+#include <atomic>
+#include <memory>
 
 #include "bind_helpers.h"
 #include "bta_csis_api.h"
 #include "btif_common.h"
+#include "btif_le_audio.h"
 #include "btif_profile_storage.h"
 #include "stack/include/main_thread.h"
 
 using base::Bind;
-using base::Owned;
-using base::Passed;
 using base::Unretained;
 using bluetooth::csis::ConnectionState;
 using bluetooth::csis::CsisClientCallbacks;

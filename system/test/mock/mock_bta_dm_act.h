@@ -25,11 +25,13 @@
 #include <functional>
 
 // Original included files, if any
+#include <bluetooth/types/ble_address_with_type.h>
+
 #include <cstdint>
 
 #include "bta/dm/bta_dm_disc_int.h"
+#include "bta/dm/bta_dm_int.h"
 #include "bta/dm/bta_dm_sec_int.h"
-#include "types/raw_address.h"
 
 // Mocked compile conditionals, if any
 
@@ -50,37 +52,35 @@ struct BTA_DmSetVisibility {
 extern struct BTA_DmSetVisibility BTA_DmSetVisibility;
 
 // Name: BTA_dm_acl_down
-// Params: const RawAddress bd_addr, tBT_TRANSPORT transport
+// Params: const tAclLinkSpec& link_spec
 // Return: void
 struct BTA_dm_acl_down {
-  std::function<void(const RawAddress bd_addr, tBT_TRANSPORT transport)> body{
-          [](const RawAddress /* bd_addr */, tBT_TRANSPORT /* transport */) {}};
-  void operator()(const RawAddress bd_addr, tBT_TRANSPORT transport) { body(bd_addr, transport); }
+  std::function<void(const tAclLinkSpec& link_spec)> body{
+          [](const tAclLinkSpec& /* link_spec */) {}};
+  void operator()(const tAclLinkSpec& link_spec) { body(link_spec); }
 };
 extern struct BTA_dm_acl_down BTA_dm_acl_down;
 
 // Name: BTA_dm_acl_up
-// Params: const RawAddress bd_addr, tBT_TRANSPORT transport
+// Params: const tAclLinkSpec& link_spec, uint16_t acl_handle
 // Return: void
 struct BTA_dm_acl_up {
-  std::function<void(const RawAddress bd_addr, tBT_TRANSPORT transport, uint16_t acl_handle)> body{
-          [](const RawAddress /* bd_addr */, tBT_TRANSPORT /* transport */,
-             uint16_t /* acl_handle */) {}};
-  void operator()(const RawAddress bd_addr, tBT_TRANSPORT transport, uint16_t acl_handle) {
-    body(bd_addr, transport, acl_handle);
+  std::function<void(const tAclLinkSpec& link_spec, uint16_t acl_handle)> body{
+          [](const tAclLinkSpec& /* link_spec */, uint16_t /* acl_handle */) {}};
+  void operator()(const tAclLinkSpec& link_spec, uint16_t acl_handle) {
+    body(link_spec, acl_handle);
   }
 };
 extern struct BTA_dm_acl_up BTA_dm_acl_up;
 
 // Name: BTA_dm_acl_up_failed
-// Params: const RawAddress bd_addr, tBT_TRANSPORT transport, tHCI_STATUS
+// Params: const tAclLinkSpec& link_spec, tHCI_STATUS
 // hci_status Return: void
 struct BTA_dm_acl_up_failed {
-  std::function<void(const RawAddress bd_addr, tBT_TRANSPORT transport, tHCI_STATUS hci_status)>
-          body{[](const RawAddress /* bd_addr */, tBT_TRANSPORT /* transport */,
-                  tHCI_STATUS /* hci_status */) {}};
-  void operator()(const RawAddress bd_addr, tBT_TRANSPORT transport, tHCI_STATUS hci_status) {
-    body(bd_addr, transport, hci_status);
+  std::function<void(const tAclLinkSpec& link_spec, tHCI_STATUS hci_status)> body{
+          [](const tAclLinkSpec& /* link_spec */, tHCI_STATUS /* hci_status */) {}};
+  void operator()(const tAclLinkSpec& link_spec, tHCI_STATUS hci_status) {
+    body(link_spec, hci_status);
   }
 };
 extern struct BTA_dm_acl_up_failed BTA_dm_acl_up_failed;
@@ -372,11 +372,11 @@ extern struct bta_dm_enable bta_dm_enable;
 // Params: const RawAddress* bd_addr, tBT_TRANSPORT transport, void* p_ref_data,
 // tBTM_STATUS result Return: void
 struct bta_dm_encrypt_cback {
-  std::function<void(const RawAddress* bd_addr, tBT_TRANSPORT transport, void* p_ref_data,
+  std::function<void(RawAddress bd_addr, tBT_TRANSPORT transport, void* p_ref_data,
                      tBTM_STATUS result)>
-          body{[](const RawAddress* /* bd_addr */, tBT_TRANSPORT /* transport */,
-                  void* /* p_ref_data */, tBTM_STATUS /* result */) {}};
-  void operator()(const RawAddress* bd_addr, tBT_TRANSPORT transport, void* p_ref_data,
+          body{[](RawAddress /* bd_addr */, tBT_TRANSPORT /* transport */, void* /* p_ref_data */,
+                  tBTM_STATUS /* result */) {}};
+  void operator()(RawAddress bd_addr, tBT_TRANSPORT transport, void* p_ref_data,
                   tBTM_STATUS result) {
     body(bd_addr, transport, p_ref_data, result);
   }
@@ -425,25 +425,23 @@ extern struct bta_dm_remove_device bta_dm_remove_device;
 // Params: const RawAddress bd_addr
 // Return: void
 struct bta_dm_remote_key_missing {
-  std::function<void(const RawAddress bd_addr)> body{[](const RawAddress /* bd_addr */) {}};
-  void operator()(const RawAddress bd_addr) { body(bd_addr); }
+  std::function<void(const RawAddress bd_addr, tBTM_KEY_MISSING_REASON reason)> body{
+          [](const RawAddress /* bd_addr */, tBTM_KEY_MISSING_REASON /* reason */) {}};
+  void operator()(const RawAddress bd_addr, tBTM_KEY_MISSING_REASON reason) {
+    body(bd_addr, reason);
+  }
 };
 extern struct bta_dm_remote_key_missing bta_dm_remote_key_missing;
 
-// Name: bta_dm_rm_cback
-// Params: tBTA_SYS_CONN_STATUS status, uint8_t id, uint8_t app_id, const
-// RawAddress& peer_addr Return: void
-struct bta_dm_rm_cback {
-  std::function<void(tBTA_SYS_CONN_STATUS status, uint8_t id, uint8_t app_id,
-                     const RawAddress& peer_addr)>
-          body{[](tBTA_SYS_CONN_STATUS /* status */, uint8_t /* id */, uint8_t /* app_id */,
-                  const RawAddress& /* peer_addr */) {}};
-  void operator()(tBTA_SYS_CONN_STATUS status, uint8_t id, uint8_t app_id,
-                  const RawAddress& peer_addr) {
-    body(status, id, app_id, peer_addr);
-  }
+// Name: bta_dm_on_encryption_change
+// Params: bt_encryption_change_evt encryption_change
+// Return: void
+struct bta_dm_on_encryption_change {
+  std::function<void(bt_encryption_change_evt encryption_change)> body{
+          [](bt_encryption_change_evt /* encryption_change */) {}};
+  void operator()(bt_encryption_change_evt encryption_change) { body(encryption_change); }
 };
-extern struct bta_dm_rm_cback bta_dm_rm_cback;
+extern struct bta_dm_on_encryption_change bta_dm_on_encryption_change;
 
 // Name: bta_dm_search_cancel_cmpl
 // Params:
@@ -487,15 +485,6 @@ struct bta_dm_set_encryption {
   }
 };
 extern struct bta_dm_set_encryption bta_dm_set_encryption;
-
-// Name: handle_remote_features_complete
-// Params: const RawAddress& bd_addr
-// Return: void
-struct handle_remote_features_complete {
-  std::function<void(const RawAddress& bd_addr)> body{[](const RawAddress& /* bd_addr */) {}};
-  void operator()(const RawAddress& bd_addr) { body(bd_addr); }
-};
-extern struct handle_remote_features_complete handle_remote_features_complete;
 
 }  // namespace bta_dm_act
 }  // namespace mock

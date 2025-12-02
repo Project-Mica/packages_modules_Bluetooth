@@ -20,8 +20,10 @@
 
 #include "osi/include/alarm.h"
 
+#include <android_bluetooth_sysprop.h>
 #include <base/cancelable_callback.h>
 #include <bluetooth/log.h>
+#include <com_android_bluetooth_flags.h>
 #include <fcntl.h>
 #include <hardware/bluetooth.h>
 #include <malloc.h>
@@ -32,7 +34,6 @@
 
 #include <mutex>
 
-#include "os/log.h"
 #include "osi/include/allocator.h"
 #include "osi/include/fixed_queue.h"
 #include "osi/include/list.h"
@@ -137,7 +138,6 @@ static void remove_pending_alarm(alarm_t* alarm);
 static void schedule_next_instance(alarm_t* alarm);
 static void reschedule_root_alarm(void);
 static void alarm_queue_ready(fixed_queue_t* queue, void* context);
-static void timer_callback(void* data);
 static void callback_dispatch(void* context);
 static bool timer_create_internal(const clockid_t clock_id, timer_t* timer);
 static void update_scheduling_stats(alarm_stats_t* stats, uint64_t now_ms, uint64_t deadline_ms);
@@ -178,6 +178,7 @@ static alarm_t* alarm_new_internal(const char* name, bool is_periodic) {
 
   // NOTE: The stats were reset by osi_calloc() above
 
+  log::verbose("Alarm {} created", name);
   return ret;
 }
 
@@ -186,12 +187,14 @@ void alarm_free(alarm_t* alarm) {
     return;
   }
 
+  std::string name = alarm->stats.name;
   alarm_cancel(alarm);
 
   osi_free((void*)alarm->stats.name);
   alarm->closure.~CancelableClosureInStruct();
   alarm->callback_mutex.reset();
   osi_free(alarm);
+  log::verbose("Alarm {} released", name);
 }
 
 uint64_t alarm_get_remaining_ms(const alarm_t* alarm) {
@@ -238,6 +241,7 @@ static void alarm_set_internal(alarm_t* alarm, uint64_t period_ms, alarm_callbac
 void alarm_cancel(alarm_t* alarm) {
   log::assert_that(alarms != NULL, "assert failed: alarms != NULL");
   if (!alarm) {
+    log::warn("alarm is null");
     return;
   }
 
@@ -245,6 +249,9 @@ void alarm_cancel(alarm_t* alarm) {
   {
     std::lock_guard<std::mutex> lock(alarms_mutex);
     local_mutex_ref = alarm->callback_mutex;
+    if (com_android_bluetooth_flags_set_ptr_null_after_free()) {
+      log::assert_that(local_mutex_ref != nullptr, "assert failed: local_mutex_ref != nullptr");
+    }
     alarm_cancel_internal(alarm);
   }
 
@@ -313,6 +320,13 @@ static bool lazy_initialize(void) {
   bool timer_initialized = false;
   bool wakeup_timer_initialized = false;
 
+  // some platforms are not wired up to be woken up by the controller.
+  // on those platforms, if we go to sleep with a timer armed, it will
+  // continue counting during sleep. to prevent unwanted timer fires on
+  // those platforms, use CLOCK_MONOTONIC and don't count up during sleep.
+  bool wakeup_supported = android::sysprop::bluetooth::hardware::wakeup_supported().value_or(true);
+  clockid_t alarm_clockid = wakeup_supported ? CLOCK_BOOTTIME_ALARM : CLOCK_MONOTONIC;
+
   std::lock_guard<std::mutex> lock(alarms_mutex);
 
   alarms = list_new(NULL);
@@ -326,7 +340,7 @@ static bool lazy_initialize(void) {
   }
   timer_initialized = true;
 
-  if (!timer_create_internal(CLOCK_BOOTTIME_ALARM, &wakeup_timer)) {
+  if (!timer_create_internal(alarm_clockid, &wakeup_timer)) {
     if (!timer_create_internal(CLOCK_BOOTTIME, &wakeup_timer)) {
       goto error;
     }
@@ -606,7 +620,7 @@ static void alarm_queue_ready(fixed_queue_t* queue, void* /* context */) {
 }
 
 // Callback function for wake alarms and our posix timer
-static void timer_callback(void* /* ptr */) { semaphore_post(alarm_expired); }
+static void timer_callback(union sigval /* sigev_value */) { semaphore_post(alarm_expired); }
 
 // Function running on |dispatcher_thread| that performs the following:
 //   (1) Receives a signal using |alarm_exired| that the alarm has expired
@@ -648,7 +662,7 @@ static void callback_dispatch(void* /* context */) {
       }
 
       alarm->closure.i.Reset(Bind(alarm_ready_mloop, alarm));
-      get_main_thread()->DoInThread(FROM_HERE, alarm->closure.i.callback());
+      get_main_thread()->DoInThread(alarm->closure.i.callback());
     } else {
       fixed_queue_enqueue(alarm->queue, alarm);
     }
@@ -671,7 +685,7 @@ static bool timer_create_internal(const clockid_t clock_id, timer_t* timer) {
 
   memset(&sigevent, 0, sizeof(sigevent));
   sigevent.sigev_notify = SIGEV_THREAD;
-  sigevent.sigev_notify_function = (void (*)(union sigval))timer_callback;
+  sigevent.sigev_notify_function = timer_callback;
   sigevent.sigev_notify_attributes = &thread_attr;
   if (timer_create(clock_id, &sigevent, timer) == -1) {
     log::error("unable to create timer with clock {}: {}", clock_id, strerror(errno));

@@ -18,8 +18,17 @@
 #include "has_ctp.h"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
-#include "os/log.h"
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <ostream>
+#include <type_traits>
+#include <variant>
+#include <vector>
+
+#include "has_preset.h"
 #include "stack/include/bt_types.h"
 
 using namespace bluetooth;
@@ -226,7 +235,7 @@ std::ostream& operator<<(std::ostream& out, const HasCtpOp& op) {
   if (std::holds_alternative<int>(op.addr_or_group)) {
     out << "\"group_id\": " << std::get<int>(op.addr_or_group);
   } else if (std::holds_alternative<RawAddress>(op.addr_or_group)) {
-    out << "\"address\": \"" << ADDRESS_TO_LOGGABLE_STR(std::get<RawAddress>(op.addr_or_group))
+    out << "\"address\": \"" << std::get<RawAddress>(op.addr_or_group).ToRedactedStringForLogging()
         << "\"";
   } else {
     out << "\"bad value\"";

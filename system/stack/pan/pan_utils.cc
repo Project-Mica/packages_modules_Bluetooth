@@ -26,17 +26,19 @@
 #define LOG_TAG "pan"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
+#include "bnep_api.h"
 #include "internal_include/bt_target.h"
-#include "os/log.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/sdp_api.h"
 #include "stack/include/sdpdefs.h"
 #include "stack/pan/pan_int.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 using namespace bluetooth::legacy::stack::sdp;

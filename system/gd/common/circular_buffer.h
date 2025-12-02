@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -46,13 +46,13 @@ private:
 
 class Timestamper {
 public:
-  virtual long long GetTimestamp() const = 0;
+  virtual uint64_t GetTimestamp() const = 0;
   virtual ~Timestamper() {}
 };
 
 class TimestamperInMilliseconds : public Timestamper {
 public:
-  long long GetTimestamp() const override {
+  uint64_t GetTimestamp() const override {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
             .count();
@@ -62,7 +62,7 @@ public:
 
 template <typename T>
 struct TimestampedEntry {
-  long long timestamp;
+  uint64_t timestamp;
   T entry;
 };
 
@@ -81,6 +81,25 @@ private:
   std::unique_ptr<Timestamper> timestamper_{std::make_unique<TimestamperInMilliseconds>()};
 };
 
+class TimestampedStringCircularBuffer : public TimestampedCircularBuffer<std::string> {
+public:
+  explicit TimestampedStringCircularBuffer(size_t size)
+      : TimestampedCircularBuffer<std::string>(size) {}
+
+  void Push(const std::string& s) {
+    TimestampedCircularBuffer<std::string>::Push(s.substr(0, kMaxLogSize));
+  }
+
+  template <typename... Args>
+  void Push(Args... args) {
+    char buf[kMaxLogSize];
+    std::snprintf(buf, sizeof(buf), args...);
+    TimestampedCircularBuffer<std::string>::Push(std::string(buf));
+  }
+
+private:
+  static constexpr size_t kMaxLogSize = 255;
+};
 }  // namespace common
 }  // namespace bluetooth
 

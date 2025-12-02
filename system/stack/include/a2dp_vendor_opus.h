@@ -29,7 +29,7 @@ class A2dpCodecConfigOpusBase : public A2dpCodecConfig {
 protected:
   A2dpCodecConfigOpusBase(btav_a2dp_codec_index_t codec_index, const std::string& name,
                           btav_a2dp_codec_priority_t codec_priority, bool is_source)
-      : A2dpCodecConfig(codec_index, A2DP_CODEC_ID_OPUS, name, codec_priority),
+      : A2dpCodecConfig(codec_index, bluetooth::a2dp::CodecId::OPUS, name, codec_priority),
         is_source_(is_source) {}
   tA2DP_STATUS setCodecConfig(const uint8_t* p_peer_codec_info, bool is_capability,
                               uint8_t* p_result_codec_config) override;
@@ -45,13 +45,9 @@ public:
   virtual ~A2dpCodecConfigOpusSource();
 
   bool init() override;
-  uint64_t encoderIntervalMs() const;
 
 private:
   bool useRtpHeaderMarkerBit() const override;
-  bool updateEncoderUserConfig(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_params,
-                               bool* p_restart_input, bool* p_restart_output,
-                               bool* p_config_updated);
   void debug_codec_dump(int fd) override;
 };
 
@@ -61,13 +57,9 @@ public:
   virtual ~A2dpCodecConfigOpusSink();
 
   bool init() override;
-  uint64_t encoderIntervalMs() const;
 
 private:
   bool useRtpHeaderMarkerBit() const override;
-  bool updateEncoderUserConfig(const tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_params,
-                               bool* p_restart_input, bool* p_restart_output,
-                               bool* p_config_updated);
 };
 
 // Checks whether the codec capabilities contain a valid A2DP Opus Source

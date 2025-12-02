@@ -26,8 +26,11 @@
 #define BTA_API_H
 
 #include <base/functional/callback.h>
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/bt_transport.h>
+#include <bluetooth/types/uuid.h>
 
 #include <cstdint>
 #include <vector>
@@ -35,7 +38,6 @@
 #include "bta_api_data_types.h"
 #include "hci/le_rand_callback.h"
 #include "macros.h"
-#include "os/log.h"
 #include "stack/btm/btm_eir.h"
 #include "stack/btm/power_mode.h"
 #include "stack/include/bt_dev_class.h"
@@ -45,10 +47,6 @@
 #include "stack/include/btm_ble_api_types.h"
 #include "stack/include/hci_error_code.h"
 #include "stack/include/sdp_device_id.h"
-#include "types/ble_address_with_type.h"
-#include "types/bluetooth/uuid.h"
-#include "types/bt_transport.h"
-#include "types/raw_address.h"
 
 /*
  * Service ID
@@ -125,22 +123,20 @@ inline std::string preferred_role_text(const tBTA_PREF_ROLES& role) {
     CASE_RETURN_TEXT(BTA_CENTRAL_ROLE_ONLY);
     CASE_RETURN_TEXT(BTA_PERIPHERAL_ROLE_ONLY);
     default:
-      return base::StringPrintf("UNKNOWN[%hhu]", role);
+      return std::format("UNKNOWN[{}]", static_cast<uint8_t>(role));
   }
 }
 
 enum {
-
   BTA_DM_NO_SCATTERNET,      /* Device doesn't support scatternet, it might
                                 support "role switch during connection" for
                                 an incoming connection, when it already has
                                 another connection in central role */
   BTA_DM_PARTIAL_SCATTERNET, /* Device supports partial scatternet. It can have
                                 simultaneous connection in Central and
-                                Peripheral roles for short period of time */
+                                Peripheral roles for small period of time */
   BTA_DM_FULL_SCATTERNET     /* Device can have simultaneous connection in central
                                 and peripheral roles */
-
 };
 
 typedef struct {
@@ -160,30 +156,28 @@ typedef struct {
 typedef uint8_t tBTA_DM_BLE_RSSI_ALERT_TYPE;
 
 typedef enum : uint8_t {
-  BTA_DM_LINK_UP_EVT = 5,         /* Connection UP event */
-  BTA_DM_LINK_DOWN_EVT = 6,       /* Connection DOWN event */
-  BTA_DM_LE_FEATURES_READ = 27,   /* Cotroller specific LE features are read */
-  BTA_DM_LINK_UP_FAILED_EVT = 34, /* Create connection failed event */
+  BTA_DM_LINK_UP_EVT = 5,                /* Connection UP event */
+  BTA_DM_LINK_DOWN_EVT = 6,              /* Connection DOWN event */
+  BTA_DM_LE_FEATURES_READ = 27,          /* Controller specific LE features are read */
+  BTA_DM_LPP_OFFLOAD_FEATURES_READ = 28, /* Low power processor offload features are read */
+  BTA_DM_LINK_UP_FAILED_EVT = 34,        /* Create connection failed event */
 } tBTA_DM_ACL_EVT;
 
 /* Structure associated with BTA_DM_LINK_UP_EVT */
 typedef struct {
-  RawAddress bd_addr; /* BD address peer device. */
-  tBT_TRANSPORT transport_link_type;
+  tAclLinkSpec link_spec;
   uint16_t acl_handle;
 } tBTA_DM_LINK_UP;
 
 /* Structure associated with BTA_DM_LINK_UP_FAILED_EVT */
 typedef struct {
-  RawAddress bd_addr; /* BD address peer device. */
-  tBT_TRANSPORT transport_link_type;
+  tAclLinkSpec link_spec;
   tHCI_STATUS status; /* The HCI error code associated with this event */
 } tBTA_DM_LINK_UP_FAILED;
 
 /* Structure associated with BTA_DM_LINK_DOWN_EVT */
 typedef struct {
-  RawAddress bd_addr; /* BD address peer device. */
-  tBT_TRANSPORT transport_link_type;
+  tAclLinkSpec link_spec;
   tHCI_STATUS status;
 } tBTA_DM_LINK_DOWN;
 
@@ -219,7 +213,7 @@ inline std::string bta_dm_search_evt_text(const tBTA_DM_SEARCH_EVT& event) {
     CASE_RETURN_TEXT(BTA_DM_NAME_READ_EVT);
     CASE_RETURN_TEXT(BTA_DM_OBSERVE_CMPL_EVT);
     default:
-      return base::StringPrintf("UNKNOWN[%hhu]", event);
+      return std::format("UNKNOWN[{}]", static_cast<uint8_t>(event));
   }
 }
 
@@ -236,6 +230,7 @@ typedef struct {
   const uint8_t* p_eir; /* received EIR */
   uint16_t eir_len;     /* received EIR length */
   uint8_t inq_result_type;
+  tBT_TRANSPORT last_inq_result_transport; /* Whether the last inquiry is from LE or BR/EDR */
   tBLE_ADDR_TYPE ble_addr_type;
   uint16_t ble_evt_type;
   uint8_t ble_primary_phy;
@@ -247,7 +242,7 @@ typedef struct {
   uint8_t flag;
   bool include_rsi;        /* true, if ADV contains RSI data */
   RawAddress original_bda; /* original address to pass up to
-                              GattService#onScanResult */
+                              ScanController#onScanResult */
   uint16_t clock_offset;
 } tBTA_DM_INQ_RES;
 
@@ -272,22 +267,15 @@ typedef union {
 /* Search callback */
 typedef void(tBTA_DM_SEARCH_CBACK)(tBTA_DM_SEARCH_EVT event, tBTA_DM_SEARCH* p_data);
 
-// TODO: delete bd_name parameter after separate_service_and_device_discovery
-// rolls out
-typedef void(tBTA_DM_GATT_DISC_CBACK)(RawAddress bd_addr, BD_NAME bd_name,
-                                      std::vector<bluetooth::Uuid>& services, bool transport_le);
+typedef void(tBTA_DM_GATT_DISC_CBACK)(RawAddress bd_addr, std::vector<bluetooth::Uuid>& services,
+                                      bool transport_le);
 typedef void(tBTA_DM_DID_RES_CBACK)(RawAddress bd_addr, uint8_t vendor_id_src, uint16_t vendor_id,
                                     uint16_t product_id, uint16_t version);
-// TODO: delete after separate_service_and_device_discovery rolls out
-typedef void(tBTA_DM_NAME_READ_CBACK)(RawAddress bd_addr, tHCI_ERROR_CODE hci_status,
-                                      const BD_NAME bd_name);
 typedef void(tBTA_DM_DISC_CBACK)(RawAddress bd_addr, const std::vector<bluetooth::Uuid>& uuids,
                                  tBTA_STATUS result);
 struct service_discovery_callbacks {
   tBTA_DM_GATT_DISC_CBACK* on_gatt_results;
   tBTA_DM_DID_RES_CBACK* on_did_received;
-  // TODO: delete after separate_service_and_device_discovery rolls out
-  tBTA_DM_NAME_READ_CBACK* on_name_read;
   tBTA_DM_DISC_CBACK* on_service_discovery_results;
 };
 
@@ -548,7 +536,7 @@ void BTA_DmDiscover(const RawAddress& bd_addr, service_discovery_callbacks cback
  *
  * Function         BTA_DmGetCachedRemoteName
  *
- * Description      Retieve cached remote name if available
+ * Description      Retrieve cached remote name if available
  *
  * Returns          BTA_SUCCESS if cached name was retrieved
  *                  BTA_FAILURE if cached name is not available
@@ -573,7 +561,7 @@ bool BTA_DmGetConnectionState(const RawAddress& bd_addr);
  *
  * Description      This function adds a DI record to the local SDP database.
  *
- * Returns          BTA_SUCCESS if record set sucessfully, otherwise error code.
+ * Returns          BTA_SUCCESS if record set successfully, otherwise error code.
  *
  ******************************************************************************/
 tBTA_STATUS BTA_DmSetLocalDiRecord(tSDP_DI_RECORD* p_device_info, uint32_t* p_handle);
@@ -635,7 +623,7 @@ void BTA_DmBleCsisObserve(bool observe, tBTA_DM_SEARCH_CBACK* p_results_cb);
  *
  * Description      Enable/disable privacy on the local device
  *
- * Parameters:      privacy_enable   - enable/disabe privacy on remote device.
+ * Parameters:      privacy_enable   - enable/disable privacy on remote device.
  *
  * Returns          void
  *
@@ -649,7 +637,7 @@ void BTA_DmBleConfigLocalPrivacy(bool privacy_enable);
  * Description      Enable/disable privacy on a remote device
  *
  * Parameters:      bd_addr          - BD address of the peer
- *                  privacy_enable   - enable/disabe privacy on remote device.
+ *                  privacy_enable   - enable/disable privacy on remote device.
  *
  * Returns          void
  *
@@ -857,13 +845,13 @@ bool BTA_DmCheckLeAudioCapable(const RawAddress& address);
 
 void DumpsysBtaDm(int fd);
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<tBTA_DM_SEARCH_EVT> : enum_formatter<tBTA_DM_SEARCH_EVT> {};
 template <>
 struct formatter<tBTA_DM_ACL_EVT> : enum_formatter<tBTA_DM_ACL_EVT> {};
 template <>
 struct formatter<tBTA_PREF_ROLES> : enum_formatter<tBTA_PREF_ROLES> {};
-}  // namespace fmt
+}  // namespace std
 
 #endif /* BTA_API_H */

@@ -22,6 +22,8 @@
 
 #include <vector>
 
+#include "le_audio_utils.h"
+
 namespace bluetooth::le_audio {
 namespace types {
 
@@ -700,7 +702,7 @@ constexpr types::LeAudioCodecId kLeAudioCodecIdVendor1 = {
         .vendor_codec_id = 0xDE,
 };
 
-static const set_configurations::CodecConfigSetting vendor_16_2 = {
+static const types::CodecConfigSetting vendor_16_2 = {
         .id = kLeAudioCodecIdVendor1,
         .params = types::LeAudioLtvMap({
                 LTV_ENTRY_SAMPLING_FREQUENCY(codec_spec_conf::kLeAudioSamplingFreq16000Hz),
@@ -820,6 +822,134 @@ TEST(CodecSpecTest, test_channel_count_transition) {
                     codec_spec_conf::SingleChannelCountCapability2Config(
                             codec_spec_caps::kLeAudioCodecChannelCountEightChannel)),
             codec_spec_caps::kLeAudioCodecChannelCountEightChannel);
+}
+
+TEST(CodecConfigTest, test_lc3_bits_per_sample) {
+  types::CodecConfigSetting lc3_codec_config = {
+          .id = {.coding_format = types::kLeAudioCodingFormatLC3},
+  };
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigBitPerSample(lc3_codec_config.GetBitsPerSample()),
+            LE_AUDIO_BITS_PER_SAMPLE_INDEX_16);
+}
+
+TEST(CodecConfigTest, test_invalid_codec_bits_per_sample) {
+  types::CodecConfigSetting invalid_codec_config = {
+          .id = {.coding_format = types::kLeAudioCodingFormatVendorSpecific}};
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigBitPerSample(
+                    invalid_codec_config.GetBitsPerSample()),
+            LE_AUDIO_BITS_PER_SAMPLE_INDEX_NONE);
+}
+
+TEST(CodecConfigTest, test_tmap_and_gmap_target_latency) {
+  /* TMAP: Media -> Higher reliability */
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::MEDIA),
+            types::kTargetLatencyHigherReliability);
+
+  /* TMAP: Live performance -> Low Latency */
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::LIVE),
+            types::kTargetLatencyLower);
+
+  /* TMAP: Call -> Balanced reliability */
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::RINGTONE),
+            types::kTargetLatencyBalancedLatencyReliability);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::CONVERSATIONAL),
+            types::kTargetLatencyBalancedLatencyReliability);
+
+  /* GMAP: Game -> Low Latency */
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::GAME),
+            types::kTargetLatencyLower);
+
+  /* Undefined for the rest of contexts */
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::UNINITIALIZED),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::UNSPECIFIED),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::INSTRUCTIONAL),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::VOICEASSISTANTS),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::SOUNDEFFECTS),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::NOTIFICATIONS),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::ALERTS),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::EMERGENCYALARM),
+            types::kTargetLatencyUndefined);
+  ASSERT_EQ(utils::GetTargetLatencyForAudioContext(LeAudioContextType::RFU),
+            types::kTargetLatencyUndefined);
+}
+
+TEST(UtilsTest, test_type_mapping) {
+  com::android::bluetooth::flags::provider_->leaudio_add_opus_hi_res_codec_type(true);
+
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate384000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_384000HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate192000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_192000HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate176400),
+            LE_AUDIO_SAMPLE_RATE_INDEX_176400HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate96000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_96000HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate88200),
+            LE_AUDIO_SAMPLE_RATE_INDEX_88200HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate48000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_48000HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate44100),
+            LE_AUDIO_SAMPLE_RATE_INDEX_44100HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate32000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_32000HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate24000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_24000HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate22050),
+            LE_AUDIO_SAMPLE_RATE_INDEX_22050HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate16000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_16000HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate11025),
+            LE_AUDIO_SAMPLE_RATE_INDEX_11025HZ);
+  ASSERT_EQ(utils::translateToBtLeAudioCodecConfigSampleRate(
+                    LeAudioCodecConfiguration::kSampleRate8000),
+            LE_AUDIO_SAMPLE_RATE_INDEX_8000HZ);
+
+  ASSERT_EQ(bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_LC3,
+            utils::translateLeAudioCodecIdToCodecType(types::LeAudioCodecIdLc3));
+  ASSERT_EQ(bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_LC3,
+            utils::translateLeAudioCodecIdToCodecType(types::LeAudioCodecIdLc3, 22050));
+  ASSERT_EQ(bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_LC3,
+            utils::translateLeAudioCodecIdToCodecType(types::LeAudioCodecIdLc3, 96000));
+  ASSERT_EQ(bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_OPUS,
+            utils::translateLeAudioCodecIdToCodecType(types::LeAudioCodecIdOpus));
+  ASSERT_EQ(bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_OPUS,
+            utils::translateLeAudioCodecIdToCodecType(types::LeAudioCodecIdOpus, 48000));
+  // When using OPUS with frequencies higher than 48kHz in Bluetooth domain, on the Java API layer
+  // it is OPUS Hi-Res
+  ASSERT_EQ(bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_OPUS_HI_RES,
+            utils::translateLeAudioCodecIdToCodecType(types::LeAudioCodecIdOpus, 88200));
+  ASSERT_EQ(bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_OPUS_HI_RES,
+            utils::translateLeAudioCodecIdToCodecType(types::LeAudioCodecIdOpus, 96000));
+
+  ASSERT_EQ(types::LeAudioCodecIdLc3,
+            utils::translateCodecTypeToLeAudioCodecId(
+                    bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_LC3));
+  ASSERT_EQ(types::LeAudioCodecIdOpus,
+            utils::translateCodecTypeToLeAudioCodecId(
+                    bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_OPUS));
+  // When using OPUS Hi-Res codec ID from Java API, it is still just Opus in the Bluetooth domain
+  ASSERT_EQ(types::LeAudioCodecIdOpus,
+            utils::translateCodecTypeToLeAudioCodecId(
+                    bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_OPUS_HI_RES));
 }
 
 }  // namespace types

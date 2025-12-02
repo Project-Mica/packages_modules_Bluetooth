@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -63,7 +63,7 @@ struct PendingPeriodicSyncRequest {
         address_with_type(std::move(address_with_type)),
         skip(skip),
         sync_timeout(sync_timeout),
-        sync_timeout_alarm(handler) {}
+        sync_timeout_alarm(&handler->thread()) {}
   bool busy = false;
   uint8_t advertiser_sid;
   AddressWithType address_with_type;
@@ -72,6 +72,8 @@ struct PendingPeriodicSyncRequest {
   os::Alarm sync_timeout_alarm;
 };
 
+// NOTE: This class is not thread-safe. All use of its API (except for `SetScanningCallback`) *must*
+// be done on the same thread as the one that `handler` uses (passed to `Init`).
 class PeriodicSyncManager {
 public:
   explicit PeriodicSyncManager(ScanningCallback* callbacks)
@@ -88,6 +90,8 @@ public:
   void SetScanningCallback(ScanningCallback* callbacks) { callbacks_ = callbacks; }
 
   void StartSync(const PeriodicSyncStates& request, uint16_t skip, uint16_t sync_timeout) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     if (periodic_syncs_.size() >= kMaxSyncTransactions) {
       int status = static_cast<int>(ErrorCode::CONNECTION_REJECTED_LIMITED_RESOURCES);
       callbacks_->OnPeriodicSyncStarted(request.request_id, status, 0, request.advertiser_sid,
@@ -95,8 +99,8 @@ public:
       return;
     }
     auto address_type = request.address_with_type.GetAddressType();
-    log::assert_that((address_type == AddressType::PUBLIC_DEVICE_ADDRESS ||
-                      address_type == AddressType::RANDOM_DEVICE_ADDRESS),
+    log::assert_that(address_type == AddressType::PUBLIC_DEVICE_ADDRESS ||
+                             address_type == AddressType::RANDOM_DEVICE_ADDRESS,
                      "Invalid address type {}", AddressTypeText(address_type));
     periodic_syncs_.emplace_back(request);
     log::debug("address = {}, sid = {}", request.address_with_type, request.advertiser_sid);
@@ -106,6 +110,8 @@ public:
   }
 
   void StopSync(uint16_t handle) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::debug("[PSync]: handle = {}", handle);
     auto periodic_sync = GetEstablishedSyncFromHandle(handle);
     if (periodic_sync == periodic_syncs_.end()) {
@@ -122,6 +128,8 @@ public:
   }
 
   void CancelCreateSync(uint8_t adv_sid, Address address) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::debug("[PSync]");
     auto periodic_sync = GetSyncFromAddressAndSid(address, adv_sid);
     if (periodic_sync == periodic_syncs_.end()) {
@@ -165,6 +173,8 @@ public:
 
   void SyncSetInfo(const Address& address, uint16_t service_data, uint8_t adv_handle, int pa_source,
                    uint16_t connection_handle) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     if (periodic_sync_transfers_.size() >= kMaxSyncTransactions) {
       int status = static_cast<int>(ErrorCode::CONNECTION_REJECTED_LIMITED_RESOURCES);
       callbacks_->OnPeriodicSyncTransferred(pa_source, status, address);
@@ -184,6 +194,8 @@ public:
 
   void SyncTxParameters(const Address& /* address */, uint8_t mode, uint16_t skip, uint16_t timeout,
                         int reg_id) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::debug("[PAST]: mode={}, skip={}, timeout={}", mode, skip, timeout);
     auto sync_cte_type = static_cast<CteType>(
             static_cast<uint8_t>(PeriodicSyncCteType::AVOID_AOA_CONSTANT_TONE_EXTENSION) |
@@ -203,9 +215,8 @@ public:
 
   template <class View>
   void HandlePeriodicAdvertisingCreateSyncStatus(CommandStatusView view) {
-    if (!com::android::bluetooth::flags::leaudio_broadcast_assistant_handle_command_statuses()) {
-      return;
-    }
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(view.IsValid(), "assert failed: view.IsValid()");
     auto status_view = View::Create(view);
     log::assert_that(status_view.IsValid(), "assert failed: status_view.IsValid()");
@@ -238,9 +249,8 @@ public:
 
   template <class View>
   void HandlePeriodicAdvertisingCreateSyncCancelStatus(CommandCompleteView view) {
-    if (!com::android::bluetooth::flags::leaudio_broadcast_assistant_handle_command_statuses()) {
-      return;
-    }
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(view.IsValid(), "assert failed: view.IsValid()");
     auto status_view = View::Create(view);
     log::assert_that(status_view.IsValid(), "assert failed: status_view.IsValid()");
@@ -262,6 +272,8 @@ public:
   template <class View>
   void HandlePeriodicAdvertisingSyncTransferComplete(uint16_t connection_handle,
                                                      CommandCompleteView view) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(view.IsValid(), "assert failed: view.IsValid()");
     auto status_view = View::Create(view);
     log::assert_that(status_view.IsValid(), "assert failed: status_view.IsValid()");
@@ -289,6 +301,8 @@ public:
 
   void HandleLePeriodicAdvertisingSyncEstablished(
           LePeriodicAdvertisingSyncEstablishedView event_view) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(event_view.IsValid(), "assert failed: event_view.IsValid()");
     log::debug(
             "[PSync]: status={}, sync_handle={}, address={}, s_id={}, address_type={}, adv_phy={}, "
@@ -345,10 +359,8 @@ public:
                                         address_with_type, (uint16_t)event_view.GetAdvertiserPhy(),
                                         event_view.GetPeriodicAdvertisingInterval());
 
-      if (com::android::bluetooth::flags::leaudio_broadcast_feature_support()) {
-        if (event_view.GetStatus() != ErrorCode::SUCCESS) {
-          periodic_syncs_.erase(periodic_sync);
-        }
+      if (event_view.GetStatus() != ErrorCode::SUCCESS) {
+        periodic_syncs_.erase(periodic_sync);
       }
     } else {
       log::debug("[PSync]: Wrong sync state={}", (uint8_t)(periodic_sync->sync_state));
@@ -358,6 +370,8 @@ public:
   }
 
   void HandleLePeriodicAdvertisingReport(LePeriodicAdvertisingReportView event_view) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(event_view.IsValid(), "assert failed: event_view.IsValid()");
     log::debug(
             "[PSync]: sync_handle = {}, tx_power = {}, rssi = {},cte_type = {}, data_status = {}, "
@@ -369,16 +383,15 @@ public:
     uint16_t sync_handle = event_view.GetSyncHandle();
     auto periodic_sync = GetEstablishedSyncFromHandle(sync_handle);
     if (periodic_sync == periodic_syncs_.end()) {
-      log::error("[PSync]: index not found for handle {}", sync_handle);
+      log::warn("[PSync]: index not found for handle {}", sync_handle);
+      le_scanning_interface_->EnqueueCommand(
+              hci::LePeriodicAdvertisingTerminateSyncBuilder::Create(sync_handle),
+              handler_->BindOnce(check_complete<LePeriodicAdvertisingTerminateSyncCompleteView>));
       return;
     }
 
-    auto complete_advertising_data =
-            com::android::bluetooth::flags::le_periodic_scanning_reassembler()
-                    ? scanning_reassembler_.ProcessPeriodicAdvertisingReport(
-                              sync_handle, DataStatus(event_view.GetDataStatus()),
-                              event_view.GetData())
-                    : event_view.GetData();
+    auto complete_advertising_data = scanning_reassembler_.ProcessPeriodicAdvertisingReport(
+            sync_handle, DataStatus(event_view.GetDataStatus()), event_view.GetData());
     if (!complete_advertising_data.has_value()) {
       return;
     }
@@ -390,13 +403,18 @@ public:
   }
 
   void HandleLePeriodicAdvertisingSyncLost(LePeriodicAdvertisingSyncLostView event_view) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(event_view.IsValid(), "assert failed: event_view.IsValid()");
     uint16_t sync_handle = event_view.GetSyncHandle();
     log::debug("[PSync]: sync_handle = {}", sync_handle);
     callbacks_->OnPeriodicSyncLost(sync_handle);
     auto periodic_sync = GetEstablishedSyncFromHandle(sync_handle);
     if (periodic_sync == periodic_syncs_.end()) {
-      log::error("[PSync]: index not found for handle {}", sync_handle);
+      log::warn("[PSync]: index not found for handle {}", sync_handle);
+      le_scanning_interface_->EnqueueCommand(
+              hci::LePeriodicAdvertisingTerminateSyncBuilder::Create(sync_handle),
+              handler_->BindOnce(check_complete<LePeriodicAdvertisingTerminateSyncCompleteView>));
       return;
     }
     periodic_syncs_.erase(periodic_sync);
@@ -404,6 +422,8 @@ public:
 
   void HandleLePeriodicAdvertisingSyncTransferReceived(
           LePeriodicAdvertisingSyncTransferReceivedView event_view) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(event_view.IsValid(), "assert failed: event_view.IsValid()");
     uint8_t status = (uint8_t)event_view.GetStatus();
     uint8_t advertiser_phy = (uint8_t)event_view.GetAdvertiserPhy();
@@ -429,6 +449,8 @@ public:
   }
 
   void OnStartSyncTimeout() {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     if (pending_sync_requests_.empty()) {
       log::error("pending_sync_requests_ empty");
       return;
@@ -454,6 +476,8 @@ public:
   }
 
   void HandleLeBigInfoAdvertisingReport(LeBigInfoAdvertisingReportView event_view) {
+    log::assert_that(handler_->thread().IsSameThread(), "Wrong thread");
+
     log::assert_that(event_view.IsValid(), "assert failed: event_view.IsValid()");
     log::debug(
             "[PAST]:sync_handle {}, num_bises = {}, nse = {},iso_interval = {}, bn = {}, pto = {}, "
@@ -471,7 +495,10 @@ public:
     uint16_t sync_handle = event_view.GetSyncHandle();
     auto periodic_sync = GetEstablishedSyncFromHandle(sync_handle);
     if (periodic_sync == periodic_syncs_.end()) {
-      log::error("[PSync]: index not found for handle {}", sync_handle);
+      log::warn("[PSync]: index not found for handle {}", sync_handle);
+      le_scanning_interface_->EnqueueCommand(
+              hci::LePeriodicAdvertisingTerminateSyncBuilder::Create(sync_handle),
+              handler_->BindOnce(check_complete<LePeriodicAdvertisingTerminateSyncCompleteView>));
       return;
     }
     log::debug("{}", "[PSync]: invoking callback");

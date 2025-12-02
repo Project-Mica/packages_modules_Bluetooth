@@ -17,13 +17,13 @@
 #pragma once
 
 #include <base/functional/callback_forward.h>
+#include <bluetooth/types/address.h>
 
 #include <set>
 #include <string>
 #include <vector>
 
 #include "avrcp_common.h"
-#include "raw_address.h"
 
 namespace bluetooth {
 namespace avrcp {
@@ -58,6 +58,7 @@ struct FolderInfo {
   std::string media_id;
   bool is_playable;
   std::string name;
+  uint8_t folderType;
 };
 
 // TODO (apanicke): Convert this to a union
@@ -76,8 +77,6 @@ public:
   virtual void SendMediaUpdate(bool track_changed, bool play_state, bool queue) = 0;
   virtual void SendFolderUpdate(bool available_players, bool addressed_players,
                                 bool uids_changed) = 0;
-  virtual void SendActiveDeviceChanged(const RawAddress& address) = 0;
-
   virtual void SendPlayerSettingsChanged(std::vector<PlayerAttribute> attributes,
                                          std::vector<uint8_t> values) = 0;
   virtual ~MediaCallbacks() = default;
@@ -105,7 +104,7 @@ public:
 // behavior in case the threading model changes on either side.
 class MediaInterface {
 public:
-  virtual void SendKeyEvent(uint8_t key, KeyState state) = 0;
+  virtual void SendKeyEvent(const RawAddress& bdaddr, uint8_t key, KeyState state) = 0;
 
   using SongInfoCallback = base::Callback<void(SongInfo)>;
   virtual void GetSongInfo(SongInfoCallback info_cb) = 0;
@@ -133,8 +132,9 @@ public:
   virtual void GetAddressedPlayer(GetAddressedPlayerCallback addressed_player) = 0;
 
   using SetBrowsedPlayerCallback =
-          base::Callback<void(bool success, std::string root_id, uint32_t num_items)>;
-  virtual void SetBrowsedPlayer(uint16_t player_id, SetBrowsedPlayerCallback browse_cb) = 0;
+          base::Callback<void(bool success, std::string current_path, uint32_t num_items)>;
+  virtual void SetBrowsedPlayer(uint16_t player_id, std::string current_path,
+                                SetBrowsedPlayerCallback browse_cb) = 0;
 
   using SetAddressedPlayerCallback = base::Callback<void(uint16_t)>;
   virtual void SetAddressedPlayer(uint16_t player_id, SetAddressedPlayerCallback new_player) = 0;

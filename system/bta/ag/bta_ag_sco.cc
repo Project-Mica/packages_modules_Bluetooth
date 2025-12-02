@@ -24,31 +24,45 @@
 
 #include <base/functional/bind.h>
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/bluetooth_event.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 
 #include "audio_hal_interface/hfp_client_interface.h"
 #include "bta/ag/bta_ag_int.h"
-#include "bta_ag_swb_aptx.h"
+#include "bta/include/bta_ag_swb_aptx.h"
+#include "bta/include/bta_le_audio_api.h"
+#include "bta_ag_api.h"
+#include "bta_sys.h"
+#include "btm_api_types.h"
 #include "btm_status.h"
-#include "hci/controller_interface.h"
+#include "device/include/esco_parameters.h"
+#include "hardware/bt_hf.h"
+#include "hci/controller.h"
+#include "hci/hci_packets.h"
+#include "hci_error_code.h"
+#include "hcidefs.h"
+#include "internal/btm_api.h"
 #include "internal_include/bt_target.h"
 #include "main/shim/entry.h"
+#include "main/shim/helpers.h"
+#include "osi/include/alarm.h"
 #include "osi/include/properties.h"
 #include "stack/btm/btm_int_types.h"
 #include "stack/btm/btm_sco.h"
 #include "stack/btm/btm_sco_hfp_hal.h"
-#include "stack/include/btm_api.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/main_thread.h"
-#include "types/raw_address.h"
-
-extern tBTM_CB btm_cb;
 
 using HfpInterface = bluetooth::audio::hfp::HfpClientInterface;
 using namespace bluetooth;
+using namespace bluetooth::shim;
 
 /* Codec negotiation timeout */
 #ifndef BTA_AG_CODEC_NEGOTIATION_TIMEOUT_MS
@@ -63,11 +77,19 @@ using namespace bluetooth;
   ((uint16_t)(HCI_INP_CODING_LINEAR | HCI_INP_DATA_FMT_2S_COMPLEMENT | HCI_INP_SAMPLE_SIZE_16BIT | \
               HCI_AIR_CODING_FORMAT_TRANSPNT))
 
+static void updateCodecParametersFromProviderInfo(tBTA_AG_UUID_CODEC esco_codec,
+                                                  enh_esco_params_t& params);
+
 static bool sco_allowed = true;
+static bool is_sco_managed_by_audio = false;
+static bool hfp_software_datapath_enabled = false;
 static RawAddress active_device_addr = {};
-static std::unique_ptr<HfpInterface> hfp_client_interface;
-static std::unique_ptr<HfpInterface::Offload> hfp_offload_interface;
+static HfpInterface* hfp_client_interface;
+static HfpInterface::Offload* hfp_offload_interface;
+static HfpInterface::Encode* hfp_encode_interface;
+static HfpInterface::Decode* hfp_decode_interface;
 static std::unordered_map<tBTA_AG_UUID_CODEC, ::hfp::sco_config> sco_config_map;
+// Remove when sco_managed_by_audio_remove_hfp_hal is shipped
 static std::unordered_map<tBTA_AG_UUID_CODEC, esco_coding_format_t> codec_coding_format_map{
         {tBTA_AG_UUID_CODEC::UUID_CODEC_LC3, ESCO_CODING_FORMAT_LC3},
         {tBTA_AG_UUID_CODEC::UUID_CODEC_MSBC, ESCO_CODING_FORMAT_MSBC},
@@ -107,22 +129,20 @@ static const char* bta_ag_sco_evt_str(uint8_t event) {
   }
 }
 
-static const char* bta_ag_sco_state_str(uint8_t state) {
-  switch (state) {
-    CASE_RETURN_STR(BTA_AG_SCO_SHUTDOWN_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_LISTEN_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_CODEC_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_OPENING_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_OPEN_CL_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_OPEN_XFER_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_OPEN_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_CLOSING_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_CLOSE_OP_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_CLOSE_XFER_ST)
-    CASE_RETURN_STR(BTA_AG_SCO_SHUTTING_ST)
+static int codec_uuid_to_sample_rate(tBTA_AG_UUID_CODEC codec) {
+  int sample_rate;
+  switch (codec) {
+    case tBTA_AG_UUID_CODEC::UUID_CODEC_LC3:
+      sample_rate = 32000;
+      break;
+    case tBTA_AG_UUID_CODEC::UUID_CODEC_MSBC:
+      sample_rate = 16000;
+      break;
+    case tBTA_AG_UUID_CODEC::UUID_CODEC_CVSD:
     default:
-      return "Unknown SCO State";
+      sample_rate = 8000;
   }
+  return sample_rate;
 }
 
 /**
@@ -135,9 +155,6 @@ static const char* bta_ag_sco_state_str(uint8_t state) {
 bool bta_ag_sco_is_active_device(const RawAddress& bd_addr) {
   return !active_device_addr.IsEmpty() && active_device_addr == bd_addr;
 }
-
-void updateCodecParametersFromProviderInfo(tBTA_AG_UUID_CODEC esco_codec,
-                                           enh_esco_params_t& params);
 
 /*******************************************************************************
  *
@@ -156,9 +173,8 @@ static void bta_ag_sco_conn_cback(uint16_t sco_idx) {
   /* match callback to scb; first check current sco scb */
   if (bta_ag_cb.sco.p_curr_scb != nullptr && bta_ag_cb.sco.p_curr_scb->in_use) {
     handle = bta_ag_scb_to_idx(bta_ag_cb.sco.p_curr_scb);
-  }
-  /* then check for scb connected to this peer */
-  else {
+  } else {
+    /* then check for scb connected to this peer */
     /* Check if SLC is up */
     handle = bta_ag_idx_by_bdaddr(BTM_ReadScoBdAddr(sco_idx));
     p_scb = bta_ag_scb_by_idx(handle);
@@ -193,8 +209,7 @@ static void bta_ag_sco_conn_cback(uint16_t sco_idx) {
 static void bta_ag_sco_disc_cback(uint16_t sco_idx) {
   uint16_t handle = 0;
 
-  log::debug("sco_idx: 0x{:x} sco.state:{}", sco_idx,
-             sco_state_text(static_cast<tSCO_STATE>(bta_ag_cb.sco.state)));
+  log::debug("sco_idx: 0x{:x} sco.state:{}", sco_idx, bta_ag_cb.sco.state);
   log::debug("scb[0] in_use:{} sco_idx: 0x{:x} ag state:{}", bta_ag_cb.scb[0].in_use,
              bta_ag_cb.scb[0].sco_idx, bta_ag_state_str(bta_ag_cb.scb[0].state));
   log::debug("scb[1] in_use:{} sco_idx:0x{:x} ag state:{}", bta_ag_cb.scb[1].in_use,
@@ -222,7 +237,7 @@ static void bta_ag_sco_disc_cback(uint16_t sco_idx) {
     /* Restore settings */
     if (bta_ag_cb.sco.p_curr_scb->inuse_codec == tBTA_AG_UUID_CODEC::UUID_CODEC_MSBC ||
         bta_ag_cb.sco.p_curr_scb->inuse_codec == tBTA_AG_UUID_CODEC::UUID_CODEC_LC3 || aptx_voice ||
-        (com::android::bluetooth::flags::fix_hfp_qual_1_9() &&
+        (com_android_bluetooth_flags_fix_hfp_qual_1_9() &&
          bta_ag_cb.sco.p_curr_scb->inuse_codec == tBTA_AG_UUID_CODEC::UUID_CODEC_CVSD &&
          bta_ag_cb.sco.p_curr_scb->codec_cvsd_settings != BTA_AG_SCO_CVSD_SETTINGS_S1)) {
       /* Bypass vendor specific and voice settings if enhanced eSCO supported */
@@ -235,11 +250,11 @@ static void bta_ag_sco_disc_cback(uint16_t sco_idx) {
        * 'Safe setting' first. If T1 also fails, try CVSD
        * same operations for LC3 settings */
       if (bta_ag_sco_is_opening(bta_ag_cb.sco.p_curr_scb) &&
-          (!com::android::bluetooth::flags::fix_hfp_qual_1_9() || bta_ag_cb.sco.is_local)) {
+          (!com_android_bluetooth_flags_fix_hfp_qual_1_9() || bta_ag_cb.sco.is_local)) {
         /* Don't bother to edit |p_curr_scb->state| because it is in
          * |BTA_AG_OPEN_ST|, which has the same value as |BTA_AG_SCO_CODEC_ST|
          */
-        if (!com::android::bluetooth::flags::fix_hfp_qual_1_9()) {
+        if (!com_android_bluetooth_flags_fix_hfp_qual_1_9()) {
           bta_ag_cb.sco.p_curr_scb->state = (tBTA_AG_STATE)BTA_AG_SCO_CODEC_ST;
         }
         if (bta_ag_cb.sco.p_curr_scb->inuse_codec == tBTA_AG_UUID_CODEC::UUID_CODEC_LC3) {
@@ -272,17 +287,15 @@ static void bta_ag_sco_disc_cback(uint16_t sco_idx) {
         }
       }
     } else if (bta_ag_sco_is_opening(bta_ag_cb.sco.p_curr_scb) &&
-               (!com::android::bluetooth::flags::fix_hfp_qual_1_9() || bta_ag_cb.sco.is_local)) {
-      if (com::android::bluetooth::flags::retry_esco_with_zero_retransmission_effort() &&
-          bta_ag_cb.sco.p_curr_scb->retransmission_effort_retries == 0) {
-        bta_ag_cb.sco.p_curr_scb->retransmission_effort_retries++;
-        if (!com::android::bluetooth::flags::fix_hfp_qual_1_9()) {
-          bta_ag_cb.sco.p_curr_scb->state = (tBTA_AG_STATE)BTA_AG_SCO_CODEC_ST;
-        }
-        log::warn("eSCO/SCO failed to open, retry with retransmission_effort");
-      } else {
-        log::error("eSCO/SCO failed to open, no more fall back");
-        if (bta_ag_is_sco_managed_by_audio()) {
+               (!com_android_bluetooth_flags_fix_hfp_qual_1_9() || bta_ag_cb.sco.is_local)) {
+      log::error("eSCO/SCO failed to open, no more fall back");
+      if (bta_ag_is_sco_managed_by_audio()) {
+        if (hfp_software_datapath_enabled) {
+          if (hfp_encode_interface) {
+            hfp_encode_interface->CancelStreamingRequest();
+            hfp_decode_interface->CancelStreamingRequest();
+          }
+        } else {
           hfp_offload_interface->CancelStreamingRequest();
         }
       }
@@ -320,6 +333,7 @@ static bool bta_ag_remove_sco(tBTA_AG_SCB* p_scb, bool only_active) {
   if (p_scb->sco_idx != BTM_INVALID_SCO_INDEX) {
     if (!only_active || p_scb->sco_idx == bta_ag_cb.sco.cur_idx) {
       tBTM_STATUS status = get_btm_client_interface().sco.BTM_RemoveSco(p_scb->sco_idx);
+      bluetooth::metrics::LogMetricScoLinkRemoved(p_scb->peer_addr);
       log::debug("Removed SCO index:0x{:04x} status:{}", p_scb->sco_idx, btm_status_text(status));
       if (status == tBTM_STATUS::BTM_CMD_STARTED) {
         /* SCO is connected; set current control block */
@@ -436,7 +450,7 @@ void bta_ag_create_sco(tBTA_AG_SCB* p_scb, bool is_orig) {
   }
 
   if ((p_scb->sco_codec == BTM_SCO_CODEC_MSBC) && !p_scb->codec_fallback &&
-      hfp_hal_interface::get_wbs_supported()) {
+      bta_ag_get_wbs_supported()) {
     esco_codec = tBTA_AG_UUID_CODEC::UUID_CODEC_MSBC;
   }
 
@@ -447,7 +461,7 @@ void bta_ag_create_sco(tBTA_AG_SCB* p_scb, bool is_orig) {
   }
 
   if ((p_scb->sco_codec == BTM_SCO_CODEC_LC3) && !p_scb->codec_fallback &&
-      hfp_hal_interface::get_swb_supported()) {
+      bta_ag_get_swb_supported()) {
     esco_codec = tBTA_AG_UUID_CODEC::UUID_CODEC_LC3;
   }
 
@@ -499,7 +513,7 @@ void bta_ag_create_sco(tBTA_AG_SCB* p_scb, bool is_orig) {
       params = esco_parameters_for_codec(ESCO_CODEC_MSBC_T1, offload);
     }
   } else {
-    if (com::android::bluetooth::flags::fix_hfp_qual_1_9() &&
+    if (com_android_bluetooth_flags_fix_hfp_qual_1_9() &&
         p_scb->codec_cvsd_settings == BTA_AG_SCO_CVSD_SETTINGS_S1) {
       params = esco_parameters_for_codec(ESCO_CODEC_CVSD_S1, offload);
     } else {
@@ -515,13 +529,6 @@ void bta_ag_create_sco(tBTA_AG_SCB* p_scb, bool is_orig) {
   }
 
   updateCodecParametersFromProviderInfo(esco_codec, params);
-
-  if (com::android::bluetooth::flags::retry_esco_with_zero_retransmission_effort() &&
-      p_scb->retransmission_effort_retries == 1) {
-    log::info("change retransmission_effort to 0, retry");
-    p_scb->retransmission_effort_retries++;
-    params.retransmission_effort = ESCO_RETRANSMISSION_OFF;
-  }
 
   /* Configure input/output data path based on HAL settings. */
   hfp_hal_interface::set_codec_datapath(esco_codec);
@@ -561,6 +568,8 @@ void bta_ag_create_sco(tBTA_AG_SCB* p_scb, bool is_orig) {
       bta_ag_cb.sco.cur_idx = p_scb->sco_idx;
       /* Configure input/output data. */
       hfp_hal_interface::set_codec_datapath(esco_codec);
+      bluetooth::metrics::LogMetricScoLinkCreated(p_scb->peer_addr);
+      bluetooth::metrics::LogMetricScoCodec(p_scb->peer_addr, p_scb->sco_codec);
       log::verbose("initiated SCO connection");
     }
 
@@ -583,8 +592,8 @@ void bta_ag_create_sco(tBTA_AG_SCB* p_scb, bool is_orig) {
   log::debug("AFTER {}", p_scb->ToString());
 }
 
-void updateCodecParametersFromProviderInfo(tBTA_AG_UUID_CODEC esco_codec,
-                                           enh_esco_params_t& params) {
+static void updateCodecParametersFromProviderInfo(tBTA_AG_UUID_CODEC esco_codec,
+                                                  enh_esco_params_t& params) {
   if (bta_ag_is_sco_managed_by_audio() && !sco_config_map.empty()) {
     auto sco_config_it = sco_config_map.find(esco_codec);
     if (sco_config_it == sco_config_map.end()) {
@@ -598,9 +607,16 @@ void updateCodecParametersFromProviderInfo(tBTA_AG_UUID_CODEC esco_codec,
     if (!sco_config_it->second.useControllerCodec) {
       log::debug("use DSP Codec instead of controller codec");
 
-      esco_coding_format_t codingFormat = codec_coding_format_map[esco_codec];
-      params.input_coding_format.coding_format = codingFormat;
-      params.output_coding_format.coding_format = codingFormat;
+      if (com_android_bluetooth_flags_sco_managed_by_audio_remove_hfp_hal()) {
+        params.input_coding_format.coding_format = ESCO_CODING_FORMAT_TRANSPNT;
+        params.output_coding_format.coding_format = ESCO_CODING_FORMAT_TRANSPNT;
+        params.transmit_coding_format.coding_format = ESCO_CODING_FORMAT_TRANSPNT;
+        params.receive_coding_format.coding_format = ESCO_CODING_FORMAT_TRANSPNT;
+      } else {
+        esco_coding_format_t codingFormat = codec_coding_format_map[esco_codec];
+        params.input_coding_format.coding_format = codingFormat;
+        params.output_coding_format.coding_format = codingFormat;
+      }
       params.input_bandwidth = TXRX_64KBITS_RATE;
       params.output_bandwidth = TXRX_64KBITS_RATE;
     }
@@ -623,6 +639,18 @@ static void bta_ag_codec_negotiation_timer_cback(void* data) {
 
   /* Announce that codec negotiation failed. */
   bta_ag_sco_codec_nego(p_scb, false);
+
+  // CancelStreamingRequest before callback is sent to java layer
+  if (bta_ag_is_sco_managed_by_audio()) {
+    if (hfp_software_datapath_enabled) {
+      if (hfp_encode_interface) {
+        hfp_encode_interface->CancelStreamingRequest();
+        hfp_decode_interface->CancelStreamingRequest();
+      }
+    } else {
+      hfp_offload_interface->CancelStreamingRequest();
+    }
+  }
 
   /* call app callback */
   bta_ag_cback_sco(p_scb, BTA_AG_AUDIO_CLOSE_EVT);
@@ -659,30 +687,29 @@ void bta_ag_codec_negotiate(tBTA_AG_SCB* p_scb) {
   // In Skullcandy JIB case, which indicate WBS and codec negotiation support,
   // but no Transparent Synchronous Data support, using mSBC codec can result
   // SCO setup fail by Firmware reject.
-  if (!HCI_LMP_TRANSPNT_SUPPORTED(p_rem_feat) ||
-      !(sdp_wbs_support ||
-        (com::android::bluetooth::flags::choose_wrong_hfp_codec_in_specific_config() &&
-         sdp_swb_support)) ||
+  if (!HCI_LMP_TRANSPNT_SUPPORTED(p_rem_feat) || !(sdp_wbs_support || sdp_swb_support) ||
       !(p_scb->peer_features & BTA_AG_PEER_FEAT_CODEC)) {
     log::info("Assume CVSD by default due to mask mismatch");
     p_scb->sco_codec = BTM_SCO_CODEC_CVSD;
   }
-  const bool aptx_voice = is_hfp_aptx_voice_enabled() &&
-                          (get_swb_codec_status(bluetooth::headset::BTHF_SWB_CODEC_VENDOR_APTX,
-                                                &p_scb->peer_addr) ||
-                           p_scb->is_aptx_swb_codec);
+  const bool aptx_voice =
+          is_hfp_aptx_voice_enabled() &&
+          (get_swb_codec_status(bluetooth::headset::BTHF_SWB_CODEC_VENDOR_APTX, p_scb->peer_addr) ||
+           p_scb->is_aptx_swb_codec);
   log::verbose("aptx_voice={}, is_aptx_swb_codec={}, Q0 codec supported={}", aptx_voice,
                p_scb->is_aptx_swb_codec,
                (p_scb->peer_codecs & BTA_AG_SCO_APTX_SWB_SETTINGS_Q0_MASK) != 0);
 
+  // if remote supports codec negotiation or AptX voice codec
   if (((p_scb->codec_updated || p_scb->codec_fallback) && (p_scb->features & BTA_AG_FEAT_CODEC) &&
        (p_scb->peer_features & BTA_AG_PEER_FEAT_CODEC)) ||
-      (aptx_voice)) {
+      (aptx_voice && (com_android_bluetooth_flags_qc_aptx_codec_negotiation() &&
+                      (p_scb->peer_codecs & BTA_AG_SCO_APTX_SWB_SETTINGS_Q0_MASK)))) {
     log::info("Starting codec negotiation");
     /* Change the power mode to Active until SCO open is completed. */
     bta_sys_busy(BTA_ID_AG, p_scb->app_id, p_scb->peer_addr);
 
-    if (get_swb_codec_status(bluetooth::headset::BTHF_SWB_CODEC_VENDOR_APTX, &p_scb->peer_addr) &&
+    if (get_swb_codec_status(bluetooth::headset::BTHF_SWB_CODEC_VENDOR_APTX, p_scb->peer_addr) &&
         (p_scb->peer_codecs & BTA_AG_SCO_APTX_SWB_SETTINGS_Q0_MASK)) {
       if (p_scb->is_aptx_swb_codec == false) {
         p_scb->sco_codec = BTA_AG_SCO_APTX_SWB_SETTINGS_Q0;
@@ -691,9 +718,10 @@ void bta_ag_codec_negotiate(tBTA_AG_SCB* p_scb) {
       log::verbose("Sending +QCS, sco_codec={}, is_aptx_swb_codec={}", p_scb->sco_codec,
                    p_scb->is_aptx_swb_codec);
       /* Send +QCS to the peer */
-      bta_ag_send_qcs(p_scb, NULL);
+      bta_ag_send_qcs(p_scb);
     } else {
-      if (aptx_voice) {
+      if (aptx_voice && (com_android_bluetooth_flags_qc_aptx_codec_negotiation() &&
+                         (p_scb->peer_codecs & BTA_AG_SCO_APTX_SWB_SETTINGS_Q0_MASK))) {
         p_scb->sco_codec = BTM_SCO_CODEC_MSBC;
         p_scb->is_aptx_swb_codec = false;
       }
@@ -715,9 +743,10 @@ void bta_ag_codec_negotiate(tBTA_AG_SCB* p_scb) {
 
 static void bta_ag_sco_event(tBTA_AG_SCB* p_scb, uint8_t event) {
   tBTA_AG_SCO_CB* p_sco = &bta_ag_cb.sco;
-  uint8_t previous_state = p_sco->state;
-  log::info("device:{} index:0x{:04x} state:{}[{}] event:{}[{}]", p_scb->peer_addr, p_scb->sco_idx,
-            bta_ag_sco_state_str(p_sco->state), p_sco->state, bta_ag_sco_evt_str(event), event);
+  tBTA_AG_SCO previous_state = p_sco->state;
+  log::info("device:{} index:0x{:04x} state:{}[0x{:02x}] event:{}[{}]", p_scb->peer_addr,
+            p_scb->sco_idx, p_sco->state, static_cast<uint8_t>(p_sco->state),
+            bta_ag_sco_evt_str(event), event);
 
   switch (p_sco->state) {
     case BTA_AG_SCO_SHUTDOWN_ST:
@@ -808,23 +837,40 @@ static void bta_ag_sco_event(tBTA_AG_SCB* p_scb, uint8_t event) {
           /* remove listening connection */
           bta_ag_remove_sco(p_scb, false);
 
-          if (p_scb == p_sco->p_curr_scb) {
+          if (!com_android_bluetooth_flags_sco_state_machine_update_in_codec_state() &&
+              p_scb == p_sco->p_curr_scb) {
             p_sco->p_curr_scb = nullptr;
           }
 
           /* If last SCO instance then finish shutting down */
           if (!bta_ag_other_scb_open(p_scb)) {
             p_sco->state = BTA_AG_SCO_SHUTDOWN_ST;
-          } else if (com::android::bluetooth::flags::
-                             update_sco_state_correctly_on_rfcomm_disconnect_during_codec_nego()) {
-            /* just go back to listening */
-            p_sco->state = BTA_AG_SCO_LISTEN_ST;
+          } else {
+            if (com_android_bluetooth_flags_sco_state_machine_update_in_codec_state()) {
+              if (p_scb == p_sco->p_curr_scb) {
+                /* If SCO disconnected during codec negotiation, just go back to listening to allow
+                 * SCO reconnection */
+                p_sco->state = BTA_AG_SCO_LISTEN_ST;
+                p_sco->p_curr_scb = nullptr;
+              }
+            } else {
+              /* just go back to listening */
+              p_sco->state = BTA_AG_SCO_LISTEN_ST;
+            }
           }
           break;
 
         case BTA_AG_SCO_CLOSE_E:
-          /* sco open is not started yet. just go back to listening */
-          p_sco->state = BTA_AG_SCO_LISTEN_ST;
+          if (com_android_bluetooth_flags_sco_state_machine_update_in_codec_state()) {
+            if (p_scb == p_sco->p_curr_scb) {
+              /* sco open is not started yet. just go back to listening */
+              p_sco->state = BTA_AG_SCO_LISTEN_ST;
+              p_sco->p_curr_scb = nullptr;
+            }
+          } else {
+            /* sco open is not started yet. just go back to listening */
+            p_sco->state = BTA_AG_SCO_LISTEN_ST;
+          }
           break;
 
         case BTA_AG_SCO_CONN_CLOSE_E:
@@ -866,14 +912,30 @@ static void bta_ag_sco_event(tBTA_AG_SCB* p_scb, uint8_t event) {
           break;
 
         case BTA_AG_SCO_SHUTDOWN_E:
-          /* If not opening scb, just close it */
-          if (p_scb != p_sco->p_curr_scb) {
+          if (com_android_bluetooth_flags_sco_state_machine_cleanup()) {
             /* remove listening connection */
             bta_ag_remove_sco(p_scb, false);
-          } else {
-            p_sco->state = BTA_AG_SCO_SHUTTING_ST;
-          }
 
+            /* If last SCO instance then finish shutting down */
+            if (!bta_ag_other_scb_open(p_scb)) {
+              p_sco->state = BTA_AG_SCO_SHUTDOWN_ST;
+            } else if (p_scb == p_sco->p_curr_scb) {
+              /* If current instance shutdown, move to listening */
+              p_sco->state = BTA_AG_SCO_LISTEN_ST;
+            }
+
+            if (p_scb == p_sco->p_curr_scb) {
+              p_sco->p_curr_scb = nullptr;
+            }
+          } else {
+            /* If not opening scb, just close it */
+            if (p_scb != p_sco->p_curr_scb) {
+              /* remove listening connection */
+              bta_ag_remove_sco(p_scb, false);
+            } else {
+              p_sco->state = BTA_AG_SCO_SHUTTING_ST;
+            }
+          }
           break;
 
         case BTA_AG_SCO_CONN_OPEN_E:
@@ -1207,8 +1269,8 @@ static void bta_ag_sco_event(tBTA_AG_SCB* p_scb, uint8_t event) {
     log::warn(
             "SCO_state_change: [{}(0x{:02x})]->[{}(0x{:02x})] after event "
             "[{}(0x{:02x})]",
-            bta_ag_sco_state_str(previous_state), previous_state,
-            bta_ag_sco_state_str(p_sco->state), p_sco->state, bta_ag_sco_evt_str(event), event);
+            previous_state, static_cast<uint8_t>(previous_state), p_sco->state,
+            static_cast<uint8_t>(p_sco->state), bta_ag_sco_evt_str(event), event);
   }
 }
 
@@ -1278,7 +1340,7 @@ void bta_ag_sco_open(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
   if (p_scb->disabled_codecs & p_scb->sco_codec) {
     tBTA_AG_PEER_CODEC updated_codec = BTM_SCO_CODEC_NONE;
 
-    if (hfp_hal_interface::get_swb_supported() && (p_scb->peer_codecs & BTM_SCO_CODEC_LC3) &&
+    if (bta_ag_get_swb_supported() && (p_scb->peer_codecs & BTM_SCO_CODEC_LC3) &&
         !(p_scb->disabled_codecs & BTM_SCO_CODEC_LC3)) {
       updated_codec = BTM_SCO_CODEC_LC3;
     } else if ((p_scb->peer_codecs & BTM_SCO_CODEC_MSBC) &&
@@ -1362,6 +1424,40 @@ void bta_ag_sco_shutdown(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
 
 /*******************************************************************************
  *
+ * Function         bta_ag_sco_write
+ *
+ * Description      Writes bytes to decoder interface
+ *
+ *
+ * Returns          Number of bytes written
+ *
+ ******************************************************************************/
+size_t bta_ag_sco_write(const uint8_t* p_buf, uint32_t len) {
+  if (hfp_software_datapath_enabled && hfp_decode_interface) {
+    return hfp_decode_interface->Write(p_buf, len);
+  }
+  return 0;
+}
+
+/*******************************************************************************
+ *
+ * Function         bta_ag_sco_read
+ *
+ * Description      Reads bytes from encoder interface
+ *
+ *
+ * Returns          Number of bytes read
+ *
+ ******************************************************************************/
+size_t bta_ag_sco_read(uint8_t* p_buf, uint32_t len) {
+  if (hfp_software_datapath_enabled && hfp_encode_interface) {
+    return hfp_encode_interface->Read(p_buf, len);
+  }
+  return 0;
+}
+
+/*******************************************************************************
+ *
  * Function         bta_ag_sco_conn_open
  *
  * Description
@@ -1383,23 +1479,38 @@ void bta_ag_sco_conn_open(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
       is_controller_codec = sco_config_map[p_scb->inuse_codec].useControllerCodec;
     }
 
-    hfp::offload_config config{
-            .sco_codec = p_scb->inuse_codec,
-            .connection_handle = p_scb->conn_handle,
-            .is_controller_codec = is_controller_codec,
-            .is_nrec = p_scb->nrec_enabled,
-    };
-    hfp_offload_interface->UpdateAudioConfigToHal(config);
+    if (hfp_software_datapath_enabled) {
+      if (hfp_encode_interface) {
+        int sample_rate = codec_uuid_to_sample_rate(p_scb->inuse_codec);
+        hfp::pcm_config config{.sample_rate_hz = sample_rate};
+        hfp_encode_interface->UpdateAudioConfigToHal(config);
+        hfp_decode_interface->UpdateAudioConfigToHal(config);
+      }
+    } else {
+      hfp::offload_config config{
+              .sco_codec = p_scb->inuse_codec,
+              .connection_handle = p_scb->conn_handle,
+              .is_controller_codec = is_controller_codec,
+              .is_nrec = p_scb->nrec_enabled,
+      };
+
+      hfp_offload_interface->UpdateAudioConfigToHal(config);
+    }
 
     // ConfirmStreamingRequest before sends callback to java layer
-    hfp_offload_interface->ConfirmStreamingRequest();
+    if (hfp_software_datapath_enabled) {
+      if (hfp_encode_interface) {
+        hfp_encode_interface->ConfirmStreamingRequest();
+        hfp_decode_interface->ConfirmStreamingRequest();
+      }
+    } else {
+      hfp_offload_interface->ConfirmStreamingRequest();
+    }
   }
 
   /* call app callback */
   bta_ag_cback_sco(p_scb, BTA_AG_AUDIO_OPEN_EVT);
 
-  /* reset retransmission_effort_retries*/
-  p_scb->retransmission_effort_retries = 0;
   /* reset to mSBC T2 settings as the preferred */
   p_scb->codec_msbc_settings = BTA_AG_SCO_MSBC_SETTINGS_T2;
   /* reset to LC3 T2 settings as the preferred */
@@ -1436,11 +1547,8 @@ void bta_ag_sco_conn_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
         p_scb->codec_msbc_settings == BTA_AG_SCO_MSBC_SETTINGS_T1) ||
        (p_scb->sco_codec == BTM_SCO_CODEC_LC3 &&
         p_scb->codec_lc3_settings == BTA_AG_SCO_LC3_SETTINGS_T1) ||
-       (com::android::bluetooth::flags::retry_esco_with_zero_retransmission_effort() &&
-        p_scb->retransmission_effort_retries == 1) ||
        aptx_voice ||
-       (com::android::bluetooth::flags::fix_hfp_qual_1_9() &&
-        p_scb->sco_codec == BTM_SCO_CODEC_CVSD &&
+       (com_android_bluetooth_flags_fix_hfp_qual_1_9() && p_scb->sco_codec == BTM_SCO_CODEC_CVSD &&
         p_scb->codec_cvsd_settings == BTA_AG_SCO_CVSD_SETTINGS_S1 &&
         p_scb->trying_cvsd_safe_settings))) {
     bta_ag_sco_event(p_scb, BTA_AG_SCO_REOPEN_E);
@@ -1479,7 +1587,7 @@ void bta_ag_sco_conn_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
  * Returns          void
  *
  ******************************************************************************/
-void bta_ag_sco_conn_rsp(tBTA_AG_SCB* p_scb, tBTM_ESCO_CONN_REQ_EVT_DATA* p_data) {
+void bta_ag_sco_conn_rsp(tBTA_AG_SCB* p_scb, tBTM_ESCO_CONN_REQ_EVT_DATA* /*p_data*/) {
   bta_ag_cb.sco.is_local = false;
 
   log::verbose("eSCO {}, state {}",
@@ -1493,6 +1601,14 @@ void bta_ag_sco_conn_rsp(tBTA_AG_SCB* p_scb, tBTM_ESCO_CONN_REQ_EVT_DATA* p_data
     /* tell sys to stop av if any */
     bta_sys_sco_use(BTA_ID_AG, p_scb->app_id, p_scb->peer_addr);
     /* When HS initiated SCO, it cannot be WBS. */
+
+    if ((p_scb->peer_features & BTA_AG_PEER_FEAT_CODEC) && (p_scb->features & BTA_AG_FEAT_CODEC) &&
+        (p_scb->peer_codecs & BTM_SCO_CODEC_MSBC)) {
+      log::error(
+              "Codec negotiation and mSBC codec are supported, but remote does not initiate codec "
+              "negotiation. Using the CVSD codec");
+      BTA_AgSetCodec(bta_ag_scb_to_idx(p_scb), BTM_SCO_CODEC_CVSD);
+    }
   }
 
   /* If SCO open was initiated from HS, it must be CVSD */
@@ -1533,6 +1649,24 @@ void bta_ag_sco_conn_rsp(tBTA_AG_SCB* p_scb, tBTM_ESCO_CONN_REQ_EVT_DATA* p_data
 
 bool bta_ag_get_sco_offload_enabled() { return hfp_hal_interface::get_offload_enabled(); }
 
+bool bta_ag_get_wbs_supported() {
+  if (bta_ag_is_sco_managed_by_audio() &&
+      com_android_bluetooth_flags_sco_managed_by_audio_remove_hfp_hal()) {
+    return sco_config_map.contains(tBTA_AG_UUID_CODEC::UUID_CODEC_MSBC);
+  } else {
+    return hfp_hal_interface::get_wbs_supported();
+  }
+}
+
+bool bta_ag_get_swb_supported() {
+  if (bta_ag_is_sco_managed_by_audio() &&
+      com_android_bluetooth_flags_sco_managed_by_audio_remove_hfp_hal()) {
+    return sco_config_map.contains(tBTA_AG_UUID_CODEC::UUID_CODEC_LC3);
+  } else {
+    return hfp_hal_interface::get_swb_supported();
+  }
+}
+
 void bta_ag_set_sco_offload_enabled(bool value) { hfp_hal_interface::enable_offload(value); }
 
 void bta_ag_set_sco_allowed(bool value) {
@@ -1540,18 +1674,30 @@ void bta_ag_set_sco_allowed(bool value) {
   log::verbose("{}", sco_allowed ? "sco now allowed" : "sco now not allowed");
 }
 
+void bta_ag_set_is_sco_managed_by_audio(bool value) {
+  is_sco_managed_by_audio = value;
+  log::verbose("sco managed by audio {}", is_sco_managed_by_audio);
+  bta_ag_init_hfp_client_interface();
+}
+
 bool bta_ag_is_sco_managed_by_audio() {
-  bool value = false;
-  if (com::android::bluetooth::flags::is_sco_managed_by_audio()) {
-    value = osi_property_get_bool("bluetooth.sco.managed_by_audio", false);
-    log::verbose("is_sco_managed_by_audio enabled={}", value);
-  }
-  return value;
+  // sys property is checked in the java layer
+  log::verbose("is_sco_managed_by_audio enabled={}", is_sco_managed_by_audio);
+  return is_sco_managed_by_audio;
 }
 
 void bta_ag_stream_suspended() {
-  if (bta_ag_is_sco_managed_by_audio() && hfp_offload_interface) {
-    hfp_offload_interface->CancelStreamingRequest();
+  if (bta_ag_is_sco_managed_by_audio()) {
+    if (hfp_software_datapath_enabled) {
+      if (hfp_encode_interface) {
+        hfp_encode_interface->CancelStreamingRequest();
+        hfp_decode_interface->CancelStreamingRequest();
+      }
+    } else {
+      if (hfp_offload_interface) {
+        hfp_offload_interface->CancelStreamingRequest();
+      }
+    }
   }
 }
 
@@ -1560,43 +1706,183 @@ const RawAddress& bta_ag_get_active_device() { return active_device_addr; }
 void bta_clear_active_device() {
   log::debug("Set bta active device to null, current active device:{}", active_device_addr);
   if (bta_ag_is_sco_managed_by_audio()) {
-    if (hfp_offload_interface && !active_device_addr.IsEmpty()) {
-      hfp_offload_interface->StopSession();
+    if (hfp_software_datapath_enabled) {
+      if (hfp_encode_interface && !active_device_addr.IsEmpty()) {
+        hfp_encode_interface->StopSession();
+        hfp_decode_interface->StopSession();
+      }
+    } else {
+      if (hfp_offload_interface && !active_device_addr.IsEmpty()) {
+        hfp_offload_interface->StopSession();
+      }
     }
   }
   active_device_addr = RawAddress::kEmpty;
 }
 
 void bta_ag_api_set_active_device(const RawAddress& new_active_device) {
-  log::info("active_device_addr{}, new_active_device:{}", active_device_addr, new_active_device);
+  log::info("active_device_addr:{}, new_active_device:{}", active_device_addr, new_active_device);
   if (new_active_device.IsEmpty()) {
     log::error("empty device");
     return;
   }
 
-  if (bta_ag_is_sco_managed_by_audio()) {
-    if (!hfp_client_interface) {
-      hfp_client_interface = std::unique_ptr<HfpInterface>(HfpInterface::Get());
-      if (!hfp_client_interface) {
-        log::error("could not acquire audio source interface");
+  // Start audio session if there was no previous active device.
+  // hfp_encode/decode/offload_interface are expected to be initialized in
+  // bta_ag_init_hfp_client_interface, earlier than calls to set active device.
+  if (bta_ag_is_sco_managed_by_audio() &&
+      com_android_bluetooth_flags_sco_managed_by_audio_remove_hfp_hal() &&
+      active_device_addr.IsEmpty()) {
+    if (hfp_software_datapath_enabled) {
+      if (hfp_encode_interface && hfp_decode_interface) {
+        hfp_encode_interface->StartSession();
+        hfp_decode_interface->StartSession();
       }
-    }
-
-    if (hfp_client_interface && !hfp_offload_interface) {
-      hfp_offload_interface = std::unique_ptr<HfpInterface::Offload>(
-              hfp_client_interface->GetOffload(get_main_thread()));
-      if (!hfp_offload_interface) {
-        log::warn("could not get offload interface");
-      }
-    }
-
-    if (hfp_offload_interface) {
-      sco_config_map = hfp_offload_interface->GetHfpScoConfig();
-      // start audio session if there was no previous active device
-      if (active_device_addr.IsEmpty()) {
+    } else {
+      if (hfp_offload_interface) {
         hfp_offload_interface->StartSession();
       }
     }
   }
+
+  if (bta_ag_is_sco_managed_by_audio() &&
+      !com_android_bluetooth_flags_sco_managed_by_audio_remove_hfp_hal()) {
+    // Initialize and start HFP software data path
+    if (!hfp_client_interface) {
+      hfp_client_interface = HfpInterface::Get();
+      if (!hfp_client_interface) {
+        log::error("could not acquire audio source interface");
+      }
+    }
+    hfp_software_datapath_enabled =
+            osi_property_get_bool("bluetooth.hfp.software_datapath.enabled", false);
+
+    // Initialize and start HFP software datapath if enabled
+    if (hfp_software_datapath_enabled) {
+      if (hfp_client_interface && !hfp_encode_interface && !hfp_decode_interface) {
+        hfp_encode_interface = hfp_client_interface->GetEncode(get_main_thread());
+        hfp_decode_interface = hfp_client_interface->GetDecode(get_main_thread());
+        if (!hfp_encode_interface || !hfp_decode_interface) {
+          log::warn("could not get HFP SW interface");
+        }
+      }
+
+      if (hfp_encode_interface && hfp_decode_interface) {
+        if (active_device_addr.IsEmpty()) {
+          hfp_encode_interface->StartSession();
+          hfp_decode_interface->StartSession();
+        }
+      }
+    } else {  // Initialize and start HFP offloading
+      if (hfp_client_interface && !hfp_offload_interface) {
+        hfp_offload_interface = hfp_client_interface->GetOffload(get_main_thread());
+        if (!hfp_offload_interface) {
+          log::warn("could not get offload interface");
+        }
+      }
+
+      if (hfp_offload_interface) {
+        sco_config_map = hfp_offload_interface->GetHfpScoConfig();
+        // start audio session if there was no previous active device
+        if (active_device_addr.IsEmpty()) {
+          hfp_offload_interface->StartSession();
+        }
+      }
+    }
+  }
   active_device_addr = new_active_device;
+}
+
+void bta_ag_release_hfp_client_interface() {
+  if (!com_android_bluetooth_flags_sco_managed_by_audio_remove_hfp_hal()) {
+    return;
+  }
+  sco_config_map = {};
+  if (!hfp_client_interface) {
+    return;
+  }
+  if (hfp_offload_interface) {
+    hfp_client_interface->ReleaseOffload(hfp_offload_interface);
+    hfp_offload_interface = nullptr;
+  }
+  if (hfp_encode_interface) {
+    hfp_client_interface->ReleaseEncode(hfp_encode_interface);
+    hfp_encode_interface = nullptr;
+  }
+  if (hfp_decode_interface) {
+    hfp_client_interface->ReleaseDecode(hfp_decode_interface);
+    hfp_decode_interface = nullptr;
+  }
+  hfp_client_interface = nullptr;
+}
+
+void bta_ag_init_hfp_client_interface() {
+  if (!bta_ag_is_sco_managed_by_audio() ||
+      !com_android_bluetooth_flags_sco_managed_by_audio_remove_hfp_hal()) {
+    return;
+  }
+
+  hfp_software_datapath_enabled =
+          osi_property_get_bool("bluetooth.hfp.software_datapath.enabled", false);
+  log::info("Initializing with hfp_software_datapath_enabled={}", hfp_software_datapath_enabled);
+
+  if (!hfp_client_interface) {
+    hfp_client_interface = HfpInterface::Get();
+  }
+  if (!hfp_client_interface) {
+    log::error("could not acquire audio source interface");
+    return;
+  }
+  if (hfp_software_datapath_enabled) {
+    // Initialize HFP software datapath
+    if (!hfp_encode_interface && !hfp_decode_interface) {
+      hfp_encode_interface = hfp_client_interface->GetEncode(get_main_thread());
+      if (!hfp_encode_interface) {
+        log::error("could not get HFP SW encoding interface");
+        return;
+      }
+      hfp_decode_interface = hfp_client_interface->GetDecode(get_main_thread());
+      if (!hfp_decode_interface) {
+        log::error("could not get HFP SW decoding interface");
+        hfp_client_interface->ReleaseEncode(hfp_encode_interface);
+        hfp_encode_interface = nullptr;
+        return;
+      }
+    }
+    // Setup the supported codec, which would be used for negotiation, SDP, and SCO param.
+    // Software path implies support of mSBC and LC3; And CVSD is mandatory in HFP.
+    sco_config_map = std::unordered_map<tBTA_AG_UUID_CODEC, ::hfp::sco_config>{
+            // CVSD encoding/decoding is always done by controller, while sending packets over HCI
+            // is also allowed.
+            {tBTA_AG_UUID_CODEC::UUID_CODEC_CVSD,
+             {
+                     .inputDataPath = ESCO_DATA_PATH_HCI,
+                     .outputDataPath = ESCO_DATA_PATH_HCI,
+                     .useControllerCodec = true,
+             }},
+            {tBTA_AG_UUID_CODEC::UUID_CODEC_MSBC,
+             {
+                     .inputDataPath = ESCO_DATA_PATH_HCI,
+                     .outputDataPath = ESCO_DATA_PATH_HCI,
+                     .useControllerCodec = false,
+             }},
+            {tBTA_AG_UUID_CODEC::UUID_CODEC_LC3,
+             {
+                     .inputDataPath = ESCO_DATA_PATH_HCI,
+                     .outputDataPath = ESCO_DATA_PATH_HCI,
+                     .useControllerCodec = false,
+             }},
+    };
+  } else {
+    // Initialize HFP offloading
+    if (!hfp_offload_interface) {
+      hfp_offload_interface = hfp_client_interface->GetOffload(get_main_thread());
+      if (!hfp_offload_interface) {
+        log::error("could not get offload interface");
+        return;
+      }
+    }
+    // Setup the supported codec, which would be used for negotiation, SDP, and SCO param.
+    sco_config_map = hfp_offload_interface->GetHfpScoConfig();
+  }
 }

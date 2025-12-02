@@ -22,29 +22,39 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <format>
 #include <string>
 
+#include "bta/dm/bta_dm_device_search.h"
 #include "bta/dm/bta_dm_device_search_int.h"
 #include "bta/dm/bta_dm_disc.h"
+#include "bta/dm/bta_dm_disc_int.h"
 #include "bta/dm/bta_dm_int.h"
 #include "bta/dm/bta_dm_pm.cc"
 #include "bta/dm/bta_dm_sec_int.h"
 #include "bta/hf_client/bta_hf_client_int.h"
 #include "bta/include/bta_api.h"
 #include "bta/test/bta_test_fixtures.h"
+#include "hci/controller_mock.h"
+#include "hci/le_rand_callback.h"
 #include "stack/include/btm_status.h"
-#include "test/common/main_handler.h"
 #include "test/common/mock_functions.h"
+#include "test/common/sync_main_handler.h"
+#include "test/mock/mock_main_shim_entry.h"
 #include "test/mock/mock_osi_alarm.h"
 #include "test/mock/mock_osi_allocator.h"
 #include "test/mock/mock_osi_properties.h"
 #include "test/mock/mock_stack_acl.h"
 #include "test/mock/mock_stack_btm_interface.h"
+#include "test/mock/mock_stack_l2cap_interface.h"
 
 #define TEST_BT com::android::bluetooth::flags
 
+using ::testing::NiceMock;
+
 using namespace std::chrono_literals;
 using namespace bluetooth;
+using ::testing::_;
 
 namespace {
 constexpr uint8_t kUnusedTimer = BTA_ID_MAX;
@@ -55,19 +65,14 @@ constexpr char kRemoteName[] = "TheRemoteName";
 
 }  // namespace
 
-namespace bluetooth::legacy::testing {
-
-tBTA_DM_SEARCH_CB& bta_dm_disc_search_cb();
-void bta_dm_deinit_cb();
-void bta_dm_init_cb();
-void bta_dm_remote_name_cmpl(const tBTA_DM_REMOTE_NAME& remote_name_msg);
-
-}  // namespace bluetooth::legacy::testing
-
 class BtaDmTest : public BtaWithContextTest {
 protected:
   void SetUp() override {
     BtaWithContextTest::SetUp();
+    bluetooth::hci::testing::mock_controller_ =
+            std::make_unique<NiceMock<bluetooth::hci::testing::MockController>>();
+    ON_CALL(*bluetooth::hci::testing::mock_controller_, LeRand)
+            .WillByDefault([](bluetooth::hci::LeRandCallback cb) { cb(0x1234); });
 
     BTA_dm_init();
     bluetooth::legacy::testing::bta_dm_init_cb();
@@ -81,6 +86,7 @@ protected:
   void TearDown() override {
     bluetooth::legacy::testing::bta_dm_deinit_cb();
     BtaWithContextTest::TearDown();
+    bluetooth::hci::testing::mock_controller_.reset();
   }
 };
 
@@ -88,12 +94,12 @@ class BtaDmCustomAlarmTest : public BtaDmTest {
 protected:
   void SetUp() override {
     BtaDmTest::SetUp();
-    test::mock::osi_alarm::alarm_set_on_mloop.body = [this](alarm_t* alarm, uint64_t interval_ms,
-                                                            alarm_callback_t cb, void* data) {
-      ASSERT_TRUE(alarm != nullptr);
-      this->alarm_callback = cb;
-      this->alarm_data = data;
-    };
+    test::mock::osi_alarm::alarm_set_on_mloop.body =
+            [this](alarm_t* alarm, uint64_t /*interval_ms*/, alarm_callback_t cb, void* data) {
+              ASSERT_TRUE(alarm != nullptr);
+              this->alarm_callback = cb;
+              this->alarm_data = data;
+            };
   }
   void TearDown() override {
     test::mock::osi_alarm::alarm_set_on_mloop = {};
@@ -109,6 +115,8 @@ TEST_F(BtaDmTest, nop) {
 }
 
 TEST_F(BtaDmCustomAlarmTest, disable_no_acl_links) {
+  EXPECT_CALL(mock_l2cap_interface_, L2CA_SetIdleTimeoutByBdAddr(_, _, _)).Times(2);
+
   bta_dm_cb.disabling = true;
 
   bta_dm_disable();  // Waiting for all ACL connections to drain
@@ -124,6 +132,8 @@ TEST_F(BtaDmCustomAlarmTest, disable_no_acl_links) {
 }
 
 TEST_F(BtaDmCustomAlarmTest, disable_first_pass_with_acl_links) {
+  EXPECT_CALL(mock_l2cap_interface_, L2CA_SetIdleTimeoutByBdAddr(_, _, _)).Times(2);
+
   test::mock::stack_acl::BTM_GetNumAclLinks.body = []() { return 1; };
   bta_dm_cb.disabling = true;
   // ACL link is open
@@ -144,6 +154,8 @@ TEST_F(BtaDmCustomAlarmTest, disable_first_pass_with_acl_links) {
 }
 
 TEST_F(BtaDmCustomAlarmTest, disable_second_pass_with_acl_links) {
+  EXPECT_CALL(mock_l2cap_interface_, L2CA_SetIdleTimeoutByBdAddr(_, _, _)).Times(2);
+
   test::mock::stack_acl::BTM_GetNumAclLinks.body = []() { return 1; };
   bta_dm_cb.disabling = true;
   // ACL link is open
@@ -183,23 +195,6 @@ void BTA_DM_ENCRYPT_CBACK(const RawAddress& bd_addr, tBT_TRANSPORT transport, tB
 
 }  // namespace
 
-namespace bluetooth {
-namespace legacy {
-namespace testing {
-tBTA_DM_PEER_DEVICE* allocate_device_for(const RawAddress& bd_addr, tBT_TRANSPORT transport);
-
-void bta_dm_remname_cback(const tBTM_REMOTE_DEV_NAME* p);
-
-tBT_TRANSPORT bta_dm_determine_discovery_transport(const RawAddress& remote_bd_addr);
-
-tBTM_STATUS bta_dm_sp_cback(tBTM_SP_EVT event, tBTM_SP_EVT_DATA* p_data);
-
-void BTA_dm_on_hw_on();
-
-}  // namespace testing
-}  // namespace legacy
-}  // namespace bluetooth
-
 TEST_F(BtaDmTest, bta_dm_set_encryption) {
   const tBT_TRANSPORT transport{BT_TRANSPORT_LE};
   const tBTM_BLE_SEC_ACT sec_act{BTM_BLE_SEC_NONE};
@@ -229,8 +224,9 @@ TEST_F(BtaDmTest, bta_dm_set_encryption) {
 
   // Setup a device that fails encryption
   mock_btm_client_interface.security.BTM_SetEncryption =
-          [](const RawAddress& bd_addr, tBT_TRANSPORT transport, tBTM_SEC_CALLBACK* p_callback,
-             void* p_ref_data, tBTM_BLE_SEC_ACT sec_act) -> tBTM_STATUS {
+          [](const RawAddress& /*bd_addr*/, tBT_TRANSPORT /*transport*/,
+             tBTM_SEC_CALLBACK* /*p_callback*/, void* /*p_ref_data*/,
+             tBTM_BLE_SEC_ACT /*sec_act*/) -> tBTM_STATUS {
     inc_func_call_count("BTM_SetEncryption");
     return tBTM_STATUS::BTM_MODE_UNSUPPORTED;
   };
@@ -242,8 +238,9 @@ TEST_F(BtaDmTest, bta_dm_set_encryption) {
 
   // Setup a device that successfully starts encryption
   mock_btm_client_interface.security.BTM_SetEncryption =
-          [](const RawAddress& bd_addr, tBT_TRANSPORT transport, tBTM_SEC_CALLBACK* p_callback,
-             void* p_ref_data, tBTM_BLE_SEC_ACT sec_act) -> tBTM_STATUS {
+          [](const RawAddress& /*bd_addr*/, tBT_TRANSPORT /*transport*/,
+             tBTM_SEC_CALLBACK* /*p_callback*/, void* /*p_ref_data*/,
+             tBTM_BLE_SEC_ACT /*sec_act*/) -> tBTM_STATUS {
     inc_func_call_count("BTM_SetEncryption");
     return tBTM_STATUS::BTM_CMD_STARTED;
   };
@@ -255,9 +252,6 @@ TEST_F(BtaDmTest, bta_dm_set_encryption) {
 
   BTA_DM_ENCRYPT_CBACK_queue = {};
 }
-
-void bta_dm_encrypt_cback(RawAddress bd_addr, tBT_TRANSPORT transport, void* /* p_ref_data */,
-                          tBTM_STATUS result);
 
 TEST_F(BtaDmTest, bta_dm_encrypt_cback) {
   const tBT_TRANSPORT transport{BT_TRANSPORT_LE};
@@ -309,9 +303,9 @@ TEST_F(BtaDmTest, bta_dm_remname_cback__typical) {
   search_cb.name_discover_done = false;
 
   tBTM_REMOTE_DEV_NAME name = {
-          .btm_status = tBTM_STATUS::BTM_SUCCESS,
           .bd_addr = kRawAddress,
           .remote_bd_name = {},
+          .btm_status = tBTM_STATUS::BTM_SUCCESS,
           .hci_status = HCI_SUCCESS,
   };
   bd_name_from_char_pointer(name.remote_bd_name, kRemoteName);
@@ -330,9 +324,9 @@ TEST_F(BtaDmTest, bta_dm_remname_cback__wrong_address) {
   search_cb.name_discover_done = false;
 
   tBTM_REMOTE_DEV_NAME name = {
-          .btm_status = tBTM_STATUS::BTM_SUCCESS,
           .bd_addr = kRawAddress2,
           .remote_bd_name = {},
+          .btm_status = tBTM_STATUS::BTM_SUCCESS,
           .hci_status = HCI_SUCCESS,
   };
   bd_name_from_char_pointer(name.remote_bd_name, kRemoteName);
@@ -348,9 +342,9 @@ TEST_F(BtaDmTest, bta_dm_remname_cback__HCI_ERR_CONNECTION_EXISTS) {
   search_cb.name_discover_done = false;
 
   tBTM_REMOTE_DEV_NAME name = {
-          .btm_status = tBTM_STATUS::BTM_SUCCESS,
           .bd_addr = RawAddress::kEmpty,
           .remote_bd_name = {},
+          .btm_status = tBTM_STATUS::BTM_SUCCESS,
           .hci_status = HCI_ERR_CONNECTION_EXISTS,
   };
   bd_name_from_char_pointer(name.remote_bd_name, kRemoteName);
@@ -363,9 +357,7 @@ TEST_F(BtaDmTest, bta_dm_remname_cback__HCI_ERR_CONNECTION_EXISTS) {
 }
 
 TEST_F(BtaDmTest, bta_dm_determine_discovery_transport__BR_EDR) {
-  tBTA_DM_SEARCH_CB& search_cb = bluetooth::legacy::testing::bta_dm_disc_search_cb();
-
-  mock_btm_client_interface.peer.BTM_ReadDevInfo = [](const RawAddress& remote_bda,
+  mock_btm_client_interface.peer.BTM_ReadDevInfo = [](const RawAddress& /*remote_bda*/,
                                                       tBT_DEVICE_TYPE* p_dev_type,
                                                       tBLE_ADDR_TYPE* p_addr_type) {
     *p_dev_type = BT_DEVICE_TYPE_BREDR;
@@ -377,9 +369,7 @@ TEST_F(BtaDmTest, bta_dm_determine_discovery_transport__BR_EDR) {
 }
 
 TEST_F(BtaDmTest, bta_dm_determine_discovery_transport__BLE__PUBLIC) {
-  tBTA_DM_SEARCH_CB& search_cb = bluetooth::legacy::testing::bta_dm_disc_search_cb();
-
-  mock_btm_client_interface.peer.BTM_ReadDevInfo = [](const RawAddress& remote_bda,
+  mock_btm_client_interface.peer.BTM_ReadDevInfo = [](const RawAddress& /*remote_bda*/,
                                                       tBT_DEVICE_TYPE* p_dev_type,
                                                       tBLE_ADDR_TYPE* p_addr_type) {
     *p_dev_type = BT_DEVICE_TYPE_BLE;
@@ -391,9 +381,7 @@ TEST_F(BtaDmTest, bta_dm_determine_discovery_transport__BLE__PUBLIC) {
 }
 
 TEST_F(BtaDmTest, bta_dm_determine_discovery_transport__DUMO) {
-  tBTA_DM_SEARCH_CB& search_cb = bluetooth::legacy::testing::bta_dm_disc_search_cb();
-
-  mock_btm_client_interface.peer.BTM_ReadDevInfo = [](const RawAddress& remote_bda,
+  mock_btm_client_interface.peer.BTM_ReadDevInfo = [](const RawAddress& /*remote_bda*/,
                                                       tBT_DEVICE_TYPE* p_dev_type,
                                                       tBLE_ADDR_TYPE* p_addr_type) {
     *p_dev_type = BT_DEVICE_TYPE_DUMO;
@@ -415,7 +403,7 @@ TEST_F(BtaDmTest, bta_dm_search_evt_text) {
   for (const auto& event : events) {
     ASSERT_STREQ(event.second.c_str(), bta_dm_search_evt_text(event.first).c_str());
   }
-  ASSERT_STREQ(base::StringPrintf("UNKNOWN[%hhu]", std::numeric_limits<uint8_t>::max()).c_str(),
+  ASSERT_STREQ(std::format("UNKNOWN[{}]", std::numeric_limits<uint8_t>::max()).c_str(),
                bta_dm_search_evt_text(
                        static_cast<tBTA_DM_SEARCH_EVT>(std::numeric_limits<uint8_t>::max()))
                        .c_str());
@@ -423,7 +411,7 @@ TEST_F(BtaDmTest, bta_dm_search_evt_text) {
 
 TEST_F(BtaDmTest, bta_dm_remote_name_cmpl) {
   reset_mock_btm_client_interface();
-  mock_btm_client_interface.db.BTM_InqDbRead = [](const RawAddress& bd_addr) -> tBTM_INQ_INFO* {
+  mock_btm_client_interface.db.BTM_InqDbRead = [](const RawAddress& /*bd_addr*/) -> tBTM_INQ_INFO* {
     inc_func_call_count("BTM_InqDbRead");
     return nullptr;
   };
@@ -461,22 +449,20 @@ TEST_F(BtaDmCustomAlarmTest, bta_dm_sniff_cback) {
   ASSERT_EQ(2, get_func_call_count("alarm_set_on_mloop"));
 }
 
-TEST_F(BtaDmCustomAlarmTest, sniff_offload_feature__test_sysprop) {
-  bool is_property_enabled = true;
-  test::mock::osi_properties::osi_property_get_bool.body =
-          [&](const char* key, bool default_value) -> int { return is_property_enabled; };
-
+TEST_F(BtaWithContextTest, sniff_offload_feature__test_sysprop) {
   // Expect not to trigger bta_dm_init_pm due to sysprop enabled
   // and reset the value of .srvc_id.
-  is_property_enabled = true;
-  bluetooth::legacy::testing::BTA_dm_on_hw_on();
-  ASSERT_EQ(0, bta_dm_cb.pm_timer[0].srvc_id[0]);
+  test::mock::osi_properties::osi_property_get_bool.return_value = true;
+  BTA_dm_on_hw_on();
+  EXPECT_EQ(0, bta_dm_cb.pm_timer[0].srvc_id[0]);
+  BTA_dm_on_hw_off();
 
   // Expect to trigger bta_dm_init_pm and init the value of .srvc_id to
   // BTA_ID_MAX due to sysprop disabled.
-  is_property_enabled = false;
-  bluetooth::legacy::testing::BTA_dm_on_hw_on();
-  ASSERT_EQ((uint8_t)BTA_ID_MAX, bta_dm_cb.pm_timer[0].srvc_id[0]);
+  test::mock::osi_properties::osi_property_get_bool.return_value = false;
+  BTA_dm_on_hw_on();
+  EXPECT_EQ((uint8_t)BTA_ID_MAX, bta_dm_cb.pm_timer[0].srvc_id[0]);
+  BTA_dm_on_hw_off();
 
   // Shouldn't crash even there's no active timer when calling
   // bta_dm_disable_pm.

@@ -20,6 +20,7 @@
 
 #include "bta/av/bta_av_int.h"
 #include "bta/hf_client/bta_hf_client_int.h"
+#include "btif/include/btif_av.h"
 #include "test/common/mock_functions.h"
 #include "test/mock/mock_osi_alarm.h"
 #include "test/mock/mock_stack_acl.h"
@@ -33,7 +34,7 @@ const RawAddress kRawAddress({0x11, 0x22, 0x33, 0x44, 0x55, 0x66});
 }  // namespace
 
 struct alarm_t {
-  alarm_t(const char* name) {}
+  alarm_t(const char* /*name*/) {}
   int any_value;
 };
 

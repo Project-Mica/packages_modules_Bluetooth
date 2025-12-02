@@ -19,11 +19,12 @@
 #include "adapter/bluetooth_test.h"
 
 #include <binder/ProcessState.h>
+#include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <mutex>
 
-#include "btcore/include/property.h"
-#include "types/raw_address.h"
+#include "osi/include/allocator.h"
 
 extern bt_interface_t bluetoothInterface;
 
@@ -35,12 +36,37 @@ namespace bttest {
 
 static BluetoothTest* instance = nullptr;
 
+static void property_free_array(bt_property_t* properties, size_t count) {
+  if (properties == NULL) {
+    return;
+  }
+
+  for (size_t i = 0; i < count; ++i) {
+    osi_free(properties[i].val);
+  }
+
+  osi_free(properties);
+}
+
+static bt_property_t* property_copy_array(const bt_property_t* properties, size_t count) {
+  bluetooth::log::assert_that(properties != NULL, "assert failed: properties != NULL");
+  bt_property_t* clone = static_cast<bt_property_t*>(osi_calloc(sizeof(bt_property_t) * count));
+
+  memcpy(&clone[0], &properties[0], sizeof(bt_property_t) * count);
+  for (size_t i = 0; i < count; ++i) {
+    clone[i].val = osi_calloc(clone[i].len);
+    memcpy(clone[i].val, properties[i].val, clone[i].len);
+  }
+
+  return clone;
+}
+
 void AdapterStateChangedCallback(bt_state_t new_state) {
   instance->state_ = new_state;
   semaphore_post(instance->adapter_state_changed_callback_sem_);
 }
 
-void AdapterPropertiesCallback(bt_status_t status, int num_properties,
+void AdapterPropertiesCallback(bt_status_t /*status*/, int num_properties,
                                bt_property_t* new_properties) {
   property_free_array(instance->last_changed_properties_, instance->properties_changed_count_);
   instance->last_changed_properties_ = property_copy_array(new_properties, num_properties);
@@ -48,8 +74,9 @@ void AdapterPropertiesCallback(bt_status_t status, int num_properties,
   semaphore_post(instance->adapter_properties_callback_sem_);
 }
 
-void RemoteDevicePropertiesCallback(bt_status_t status, RawAddress* remote_bd_addr,
-                                    int num_properties, bt_property_t* properties) {
+void RemoteDevicePropertiesCallback(bt_status_t /*status*/, RawAddress* remote_bd_addr,
+                                    uint8_t /*address_type*/, int num_properties,
+                                    bt_property_t* properties) {
   instance->curr_remote_device_ = *remote_bd_addr;
   property_free_array(instance->remote_device_last_changed_properties_,
                       instance->remote_device_properties_changed_count_);
@@ -86,7 +113,7 @@ void BluetoothTest::SetUp() {
   remove("/data/misc/bluedroid/bt_config.conf.encrypted-checksum");
 
   instance = this;
-  int status = bluetoothInterface.init(&callbacks, false, false, 0, nullptr, false, nullptr);
+  int status = bluetoothInterface.init(&callbacks, false, false, 0, false, "default");
   ASSERT_EQ(status, BT_STATUS_SUCCESS);
 }
 
@@ -96,8 +123,8 @@ void BluetoothTest::TearDown() {
 }
 
 void BluetoothTest::ClearSemaphore(btsemaphore& sem) {
-  while (sem.try_wait())
-    ;
+  while (sem.try_wait()) {
+  }
 }
 
 const bt_interface_t* BluetoothTest::bt_interface() { return &bluetoothInterface; }

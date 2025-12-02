@@ -19,6 +19,7 @@
  */
 
 #include "btif/include/core_callbacks.h"
+#include "btif/include/stack_manager_t.h"
 #include "osi/include/future.h"
 #include "test/common/core_interface.h"
 

@@ -21,6 +21,8 @@
 
 #include <base/functional/bind.h>
 #include <base/location.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 
 #include <cstdint>
 #include <memory>
@@ -28,8 +30,6 @@
 #include "bta/include/bta_jv_api.h"
 #include "stack/include/bt_hdr.h"
 #include "test/common/mock_functions.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 tBTA_JV_STATUS BTA_JvCreateRecordByUser(uint32_t /* rfcomm_slot_id */) {
   inc_func_call_count(__func__);
@@ -76,14 +76,16 @@ tBTA_JV_STATUS BTA_JvRfcommClose(uint32_t /* handle */, uint32_t /* rfcomm_slot_
 tBTA_JV_STATUS BTA_JvRfcommConnect(tBTA_SEC /* sec_mask */, uint8_t /* remote_scn */,
                                    const RawAddress& /* peer_bd_addr */,
                                    tBTA_JV_RFCOMM_CBACK* /* p_cback */,
-                                   uint32_t /* rfcomm_slot_id */) {
+                                   uint32_t /* rfcomm_slot_id */, RfcommCfgInfo /* cfg */,
+                                   uint32_t /* app_uid */, uint64_t /* sdp_duration_ms */) {
   inc_func_call_count(__func__);
   return tBTA_JV_STATUS::SUCCESS;
 }
 tBTA_JV_STATUS BTA_JvRfcommStartServer(tBTA_SEC /* sec_mask */, uint8_t /* local_scn */,
                                        uint8_t /* max_session */,
                                        tBTA_JV_RFCOMM_CBACK* /* p_cback */,
-                                       uint32_t /* rfcomm_slot_id */) {
+                                       uint32_t /* rfcomm_slot_id */, RfcommCfgInfo /* cfg */,
+                                       uint32_t /* app_uid */) {
   inc_func_call_count(__func__);
   return tBTA_JV_STATUS::SUCCESS;
 }
@@ -106,6 +108,7 @@ tBTA_JV_STATUS BTA_JvStartDiscovery(const RawAddress& /* bd_addr */, uint16_t /*
   inc_func_call_count(__func__);
   return tBTA_JV_STATUS::SUCCESS;
 }
+void BTA_JvCancelDiscovery(uint32_t /* rfcomm_slot_id */) { inc_func_call_count(__func__); }
 uint16_t BTA_JvRfcommGetPortHdl(uint32_t /* handle */) {
   inc_func_call_count(__func__);
   return 0;

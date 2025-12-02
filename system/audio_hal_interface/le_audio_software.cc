@@ -25,38 +25,39 @@
 #include <vector>
 
 #include "aidl/android/hardware/bluetooth/audio/AudioContext.h"
+#include "aidl/client_interface_aidl.h"
 #include "aidl/le_audio_software_aidl.h"
 #include "aidl/le_audio_utils.h"
 #include "bta/le_audio/codec_manager.h"
 #include "bta/le_audio/le_audio_types.h"
 #include "hal_version_manager.h"
 #include "hidl/le_audio_software_hidl.h"
-#include "os/log.h"
 #include "osi/include/properties.h"
 
 namespace bluetooth {
 namespace audio {
 
+using aidl::BluetoothAudioClientInterface;
+using aidl::GetAidlCodecIdFromStackFormat;
 using aidl::GetAidlLeAudioBroadcastConfigurationRequirementFromStackFormat;
 using aidl::GetAidlLeAudioDeviceCapabilitiesFromStackFormat;
 using aidl::GetAidlLeAudioUnicastConfigurationRequirementsFromStackFormat;
 using aidl::GetStackBroadcastConfigurationFromAidlFormat;
+using aidl::GetStackProviderInfoFromAidl;
 using aidl::GetStackUnicastConfigurationFromAidlFormat;
 
 namespace le_audio {
 
 namespace {
 
-using ::android::hardware::bluetooth::audio::V2_1::PcmParameters;
 using AudioConfiguration_2_1 = ::android::hardware::bluetooth::audio::V2_1::AudioConfiguration;
 using AudioConfigurationAIDL = ::aidl::android::hardware::bluetooth::audio::AudioConfiguration;
-using ::aidl::android::hardware::bluetooth::audio::AudioContext;
 using ::aidl::android::hardware::bluetooth::audio::IBluetoothAudioProvider;
 using ::aidl::android::hardware::bluetooth::audio::LatencyMode;
-using ::aidl::android::hardware::bluetooth::audio::LeAudioCodecConfiguration;
+using ::aidl::android::hardware::bluetooth::audio::SessionType;
 
 using ::bluetooth::le_audio::CodecManager;
-using ::bluetooth::le_audio::set_configurations::AudioSetConfiguration;
+using ::bluetooth::le_audio::types::AudioSetConfiguration;
 using ::bluetooth::le_audio::types::CodecLocation;
 }  // namespace
 
@@ -67,7 +68,7 @@ OffloadCapabilities get_offload_capabilities() {
   return aidl::le_audio::get_offload_capabilities();
 }
 
-aidl::BluetoothAudioSinkClientInterface* get_aidl_client_interface(bool is_broadcaster) {
+static aidl::BluetoothAudioSinkClientInterface* get_aidl_client_interface(bool is_broadcaster) {
   if (is_broadcaster) {
     return aidl::le_audio::LeAudioSinkTransport::interface_broadcast_;
   }
@@ -75,7 +76,7 @@ aidl::BluetoothAudioSinkClientInterface* get_aidl_client_interface(bool is_broad
   return aidl::le_audio::LeAudioSinkTransport::interface_unicast_;
 }
 
-aidl::le_audio::LeAudioSinkTransport* get_aidl_transport_instance(bool is_broadcaster) {
+static aidl::le_audio::LeAudioSinkTransport* get_aidl_transport_instance(bool is_broadcaster) {
   if (is_broadcaster) {
     return aidl::le_audio::LeAudioSinkTransport::instance_broadcast_;
   }
@@ -83,7 +84,7 @@ aidl::le_audio::LeAudioSinkTransport* get_aidl_transport_instance(bool is_broadc
   return aidl::le_audio::LeAudioSinkTransport::instance_unicast_;
 }
 
-bool is_aidl_offload_encoding_session(bool is_broadcaster) {
+static bool is_aidl_offload_encoding_session(bool is_broadcaster) {
   return get_aidl_client_interface(is_broadcaster)->GetTransportInstance()->GetSessionType() ==
                  aidl::SessionType::LE_AUDIO_HARDWARE_OFFLOAD_ENCODING_DATAPATH ||
          get_aidl_client_interface(is_broadcaster)->GetTransportInstance()->GetSessionType() ==
@@ -92,11 +93,6 @@ bool is_aidl_offload_encoding_session(bool is_broadcaster) {
 
 LeAudioClientInterface* LeAudioClientInterface::interface = nullptr;
 LeAudioClientInterface* LeAudioClientInterface::Get() {
-  if (osi_property_get_bool(BLUETOOTH_AUDIO_HAL_PROP_DISABLED, false)) {
-    log::error("BluetoothAudio HAL is disabled");
-    return nullptr;
-  }
-
   if (LeAudioClientInterface::interface == nullptr) {
     LeAudioClientInterface::interface = new LeAudioClientInterface();
   }
@@ -200,55 +196,6 @@ void LeAudioClientInterface::Sink::StartSession() {
 }
 
 void LeAudioClientInterface::Sink::ConfirmStreamingRequest() {
-  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
-    auto hidl_instance = hidl::le_audio::LeAudioSinkTransport::instance;
-    auto start_request_state = hidl_instance->GetStartRequestState();
-
-    switch (start_request_state) {
-      case StartRequestState::IDLE:
-        log::warn(", no pending start stream request");
-        return;
-      case StartRequestState::PENDING_BEFORE_RESUME:
-        log::info("Response before sending PENDING to audio HAL");
-        hidl_instance->SetStartRequestState(StartRequestState::CONFIRMED);
-        return;
-      case StartRequestState::PENDING_AFTER_RESUME:
-        log::info("Response after sending PENDING to audio HAL");
-        hidl_instance->ClearStartRequestState();
-        hidl::le_audio::LeAudioSinkTransport::interface->StreamStarted(
-                hidl::BluetoothAudioCtrlAck::SUCCESS_FINISHED);
-        return;
-      case StartRequestState::CONFIRMED:
-      case StartRequestState::CANCELED:
-        log::error("Invalid state, start stream already confirmed");
-        return;
-    }
-  }
-
-  auto aidl_instance = get_aidl_transport_instance(is_broadcaster_);
-  auto start_request_state = aidl_instance->GetStartRequestState();
-  switch (start_request_state) {
-    case StartRequestState::IDLE:
-      log::warn(", no pending start stream request");
-      return;
-    case StartRequestState::PENDING_BEFORE_RESUME:
-      log::info("Response before sending PENDING to audio HAL");
-      aidl_instance->SetStartRequestState(StartRequestState::CONFIRMED);
-      return;
-    case StartRequestState::PENDING_AFTER_RESUME:
-      log::info("Response after sending PENDING to audio HAL");
-      aidl_instance->ClearStartRequestState();
-      get_aidl_client_interface(is_broadcaster_)
-              ->StreamStarted(aidl::BluetoothAudioCtrlAck::SUCCESS_FINISHED);
-      return;
-    case StartRequestState::CONFIRMED:
-    case StartRequestState::CANCELED:
-      log::error("Invalid state, start stream already confirmed");
-      return;
-  }
-}
-
-void LeAudioClientInterface::Sink::ConfirmStreamingRequestV2() {
   auto lambda =
           [&](StartRequestState currect_start_request_state) -> std::pair<StartRequestState, bool> {
     switch (currect_start_request_state) {
@@ -286,54 +233,6 @@ void LeAudioClientInterface::Sink::ConfirmStreamingRequestV2() {
 }
 
 void LeAudioClientInterface::Sink::CancelStreamingRequest() {
-  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
-    auto hidl_instance = hidl::le_audio::LeAudioSinkTransport::instance;
-    auto start_request_state = hidl_instance->GetStartRequestState();
-    switch (start_request_state) {
-      case StartRequestState::IDLE:
-        log::warn(", no pending start stream request");
-        return;
-      case StartRequestState::PENDING_BEFORE_RESUME:
-        log::info("Response before sending PENDING to audio HAL");
-        hidl_instance->SetStartRequestState(StartRequestState::CANCELED);
-        return;
-      case StartRequestState::PENDING_AFTER_RESUME:
-        log::info("Response after sending PENDING to audio HAL");
-        hidl_instance->ClearStartRequestState();
-        hidl::le_audio::LeAudioSinkTransport::interface->StreamStarted(
-                hidl::BluetoothAudioCtrlAck::FAILURE);
-        return;
-      case StartRequestState::CONFIRMED:
-      case StartRequestState::CANCELED:
-        log::error("Invalid state, start stream already confirmed");
-        break;
-    }
-  }
-
-  auto aidl_instance = get_aidl_transport_instance(is_broadcaster_);
-  auto start_request_state = aidl_instance->GetStartRequestState();
-  switch (start_request_state) {
-    case StartRequestState::IDLE:
-      log::warn(", no pending start stream request");
-      return;
-    case StartRequestState::PENDING_BEFORE_RESUME:
-      log::info("Response before sending PENDING to audio HAL");
-      aidl_instance->SetStartRequestState(StartRequestState::CANCELED);
-      return;
-    case StartRequestState::PENDING_AFTER_RESUME:
-      log::info("Response after sending PENDING to audio HAL");
-      aidl_instance->ClearStartRequestState();
-      get_aidl_client_interface(is_broadcaster_)
-              ->StreamStarted(aidl::BluetoothAudioCtrlAck::FAILURE);
-      return;
-    case StartRequestState::CONFIRMED:
-    case StartRequestState::CANCELED:
-      log::error("Invalid state, start stream already confirmed");
-      break;
-  }
-}
-
-void LeAudioClientInterface::Sink::CancelStreamingRequestV2() {
   auto lambda =
           [&](StartRequestState currect_start_request_state) -> std::pair<StartRequestState, bool> {
     switch (currect_start_request_state) {
@@ -379,8 +278,35 @@ void LeAudioClientInterface::Sink::StopSession() {
   get_aidl_client_interface(is_broadcaster_)->EndSession();
 }
 
+static inline void dumpOffloadConfig(
+        const char* msg, const ::bluetooth::audio::aidl::AudioConfiguration& offload_hal_config) {
+  const auto offload_cfg_str = offload_hal_config.toString();
+
+  constexpr size_t linelimit = 940;
+  std::string_view str_view(offload_cfg_str);
+  for (size_t offset = 0; offset < offload_cfg_str.length(); offset += linelimit) {
+    log::debug("{} {}", offset ? "    > " : msg, str_view.substr(offset, linelimit));
+  }
+}
+
 void LeAudioClientInterface::Sink::UpdateAudioConfigToHal(
-        const ::bluetooth::le_audio::offload_config& offload_config) {
+        const ::bluetooth::le_audio::stream_config& offload_config) {
+  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
+    return;
+  }
+
+  if (is_broadcaster_ || !is_aidl_offload_encoding_session(is_broadcaster_)) {
+    return;
+  }
+
+  auto offload_hal_config = aidl::le_audio::stream_config_to_hal_audio_config(offload_config);
+  dumpOffloadConfig("Encoding config:", offload_hal_config);
+
+  get_aidl_client_interface(is_broadcaster_)->UpdateAudioConfig(offload_hal_config);
+}
+
+void LeAudioClientInterface::Sink::SetCodecPriority(
+        const ::bluetooth::le_audio::types::LeAudioCodecId& codecId, int32_t priority) {
   if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
     return;
   }
@@ -390,7 +316,7 @@ void LeAudioClientInterface::Sink::UpdateAudioConfigToHal(
   }
 
   get_aidl_client_interface(is_broadcaster_)
-          ->UpdateAudioConfig(aidl::le_audio::offload_config_to_hal_audio_config(offload_config));
+          ->SetCodecPriority(GetAidlCodecIdFromStackFormat(codecId), priority);
 }
 
 std::optional<::bluetooth::le_audio::broadcaster::BroadcastConfiguration>
@@ -419,7 +345,7 @@ LeAudioClientInterface::Sink::GetBroadcastConfig(
 
 // This API is for requesting a single configuration.
 // Note: We need a bulk API as well to get multiple configurations for caching
-std::optional<::bluetooth::le_audio::set_configurations::AudioSetConfiguration>
+std::optional<::bluetooth::le_audio::types::AudioSetConfiguration>
 LeAudioClientInterface::Sink::GetUnicastConfig(
         const ::bluetooth::le_audio::CodecManager::UnicastConfigurationRequirements& requirements)
         const {
@@ -432,7 +358,7 @@ LeAudioClientInterface::Sink::GetUnicastConfig(
   std::vector<IBluetoothAudioProvider::LeAudioConfigurationRequirement> reqs;
   reqs.push_back(GetAidlLeAudioUnicastConfigurationRequirementsFromStackFormat(
           requirements.audio_context_type, requirements.sink_requirements,
-          requirements.source_requirements));
+          requirements.source_requirements, requirements.flags));
 
   log::debug("Making an AIDL call");
   auto aidl_configs = get_aidl_client_interface(is_broadcaster_)
@@ -483,6 +409,17 @@ void LeAudioClientInterface::Sink::SuspendedForReconfiguration() {
 }
 
 void LeAudioClientInterface::Sink::ReconfigurationComplete() {
+  // This is needed only for AIDL since SuspendedForReconfiguration()
+  // already calls StreamSuspended(SUCCESS_FINISHED) for HIDL
+  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::AIDL) {
+    // FIXME: For now we have to workaround the missing API and use
+    //        StreamSuspended() with SUCCESS_FINISHED ack code.
+    get_aidl_client_interface(is_broadcaster_)
+            ->StreamSuspended(aidl::BluetoothAudioCtrlAck::SUCCESS_FINISHED);
+  }
+}
+
+void LeAudioClientInterface::Sink::StreamSuspended() {
   // This is needed only for AIDL since SuspendedForReconfiguration()
   // already calls StreamSuspended(SUCCESS_FINISHED) for HIDL
   if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::AIDL) {
@@ -596,56 +533,18 @@ void LeAudioClientInterface::Source::ReconfigurationComplete() {
   }
 }
 
-void LeAudioClientInterface::Source::ConfirmStreamingRequest() {
-  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
-    auto hidl_instance = hidl::le_audio::LeAudioSourceTransport::instance;
-    auto start_request_state = hidl_instance->GetStartRequestState();
-
-    switch (start_request_state) {
-      case StartRequestState::IDLE:
-        log::warn(", no pending start stream request");
-        return;
-      case StartRequestState::PENDING_BEFORE_RESUME:
-        log::info("Response before sending PENDING to audio HAL");
-        hidl_instance->SetStartRequestState(StartRequestState::CONFIRMED);
-        return;
-      case StartRequestState::PENDING_AFTER_RESUME:
-        log::info("Response after sending PENDING to audio HAL");
-        hidl_instance->ClearStartRequestState();
-        hidl::le_audio::LeAudioSourceTransport::interface->StreamStarted(
-                hidl::BluetoothAudioCtrlAck::SUCCESS_FINISHED);
-        return;
-      case StartRequestState::CONFIRMED:
-      case StartRequestState::CANCELED:
-        log::error("Invalid state, start stream already confirmed");
-        return;
-    }
-  }
-
-  auto aidl_instance = aidl::le_audio::LeAudioSourceTransport::instance;
-  auto start_request_state = aidl_instance->GetStartRequestState();
-  switch (start_request_state) {
-    case StartRequestState::IDLE:
-      log::warn(", no pending start stream request");
-      return;
-    case StartRequestState::PENDING_BEFORE_RESUME:
-      log::info("Response before sending PENDING to audio HAL");
-      aidl_instance->SetStartRequestState(StartRequestState::CONFIRMED);
-      return;
-    case StartRequestState::PENDING_AFTER_RESUME:
-      log::info("Response after sending PENDING to audio HAL");
-      aidl_instance->ClearStartRequestState();
-      aidl::le_audio::LeAudioSourceTransport::interface->StreamStarted(
-              aidl::BluetoothAudioCtrlAck::SUCCESS_FINISHED);
-      return;
-    case StartRequestState::CONFIRMED:
-    case StartRequestState::CANCELED:
-      log::error("Invalid state, start stream already confirmed");
-      return;
+void LeAudioClientInterface::Source::StreamSuspended() {
+  // This is needed only for AIDL since SuspendedForReconfiguration()
+  // already calls StreamSuspended(SUCCESS_FINISHED) for HIDL
+  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::AIDL) {
+    // FIXME: For now we have to workaround the missing API and use
+    //        StreamSuspended() with SUCCESS_FINISHED ack code.
+    aidl::le_audio::LeAudioSourceTransport::interface->StreamSuspended(
+            aidl::BluetoothAudioCtrlAck::SUCCESS_FINISHED);
   }
 }
 
-void LeAudioClientInterface::Source::ConfirmStreamingRequestV2() {
+void LeAudioClientInterface::Source::ConfirmStreamingRequest() {
   auto lambda =
           [&](StartRequestState currect_start_request_state) -> std::pair<StartRequestState, bool> {
     switch (currect_start_request_state) {
@@ -683,54 +582,6 @@ void LeAudioClientInterface::Source::ConfirmStreamingRequestV2() {
 }
 
 void LeAudioClientInterface::Source::CancelStreamingRequest() {
-  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
-    auto hidl_instance = hidl::le_audio::LeAudioSourceTransport::instance;
-    auto start_request_state = hidl_instance->GetStartRequestState();
-    switch (start_request_state) {
-      case StartRequestState::IDLE:
-        log::warn(", no pending start stream request");
-        return;
-      case StartRequestState::PENDING_BEFORE_RESUME:
-        log::info("Response before sending PENDING to audio HAL");
-        hidl_instance->SetStartRequestState(StartRequestState::CANCELED);
-        return;
-      case StartRequestState::PENDING_AFTER_RESUME:
-        log::info("Response after sending PENDING to audio HAL");
-        hidl_instance->ClearStartRequestState();
-        hidl::le_audio::LeAudioSourceTransport::interface->StreamStarted(
-                hidl::BluetoothAudioCtrlAck::FAILURE);
-        return;
-      case StartRequestState::CONFIRMED:
-      case StartRequestState::CANCELED:
-        log::error("Invalid state, start stream already confirmed");
-        break;
-    }
-  }
-
-  auto aidl_instance = aidl::le_audio::LeAudioSourceTransport::instance;
-  auto start_request_state = aidl_instance->GetStartRequestState();
-  switch (start_request_state) {
-    case StartRequestState::IDLE:
-      log::warn(", no pending start stream request");
-      return;
-    case StartRequestState::PENDING_BEFORE_RESUME:
-      log::info("Response before sending PENDING to audio HAL");
-      aidl_instance->SetStartRequestState(StartRequestState::CANCELED);
-      return;
-    case StartRequestState::PENDING_AFTER_RESUME:
-      log::info("Response after sending PENDING to audio HAL");
-      aidl_instance->ClearStartRequestState();
-      aidl::le_audio::LeAudioSourceTransport::interface->StreamStarted(
-              aidl::BluetoothAudioCtrlAck::FAILURE);
-      return;
-    case StartRequestState::CONFIRMED:
-    case StartRequestState::CANCELED:
-      log::error("Invalid state, start stream already confirmed");
-      break;
-  }
-}
-
-void LeAudioClientInterface::Source::CancelStreamingRequestV2() {
   auto lambda =
           [&](StartRequestState currect_start_request_state) -> std::pair<StartRequestState, bool> {
     switch (currect_start_request_state) {
@@ -778,7 +629,7 @@ void LeAudioClientInterface::Source::StopSession() {
 }
 
 void LeAudioClientInterface::Source::UpdateAudioConfigToHal(
-        const ::bluetooth::le_audio::offload_config& offload_config) {
+        const ::bluetooth::le_audio::stream_config& offload_config) {
   if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
     return;
   }
@@ -787,8 +638,26 @@ void LeAudioClientInterface::Source::UpdateAudioConfigToHal(
       aidl::SessionType::LE_AUDIO_HARDWARE_OFFLOAD_DECODING_DATAPATH) {
     return;
   }
-  aidl::le_audio::LeAudioSourceTransport::interface->UpdateAudioConfig(
-          aidl::le_audio::offload_config_to_hal_audio_config(offload_config));
+
+  auto offload_hal_config = aidl::le_audio::stream_config_to_hal_audio_config(offload_config);
+  dumpOffloadConfig("Decoding config:", offload_hal_config);
+
+  aidl::le_audio::LeAudioSourceTransport::interface->UpdateAudioConfig(offload_hal_config);
+}
+
+void LeAudioClientInterface::Source::SetCodecPriority(
+        const ::bluetooth::le_audio::types::LeAudioCodecId& codecId, int32_t priority) {
+  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
+    return;
+  }
+
+  if (aidl::le_audio::LeAudioSourceTransport::interface->GetTransportInstance()->GetSessionType() !=
+      aidl::SessionType::LE_AUDIO_HARDWARE_OFFLOAD_DECODING_DATAPATH) {
+    return;
+  }
+
+  aidl::le_audio::LeAudioSourceTransport::interface->SetCodecPriority(
+          GetAidlCodecIdFromStackFormat(codecId), priority);
 }
 
 size_t LeAudioClientInterface::Source::Write(const uint8_t* p_buf, uint32_t len) {
@@ -999,10 +868,6 @@ bool LeAudioClientInterface::ReleaseSource(LeAudioClientInterface::Source* sourc
 }
 
 void LeAudioClientInterface::SetAllowedDsaModes(DsaModes dsa_modes) {
-  if (!com::android::bluetooth::flags::leaudio_dynamic_spatial_audio()) {
-    return;
-  }
-
   if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::AIDL) {
     if (aidl::le_audio::LeAudioSinkTransport::interface_unicast_ == nullptr ||
         aidl::le_audio::LeAudioSinkTransport::instance_unicast_ == nullptr) {
@@ -1034,6 +899,26 @@ void LeAudioClientInterface::SetAllowedDsaModes(DsaModes dsa_modes) {
   }
 }
 
+std::optional<bluetooth::le_audio::ProviderInfo> LeAudioClientInterface::GetCodecConfigProviderInfo(
+        void) const {
+  if (HalVersionManager::GetHalTransport() != BluetoothAudioHalTransport::AIDL) {
+    log::error("Not using an AIDL HAL transport. Provider Info is not available.");
+    return std::nullopt;
+  }
+
+  auto encoding_provider_info = BluetoothAudioClientInterface::GetProviderInfo(
+          SessionType::LE_AUDIO_HARDWARE_OFFLOAD_ENCODING_DATAPATH, nullptr);
+
+  auto decoding_provider_info = BluetoothAudioClientInterface::GetProviderInfo(
+          SessionType::LE_AUDIO_HARDWARE_OFFLOAD_DECODING_DATAPATH, nullptr);
+
+  if (!encoding_provider_info.has_value() && !decoding_provider_info.has_value()) {
+    log::info("LE Audio offload codec extensibility is enabled, but the provider info is empty");
+    return std::nullopt;
+  }
+
+  return GetStackProviderInfoFromAidl(encoding_provider_info, decoding_provider_info);
+}
 }  // namespace le_audio
 }  // namespace audio
 }  // namespace bluetooth

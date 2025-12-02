@@ -16,40 +16,43 @@
 
 #define LOG_TAG "bt_shim_scanner"
 
-#include "le_scanning_manager.h"
+#include "main/shim/le_scanning_manager.h"
 
 #include <base/functional/bind.h>
 #include <base/threading/thread.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/uuid.h>
+#include <com_android_bluetooth_flags.h>
 #include <hardware/bluetooth.h>
 
 #include "btif/include/btif_common.h"
+#include "btif/include/btif_dm.h"
 #include "hci/address.h"
 #include "hci/le_scanning_manager.h"
-#if TARGET_FLOSS
 #include "hci/msft.h"
-#endif
 #include "include/hardware/ble_scanner.h"
 #include "main/shim/ble_scanner_interface_impl.h"
 #include "main/shim/entry.h"
 #include "main/shim/helpers.h"
-#include "main/shim/le_scanning_manager.h"
 #include "main/shim/shim.h"
+#include "main_thread.h"
+#include "stack/acl/acl.h"
 #include "stack/btm/btm_int_types.h"
+#include "stack/btm/internal/btm_api.h"
 #include "stack/include/advertise_data_parser.h"
+#include "stack/include/ble_hci_link_interface.h"
 #include "stack/include/bt_dev_class.h"
+#include "stack/include/btm_ble_addr.h"
 #include "stack/include/btm_log_history.h"
+#include "stack/include/btm_sec_api.h"
 #include "stack/include/btm_status.h"
 #include "storage/device.h"
 #include "storage/le_device.h"
 #include "storage/storage_module.h"
-#include "types/ble_address_with_type.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
-
-extern tBTM_CB btm_cb;
 
 namespace {
 constexpr char kBtmLogTag[] = "SCAN";
@@ -61,6 +64,11 @@ constexpr uint8_t kFilterLogicAnd = 0x01;
 constexpr uint8_t kLowestRssiValue = 129;
 constexpr uint16_t kAllowAllFilter = 0x00;
 constexpr uint16_t kListLogicOr = 0x01;
+constexpr uint8_t k1mPhyMask = 1;
+constexpr uint8_t kCodedPhyMask = 1 << 2;
+
+constexpr uint16_t kScannableMask = 1 << 1;
+constexpr uint16_t kScanResponseMask = 1 << 3;
 
 class DefaultScanningCallback : public ::ScanningCallbacks {
   void OnScannerRegistered(const bluetooth::Uuid /* app_uuid */, uint8_t /* scanner_id */,
@@ -113,31 +121,15 @@ private:
         static_cast<::ScanningCallbacks*>(&default_scanning_callback_);
 extern ::ScanningCallbacks* bluetooth::shim::default_scanning_callback;
 
-void btm_ble_process_adv_pkt_cont_for_inquiry(uint16_t event_type, tBLE_ADDR_TYPE address_type,
-                                              const RawAddress& raw_address, uint8_t primary_phy,
-                                              uint8_t secondary_phy, uint8_t advertising_sid,
-                                              int8_t tx_power, int8_t rssi,
-                                              uint16_t periodic_adv_int,
-                                              std::vector<uint8_t> advertising_data);
-
-extern void btif_dm_update_ble_remote_properties(const RawAddress& bd_addr, BD_NAME bd_name,
-                                                 DEV_CLASS dev_class, tBT_DEVICE_TYPE dev_type);
-
-void btm_ble_process_adv_addr(RawAddress& raw_address, tBLE_ADDR_TYPE* address_type);
-
-extern DEV_CLASS btm_ble_get_appearance_as_cod(std::vector<uint8_t> const& data);
-
 using bluetooth::shim::BleScannerInterfaceImpl;
 
 void BleScannerInterfaceImpl::Init() {
   log::info("init BleScannerInterfaceImpl");
   bluetooth::shim::GetScanning()->RegisterScanningCallback(this);
 
-#if TARGET_FLOSS
   if (bluetooth::shim::GetMsftExtensionManager()) {
     bluetooth::shim::GetMsftExtensionManager()->SetScanningCallback(this);
   }
-#endif
 }
 
 /** Registers a scanner with the stack */
@@ -166,12 +158,12 @@ void BleScannerInterfaceImpl::Scan(bool start) {
     btm_cb.ble_ctr_cb.set_ble_observe_active();
   } else if (!start && btm_cb.ble_ctr_cb.is_ble_observe_active()) {
     // stopped
-    const unsigned long long duration_timestamp =
+    const uint64_t duration_timestamp =
             timestamper_in_milliseconds.GetTimestamp() - btm_cb.neighbor.le_scan.start_time_ms;
-    BTM_LogHistory(kBtmLogTag, RawAddress::kEmpty, "Le scan stopped",
-                   base::StringPrintf("duration_s:%6.3f results:%-3lu",
-                                      (double)duration_timestamp / 1000.0,
-                                      btm_cb.neighbor.le_scan.results));
+    BTM_LogHistory(
+            kBtmLogTag, RawAddress::kEmpty, "Le scan stopped",
+            std::format("duration_s:{:6.3f} results:{:<3}", (double)duration_timestamp / 1000.0,
+                        btm_cb.neighbor.le_scan.results));
     btm_cb.ble_ctr_cb.reset_ble_observe();
     btm_cb.neighbor.le_scan = {};
   } else {
@@ -180,8 +172,12 @@ void BleScannerInterfaceImpl::Scan(bool start) {
     return;
   }
 
-  do_in_jni_thread(base::BindOnce(&BleScannerInterfaceImpl::AddressCache::init,
-                                  base::Unretained(&address_cache_)));
+  // TODO (b/432614634): When the flag remove_address_cache_from_ble_scanner is removed,
+  //                     also remove the AddressCache class entirely.
+  if (!com_android_bluetooth_flags_remove_address_cache_from_ble_scanner()) {
+    do_in_jni_thread(base::BindOnce(&BleScannerInterfaceImpl::AddressCache::init,
+                                    base::Unretained(&address_cache_)));
+  }
 }
 
 /** Setup scan filter params */
@@ -251,7 +247,6 @@ void BleScannerInterfaceImpl::ScanFilterEnable(bool enable, EnableCallback cb) {
   do_in_jni_thread(base::BindOnce(cb, action, btm_status_value(tBTM_STATUS::BTM_SUCCESS)));
 }
 
-#if TARGET_FLOSS
 /** Is MSFT Extension supported? */
 bool BleScannerInterfaceImpl::IsMsftSupported() {
   log::info("in shim layer");
@@ -292,13 +287,13 @@ void BleScannerInterfaceImpl::MsftAdvMonitorEnable(bool enable, MsftAdvMonitorEn
 void BleScannerInterfaceImpl::OnMsftAdvMonitorAdd(uint8_t monitor_handle,
                                                   bluetooth::hci::ErrorCode status) {
   log::info("in shim layer");
-  msft_callbacks_.Add.Run(monitor_handle, (uint8_t)status);
+  do_in_jni_thread(base::BindOnce(msft_callbacks_.Add, monitor_handle, (uint8_t)status));
 }
 
 /** Callback of removing MSFT filter */
 void BleScannerInterfaceImpl::OnMsftAdvMonitorRemove(bluetooth::hci::ErrorCode status) {
   log::info("in shim layer");
-  msft_callbacks_.Remove.Run((uint8_t)status);
+  do_in_jni_thread(base::BindOnce(msft_callbacks_.Remove, (uint8_t)status));
 }
 
 /** Callback of enabling / disabling MSFT scan filter */
@@ -310,42 +305,60 @@ void BleScannerInterfaceImpl::OnMsftAdvMonitorEnable(bool enable,
     bluetooth::shim::GetScanning()->SetScanFilterPolicy(
             enable ? bluetooth::hci::LeScanningFilterPolicy::FILTER_ACCEPT_LIST_ONLY
                    : bluetooth::hci::LeScanningFilterPolicy::ACCEPT_ALL);
+    msft_adv_monitor_enabled_ = enable;
   }
 
-  msft_callbacks_.Enable.Run((uint8_t)status);
+  do_in_jni_thread(base::BindOnce(msft_callbacks_.Enable, enable, (uint8_t)status));
 }
-#endif
 
 /** Sets the LE scan interval and window in units of N*0.625 msec */
-void BleScannerInterfaceImpl::SetScanParameters(int scanner_id, uint8_t scan_type,
-                                                int scan_interval, int scan_window, int scan_phy,
-                                                Callback /* cb */) {
-  log::info("in shim layer, scannerId={}", scanner_id);
-  if (BTM_BLE_ISVALID_PARAM(scan_interval, BTM_BLE_SCAN_INT_MIN, BTM_BLE_EXT_SCAN_INT_MAX) &&
-      BTM_BLE_ISVALID_PARAM(scan_window, BTM_BLE_SCAN_WIN_MIN, BTM_BLE_EXT_SCAN_WIN_MAX)) {
+void BleScannerInterfaceImpl::SetScanParameters(uint8_t scan_type, int scanner_id_1m,
+                                                int scan_interval_1m, int scan_window_1m,
+                                                int scanner_id_coded, int scan_interval_coded,
+                                                int scan_window_coded, int scan_phy) {
+  log::info("in shim layer, scannerId1m={}, scannerIdCoded={}", scanner_id_1m, scanner_id_coded);
+  bool validated = true;
+  // clear out any scan_phy bits that aren't valid
+  scan_phy = scan_phy & (k1mPhyMask | kCodedPhyMask);
+  if ((scan_phy & k1mPhyMask) != 0) {
+    validated =
+            BTM_BLE_ISVALID_PARAM(scan_interval_1m, BTM_BLE_SCAN_INT_MIN,
+                                  BTM_BLE_EXT_SCAN_INT_MAX) &&
+            BTM_BLE_ISVALID_PARAM(scan_window_1m, BTM_BLE_SCAN_WIN_MIN, BTM_BLE_EXT_SCAN_WIN_MAX);
+  }
+  if ((scan_phy & kCodedPhyMask) != 0) {
+    validated = validated &&
+                BTM_BLE_ISVALID_PARAM(scan_interval_coded, BTM_BLE_SCAN_INT_MIN,
+                                      BTM_BLE_EXT_SCAN_INT_MAX) &&
+                BTM_BLE_ISVALID_PARAM(scan_window_coded, BTM_BLE_SCAN_WIN_MIN,
+                                      BTM_BLE_EXT_SCAN_WIN_MAX);
+  }
+  if (validated) {
     btm_cb.ble_ctr_cb.inq_var.scan_type = BTM_BLE_SCAN_MODE_ACTI;
-    btm_cb.ble_ctr_cb.inq_var.scan_interval = scan_interval;
-    btm_cb.ble_ctr_cb.inq_var.scan_window = scan_window;
+    btm_cb.ble_ctr_cb.inq_var.scan_interval_1m = scan_interval_1m;
+    btm_cb.ble_ctr_cb.inq_var.scan_window_1m = scan_window_1m;
+    btm_cb.ble_ctr_cb.inq_var.scan_interval_coded = scan_interval_coded;
+    btm_cb.ble_ctr_cb.inq_var.scan_window_coded = scan_window_coded;
     btm_cb.ble_ctr_cb.inq_var.scan_phy = scan_phy;
   }
 
   bluetooth::shim::GetScanning()->SetScanParameters(
-          scanner_id, static_cast<bluetooth::hci::LeScanType>(scan_type), scan_interval,
-          scan_window, scan_phy);
+          static_cast<bluetooth::hci::LeScanType>(scan_type), scanner_id_1m, scan_interval_1m,
+          scan_window_1m, scanner_id_coded, scan_interval_coded, scan_window_coded, scan_phy);
 }
 
 /* Configure the batchscan storage */
-void BleScannerInterfaceImpl::BatchscanConfigStorage(int client_if, int batch_scan_full_max,
+void BleScannerInterfaceImpl::BatchScanConfigStorage(int client_if, int batch_scan_full_max,
                                                      int batch_scan_trunc_max,
                                                      int batch_scan_notify_threshold, Callback cb) {
   log::info("in shim layer");
-  bluetooth::shim::GetScanning()->BatchScanConifgStorage(batch_scan_full_max, batch_scan_trunc_max,
+  bluetooth::shim::GetScanning()->BatchScanConfigStorage(batch_scan_full_max, batch_scan_trunc_max,
                                                          batch_scan_notify_threshold, client_if);
   do_in_jni_thread(base::BindOnce(cb, btm_status_value(tBTM_STATUS::BTM_SUCCESS)));
 }
 
 /* Enable batchscan */
-void BleScannerInterfaceImpl::BatchscanEnable(int scan_mode, int scan_interval, int scan_window,
+void BleScannerInterfaceImpl::BatchScanEnable(int scan_mode, int scan_interval, int scan_window,
                                               int /* addr_type */, int discard_rule, Callback cb) {
   log::info("in shim layer");
   auto batch_scan_mode = static_cast<bluetooth::hci::BatchScanMode>(scan_mode);
@@ -356,27 +369,19 @@ void BleScannerInterfaceImpl::BatchscanEnable(int scan_mode, int scan_interval, 
 }
 
 /* Disable batchscan */
-void BleScannerInterfaceImpl::BatchscanDisable(Callback cb) {
+void BleScannerInterfaceImpl::BatchScanDisable(Callback cb) {
   log::info("in shim layer");
   bluetooth::shim::GetScanning()->BatchScanDisable();
   do_in_jni_thread(base::BindOnce(cb, btm_status_value(tBTM_STATUS::BTM_SUCCESS)));
 }
 
 /* Read out batchscan reports */
-void BleScannerInterfaceImpl::BatchscanReadReports(int client_if, int scan_mode) {
+void BleScannerInterfaceImpl::BatchScanReadReports(int client_if, int scan_mode) {
   log::info("in shim layer");
   auto batch_scan_mode = static_cast<bluetooth::hci::BatchScanMode>(scan_mode);
   auto scanner_id = static_cast<bluetooth::hci::ScannerId>(client_if);
   bluetooth::shim::GetScanning()->BatchScanReadReport(scanner_id, batch_scan_mode);
 }
-
-bool btm_random_pseudo_to_identity_addr(RawAddress* random_pseudo,
-                                        tBLE_ADDR_TYPE* p_identity_addr_type);
-
-bool btm_identity_addr_to_random_pseudo(RawAddress* bd_addr, tBLE_ADDR_TYPE* p_addr_type,
-                                        bool refresh);
-
-extern tACL_CONN* btm_acl_for_bda(const RawAddress& bd_addr, tBT_TRANSPORT transport);
 
 void BleScannerInterfaceImpl::StartSync(uint8_t sid, RawAddress address, uint16_t skip,
                                         uint16_t timeout, int reg_id) {
@@ -399,7 +404,7 @@ void BleScannerInterfaceImpl::StopSync(uint16_t handle) {
 
 void BleScannerInterfaceImpl::CancelCreateSync(uint8_t sid, RawAddress address) {
   log::info("in shim layer");
-  bluetooth::shim::GetScanning()->CancelCreateSync(sid, ToGdAddress(address));
+  bluetooth::shim::GetScanning()->CancelCreateSync(sid, address);
 }
 
 void BleScannerInterfaceImpl::TransferSync(RawAddress address, uint16_t service_data,
@@ -414,8 +419,8 @@ void BleScannerInterfaceImpl::TransferSync(RawAddress address, uint16_t service_
     return;
   }
 
-  bluetooth::shim::GetScanning()->TransferSync(ToGdAddress(address), p_acl->Handle(), service_data,
-                                               sync_handle, pa_source);
+  bluetooth::shim::GetScanning()->TransferSync(address, p_acl->Handle(), service_data, sync_handle,
+                                               pa_source);
 }
 
 void BleScannerInterfaceImpl::TransferSetInfo(RawAddress address, uint16_t service_data,
@@ -430,14 +435,14 @@ void BleScannerInterfaceImpl::TransferSetInfo(RawAddress address, uint16_t servi
     return;
   }
 
-  bluetooth::shim::GetScanning()->TransferSetInfo(ToGdAddress(address), p_acl->Handle(),
-                                                  service_data, adv_handle, pa_source);
+  bluetooth::shim::GetScanning()->TransferSetInfo(address, p_acl->Handle(), service_data,
+                                                  adv_handle, pa_source);
 }
 
 void BleScannerInterfaceImpl::SyncTxParameters(RawAddress addr, uint8_t mode, uint16_t skip,
                                                uint16_t timeout, int reg_id) {
   log::info("in shim layer");
-  bluetooth::shim::GetScanning()->SyncTxParameters(ToGdAddress(addr), mode, skip, timeout, reg_id);
+  bluetooth::shim::GetScanning()->SyncTxParameters(addr, mode, skip, timeout, reg_id);
 }
 
 void BleScannerInterfaceImpl::RegisterCallbacks(ScanningCallbacks* callbacks) {
@@ -459,23 +464,27 @@ void BleScannerInterfaceImpl::OnSetScannerParameterComplete(bluetooth::hci::Scan
                                   base::Unretained(scanning_callbacks_), scanner_id, status));
 }
 
-void BleScannerInterfaceImpl::OnScanResult(uint16_t event_type, uint8_t address_type,
-                                           bluetooth::hci::Address address, uint8_t primary_phy,
-                                           uint8_t secondary_phy, uint8_t advertising_sid,
-                                           int8_t tx_power, int8_t rssi,
-                                           uint16_t periodic_advertising_interval,
-                                           std::vector<uint8_t> advertising_data) {
+void BleScannerInterfaceImpl::on_scan_result(uint16_t event_type, uint8_t address_type,
+                                             bluetooth::hci::Address address, uint8_t primary_phy,
+                                             uint8_t secondary_phy, uint8_t advertising_sid,
+                                             int8_t tx_power, int8_t rssi,
+                                             uint16_t periodic_advertising_interval,
+                                             std::vector<uint8_t> advertising_data) {
   RawAddress raw_address = ToRawAddress(address);
   tBLE_ADDR_TYPE ble_addr_type = to_ble_addr_type(address_type);
 
   btm_cb.neighbor.le_scan.results++;
-  if (ble_addr_type != BLE_ADDR_ANONYMOUS) {
+  if (!com_android_bluetooth_flags_resolve_address_for_adv_report() &&
+      ble_addr_type != BLE_ADDR_ANONYMOUS) {
     btm_ble_process_adv_addr(raw_address, &ble_addr_type);
   }
 
-  do_in_jni_thread(base::BindOnce(&BleScannerInterfaceImpl::handle_remote_properties,
-                                  base::Unretained(this), raw_address, ble_addr_type,
-                                  advertising_data));
+  // Do not update device properties of already bonded devices.
+  if (!BTM_IsBonded(raw_address)) {
+    do_in_jni_thread(base::BindOnce(&BleScannerInterfaceImpl::handle_remote_properties,
+                                    base::Unretained(this), raw_address, ble_addr_type,
+                                    advertising_data));
+  }
 
   do_in_jni_thread(base::BindOnce(
           &ScanningCallbacks::OnScanResult, base::Unretained(scanning_callbacks_), event_type,
@@ -483,9 +492,24 @@ void BleScannerInterfaceImpl::OnScanResult(uint16_t event_type, uint8_t address_
           advertising_sid, tx_power, rssi, periodic_advertising_interval, advertising_data));
 
   // TODO: Remove when StartInquiry in GD part implemented
-  btm_ble_process_adv_pkt_cont_for_inquiry(event_type, ble_addr_type, raw_address, primary_phy,
-                                           secondary_phy, advertising_sid, tx_power, rssi,
-                                           periodic_advertising_interval, advertising_data);
+  if (!com_android_bluetooth_flags_support_passive_scanning() || !(event_type & kScannableMask) ||
+      (event_type & kScanResponseMask) || msft_adv_monitor_enabled_) {
+    btm_ble_process_adv_pkt_cont_for_inquiry(event_type, ble_addr_type, raw_address, primary_phy,
+                                             secondary_phy, advertising_sid, tx_power, rssi,
+                                             periodic_advertising_interval, advertising_data);
+  }
+}
+
+void BleScannerInterfaceImpl::OnScanResult(uint16_t event_type, uint8_t address_type,
+                                           bluetooth::hci::Address address, uint8_t primary_phy,
+                                           uint8_t secondary_phy, uint8_t advertising_sid,
+                                           int8_t tx_power, int8_t rssi,
+                                           uint16_t periodic_advertising_interval,
+                                           std::vector<uint8_t> advertising_data) {
+  do_in_main_thread(base::BindOnce(&BleScannerInterfaceImpl::on_scan_result, base::Unretained(this),
+                                   event_type, address_type, address, primary_phy, secondary_phy,
+                                   advertising_sid, tx_power, rssi, periodic_advertising_interval,
+                                   advertising_data));
 }
 
 void BleScannerInterfaceImpl::OnTrackAdvFoundLost(
@@ -592,7 +616,7 @@ bool BleScannerInterfaceImpl::parse_filter_command(
         ApcfCommand apcf_command) {
   advertising_packet_content_filter_command.filter_type =
           static_cast<bluetooth::hci::ApcfFilterType>(apcf_command.type);
-  bluetooth::hci::Address address = ToGdAddress(apcf_command.address);
+  bluetooth::hci::Address address = apcf_command.address;
   advertising_packet_content_filter_command.address = address;
   advertising_packet_content_filter_command.application_address_type =
           static_cast<bluetooth::hci::ApcfApplicationAddressType>(apcf_command.addr_type);
@@ -666,7 +690,7 @@ void BleScannerInterfaceImpl::handle_remote_properties(RawAddress bd_addr, tBLE_
     return;
   }
 
-  // skip anonymous advertisment
+  // skip anonymous advertisement
   if (addr_type == BLE_ADDR_ANONYMOUS) {
     return;
   }
@@ -695,8 +719,11 @@ void BleScannerInterfaceImpl::handle_remote_properties(RawAddress bd_addr, tBLE_
 
   // update device name
   if (p_eir_remote_name) {
-    if (!address_cache_.find(bd_addr)) {
-      address_cache_.add(bd_addr);
+    if (com_android_bluetooth_flags_remove_address_cache_from_ble_scanner() ||
+        !address_cache_.find(bd_addr)) {
+      if (!com_android_bluetooth_flags_remove_address_cache_from_ble_scanner()) {
+        address_cache_.add(bd_addr);
+      }
 
       if (remote_name_len > BD_NAME_LEN + 1 ||
           (remote_name_len == BD_NAME_LEN + 1 && p_eir_remote_name[BD_NAME_LEN] != '\0')) {
@@ -708,17 +735,17 @@ void BleScannerInterfaceImpl::handle_remote_properties(RawAddress bd_addr, tBLE_
       if (remote_name_len < BD_NAME_LEN + 1) {
         bdname.name[remote_name_len] = '\0';
       }
-      btif_dm_update_ble_remote_properties(bd_addr, bdname.name, kDevClassEmpty, device_type);
+      btif_update_remote_properties(bd_addr, bdname.name, kDevClassEmpty, device_type);
     }
   }
 
   DEV_CLASS dev_class = btm_ble_get_appearance_as_cod(advertising_data);
   if (dev_class != kDevClassUnclassified) {
-    btif_dm_update_ble_remote_properties(bd_addr, bdname.name, dev_class, device_type);
+    btif_update_remote_properties(bd_addr, bdname.name, dev_class, device_type);
   }
 
   auto* storage_module = bluetooth::shim::GetStorage();
-  bluetooth::hci::Address address = ToGdAddress(bd_addr);
+  bluetooth::hci::Address address = bd_addr;
 
   // update device type
   auto mutation = storage_module->Modify();
@@ -753,9 +780,8 @@ void BleScannerInterfaceImpl::AddressCache::init(void) {
   remote_bdaddr_cache_ordered_ = {};
 }
 
-BleScannerInterfaceImpl* bt_le_scanner_instance = nullptr;
-
 BleScannerInterface* bluetooth::shim::get_ble_scanner_instance() {
+  static BleScannerInterfaceImpl* bt_le_scanner_instance = nullptr;
   if (bt_le_scanner_instance == nullptr) {
     bt_le_scanner_instance = new BleScannerInterfaceImpl();
   }
@@ -833,13 +859,13 @@ void bluetooth::shim::set_target_announcements_filter(bool enable) {
   bluetooth::hci::AdvertisingPacketContentFilterCommand cap_filter{};
   cap_filter.filter_type = bluetooth::hci::ApcfFilterType::SERVICE_DATA;
   cap_filter.data = {0x53, 0x18, 0x01};
-  cap_filter.data_mask = {0x53, 0x18, 0xFF};
+  cap_filter.data_mask = {0xFF, 0xFF, 0xFF};
   cap_bap_filter.push_back(cap_filter);
 
   bluetooth::hci::AdvertisingPacketContentFilterCommand bap_filter{};
   bap_filter.filter_type = bluetooth::hci::ApcfFilterType::SERVICE_DATA;
   bap_filter.data = {0x4e, 0x18, 0x01};
-  bap_filter.data_mask = {0x4e, 0x18, 0xFF};
+  bap_filter.data_mask = {0xFF, 0xFF, 0xFF};
 
   cap_bap_filter.push_back(bap_filter);
   bluetooth::shim::GetScanning()->ScanFilterAdd(filter_index, cap_bap_filter);

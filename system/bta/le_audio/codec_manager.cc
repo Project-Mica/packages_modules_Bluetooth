@@ -19,19 +19,38 @@
 #include <bluetooth/log.h>
 #include <com_android_bluetooth_flags.h>
 
+#include <algorithm>
 #include <bitset>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <ostream>
 #include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "audio_hal_client/audio_hal_client.h"
+#include "audio_hal_interface/le_audio_software.h"
 #include "broadcaster/broadcast_configuration_provider.h"
 #include "broadcaster/broadcaster_types.h"
-#include "hci/controller_interface.h"
+#include "bta_le_audio_api.h"
+#include "btm_iso_api_types.h"
+#include "common/strings.h"
+#include "gmap_client.h"
+#include "gmap_server.h"
+#include "hardware/bt_le_audio.h"
+#include "hci/controller.h"
+#include "hci/hci_packets.h"
 #include "le_audio/le_audio_types.h"
 #include "le_audio_set_configuration_provider.h"
 #include "le_audio_utils.h"
+#include "le_audio_vendor_codec.h"
 #include "main/shim/entry.h"
-#include "os/log.h"
 #include "osi/include/properties.h"
 #include "stack/include/hcimsgs.h"
 
@@ -43,12 +62,11 @@ using bluetooth::le_audio::CodecManager;
 using bluetooth::le_audio::types::CodecLocation;
 using bluetooth::legacy::hci::GetInterface;
 
-using bluetooth::le_audio::AudioSetConfigurationProvider;
 using bluetooth::le_audio::btle_audio_codec_config_t;
 using bluetooth::le_audio::btle_audio_codec_index_t;
-using bluetooth::le_audio::set_configurations::AseConfiguration;
-using bluetooth::le_audio::set_configurations::AudioSetConfiguration;
-using bluetooth::le_audio::set_configurations::AudioSetConfigurations;
+using bluetooth::le_audio::types::AseConfiguration;
+using bluetooth::le_audio::types::AudioSetConfiguration;
+using bluetooth::le_audio::types::AudioSetConfigurations;
 
 typedef struct offloader_stream_maps {
   std::vector<bluetooth::le_audio::stream_map_info> streams_map_target;
@@ -106,35 +124,73 @@ public:
       return;
     }
 
+    log::info("LeAudioCodecManagerImpl: configure_data_path for encode");
+    ConfigureDataPath(hci_data_direction_t::HOST_TO_CONTROLLER, kIsoDataPathPlatformDefault, {});
+
+    log::info("LeAudioCodecManagerImpl: configure_data_path for decode");
+    ConfigureDataPath(hci_data_direction_t::CONTROLLER_TO_HOST, kIsoDataPathPlatformDefault, {});
+
+    SetCodecLocation(CodecLocation::ADSP);
+  }
+
+  void ConfigureDataPath(hci_data_direction_t direction, uint8_t dataPathId,
+                         std::vector<uint8_t> dataPathConfig) const {
     if (!bluetooth::shim::GetController()->IsSupported(
                 bluetooth::hci::OpCode::CONFIGURE_DATA_PATH)) {
       log::warn("Controller does not support config data path command");
       return;
     }
 
-    log::info("LeAudioCodecManagerImpl: configure_data_path for encode");
-    GetInterface().ConfigureDataPath(hci_data_direction_t::HOST_TO_CONTROLLER,
-                                     kIsoDataPathPlatformDefault, {});
-    GetInterface().ConfigureDataPath(hci_data_direction_t::CONTROLLER_TO_HOST,
-                                     kIsoDataPathPlatformDefault, {});
-    SetCodecLocation(CodecLocation::ADSP);
+    log::debug("direction: {}, dataPathId: {}, dataPathConfig: {}", static_cast<int>(direction),
+               +dataPathId, bluetooth::common::ToHexString(dataPathConfig));
+
+    // Avoid reconfiguring to the same data path
+    static std::map<hci_data_direction_t, std::pair<uint8_t, std::vector<uint8_t>>>
+            configured_data_path = {};
+    if (configured_data_path.count(direction)) {
+      auto& dataPath = configured_data_path.at(direction);
+      if ((dataPath.first == dataPathId) && (dataPath.second == dataPathConfig)) {
+        log::debug("Data path for direction {} already configured to {}",
+                   static_cast<int>(direction), +dataPathId);
+        return;
+      }
+    }
+
+    GetInterface().ConfigureDataPath(direction, dataPathId, dataPathConfig);
+    configured_data_path[direction] = std::make_pair<>(dataPathId, dataPathConfig);
   }
+
   void start(const std::vector<btle_audio_codec_config_t>& offloading_preference) {
     dual_bidirection_swb_supported_ =
             osi_property_get_bool("bluetooth.leaudio.dual_bidirection_swb.supported", false);
     bluetooth::le_audio::AudioSetConfigurationProvider::Initialize(GetCodecLocation());
     UpdateOffloadCapability(offloading_preference);
+
+    if (IsUsingCodecExtensibility()) {
+      codec_provider_info_ =
+              audio::le_audio::LeAudioClientInterface::Get()->GetCodecConfigProviderInfo();
+      if (codec_provider_info_.has_value() && codec_provider_info_->allowAsymmetric &&
+          codec_provider_info_->lowLatency) {
+        GmapClient::UpdateGmapOffloaderSupport(true);
+        GmapServer::UpdateGmapOffloaderSupport(true);
+        log::debug("Asymmetric configuration supported. Enabling offloader GMAP support.");
+      } else {
+        log::debug("Asymmetric configurations not supported. Not enabling offloader GMAP support.");
+      }
+    }
   }
   ~codec_manager_impl() {
     if (GetCodecLocation() != CodecLocation::HOST) {
-      GetInterface().ConfigureDataPath(hci_data_direction_t::HOST_TO_CONTROLLER, kIsoDataPathHci,
-                                       {});
-      GetInterface().ConfigureDataPath(hci_data_direction_t::CONTROLLER_TO_HOST, kIsoDataPathHci,
-                                       {});
+      ConfigureDataPath(hci_data_direction_t::HOST_TO_CONTROLLER, kIsoDataPathHci, {});
+      ConfigureDataPath(hci_data_direction_t::CONTROLLER_TO_HOST, kIsoDataPathHci, {});
     }
     bluetooth::le_audio::AudioSetConfigurationProvider::Cleanup();
   }
   CodecLocation GetCodecLocation(void) const { return codec_location_; }
+
+  std::optional<ProviderInfo> GetCodecConfigProviderInfo(void) const {
+    return codec_provider_info_;
+  }
 
   bool IsDualBiDirSwbSupported(void) const {
     if (GetCodecLocation() == CodecLocation::ADSP) {
@@ -156,47 +212,209 @@ public:
     return codec_input_capa;
   }
 
+  static bool IsKnownCodec(const types::LeAudioCodecId& codec_id) {
+    switch (codec_id.coding_format) {
+      case types::kLeAudioCodingFormatLC3:
+        return true;
+      case types::kLeAudioCodingFormatVendorSpecific:
+        return vendor::IsKnownCodec(codec_id);
+    }
+    return false;
+  }
+
+  static void FillRemoteCoreCapabilityToBtLeAudioCodecConfigs(
+          const struct types::acs_ac_record& record,
+          std::vector<bluetooth::le_audio::btle_audio_codec_config_t>& vec) {
+    // handle the non-vendor codecs with Ltv formatted capabilities
+    if (!utils::IsCodecUsingLtvFormat(record.codec_id)) {
+      log::warn(
+              "Unknown codec capability format. Unable to report known codec "
+              "parameters.");
+      return;
+    }
+    log::assert_that(!record.codec_spec_caps.IsEmpty(),
+                     "Codec specific capabilities are not parsed appropriately.");
+
+    const struct types::LeAudioCoreCodecCapabilities capa =
+            record.codec_spec_caps.GetAsCoreCodecCapabilities();
+    for (uint8_t freq_bit = codec_spec_conf::kLeAudioSamplingFreq8000Hz;
+         freq_bit <= codec_spec_conf::kLeAudioSamplingFreq384000Hz; freq_bit++) {
+      if (!capa.IsSamplingFrequencyConfigSupported(freq_bit)) {
+        continue;
+      }
+      for (uint8_t fd_bit = codec_spec_conf::kLeAudioCodecFrameDur7500us;
+           fd_bit <= codec_spec_conf::kLeAudioCodecFrameDur10000us; fd_bit++) {
+        if (!capa.IsFrameDurationConfigSupported(fd_bit)) {
+          continue;
+        }
+        if (!capa.HasSupportedAudioChannelCounts()) {
+          bluetooth::le_audio::btle_audio_codec_config_t config = {
+                  .codec_type = utils::translateLeAudioCodecIdToCodecType(
+                          record.codec_id,
+                          types::LeAudioCoreCodecConfig::GetSamplingFrequencyHz(freq_bit)),
+                  .sample_rate = utils::translateToBtLeAudioCodecConfigSampleRate(
+                          types::LeAudioCoreCodecConfig::GetSamplingFrequencyHz(freq_bit)),
+                  .bits_per_sample = utils::translateToBtLeAudioCodecConfigBitPerSample(16),
+                  .channel_count = utils::translateToBtLeAudioCodecConfigChannelCount(1),
+                  .frame_duration = utils::translateToBtLeAudioCodecConfigFrameDuration(
+                          types::LeAudioCoreCodecConfig::GetFrameDurationUs(fd_bit)),
+          };
+          vec.push_back(config);
+        } else {
+          for (int chan_bit = 1; chan_bit <= 2; chan_bit++) {
+            if (!capa.IsAudioChannelCountsSupported(chan_bit)) {
+              continue;
+            }
+
+            bluetooth::le_audio::btle_audio_codec_config_t config = {
+                    .codec_type = utils::translateLeAudioCodecIdToCodecType(
+                            record.codec_id,
+                            types::LeAudioCoreCodecConfig::GetSamplingFrequencyHz(freq_bit)),
+                    .sample_rate = utils::translateToBtLeAudioCodecConfigSampleRate(
+                            types::LeAudioCoreCodecConfig::GetSamplingFrequencyHz(freq_bit)),
+                    .bits_per_sample = utils::translateToBtLeAudioCodecConfigBitPerSample(16),
+                    .channel_count = utils::translateToBtLeAudioCodecConfigChannelCount(chan_bit),
+                    .frame_duration = utils::translateToBtLeAudioCodecConfigFrameDuration(
+                            types::LeAudioCoreCodecConfig::GetFrameDurationUs(fd_bit)),
+            };
+            vec.push_back(config);
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<bluetooth::le_audio::btle_audio_codec_config_t> GetRemoteAudioCodecCapa(
+          const bluetooth::le_audio::types::PublishedAudioCapabilities& pacs) const {
+    std::vector<bluetooth::le_audio::btle_audio_codec_config_t> vec;
+    for (auto& [_, pacs_record] : pacs) {
+      for (auto& pac : pacs_record) {
+        if (!IsKnownCodec(pac.codec_id)) {
+          log::warn("Unknown PAC records format for codec: {}", common::ToString(pac.codec_id));
+          continue;
+        }
+
+        if (pac.codec_id.coding_format == types::kLeAudioCodingFormatVendorSpecific) {
+          // TODO(b/416662050): Ask BT Audio HAL about the vendor codec details instead of trying to
+          // parse the vendor buffers in the BT stack.
+          vendor::FillRemoteCapabilityToBtLeAudioCodecConfigs(pac.codec_id, pac.codec_spec_caps_raw,
+                                                              vec);
+        } else {
+          FillRemoteCoreCapabilityToBtLeAudioCodecConfigs(pac, vec);
+        }
+      }
+    }
+    return vec;
+  }
+
   void UpdateActiveAudioConfig(
           const types::BidirectionalPair<stream_parameters>& stream_params,
-          types::BidirectionalPair<uint16_t> delays_ms,
-          std::function<void(const offload_config& config, uint8_t direction)> update_receiver) {
+          std::function<void(const stream_config& config, uint8_t direction)> update_receiver,
+          uint8_t remote_directions_to_update, bool force_update) {
     if (GetCodecLocation() != bluetooth::le_audio::types::CodecLocation::ADSP) {
       return;
     }
 
     for (auto direction : {bluetooth::le_audio::types::kLeAudioDirectionSink,
                            bluetooth::le_audio::types::kLeAudioDirectionSource}) {
-      auto& stream_map = offloader_stream_maps.get(direction);
-      if (!stream_map.has_changed && !stream_map.is_initial) {
-        continue;
-      }
-      if (stream_params.get(direction).stream_locations.empty()) {
+      /* Update only the requested directions */
+      if ((remote_directions_to_update & direction) != direction) {
         continue;
       }
 
-      bluetooth::le_audio::offload_config unicast_cfg = {
-              .stream_map = (stream_map.is_initial || LeAudioHalVerifier::SupportsStreamActiveApi())
-                                    ? stream_map.streams_map_target
-                                    : stream_map.streams_map_current,
-              // TODO: set the default value 16 for now, would change it if we
-              // support mode bits_per_sample
-              .bits_per_sample = 16,
-              .sampling_rate = stream_params.get(direction).sample_frequency_hz,
-              .frame_duration = stream_params.get(direction).frame_duration_us,
-              .octets_per_frame = stream_params.get(direction).octets_per_codec_frame,
-              .blocks_per_sdu = stream_params.get(direction).codec_frames_blocks_per_sdu,
-              .peer_delay_ms = delays_ms.get(direction),
-      };
+      auto& stream_map = offloader_stream_maps.get(direction);
+      if (!force_update && !stream_map.has_changed && !stream_map.is_initial) {
+        log::warn("unexpected call for direction {}, stream_map.has_changed {}", direction,
+                  stream_map.has_changed, stream_map.is_initial);
+        continue;
+      }
+      if (stream_params.get(direction).stream_config.stream_map.empty()) {
+        log::warn("unexpected call, stream is empty for direction {}, ", direction);
+        continue;
+      }
+
+      auto unicast_cfg = stream_params.get(direction).stream_config;
+      unicast_cfg.stream_map =
+              (stream_map.is_initial || LeAudioHalVerifier::SupportsStreamActiveApi())
+                      ? stream_map.streams_map_target
+                      : stream_map.streams_map_current;
       update_receiver(unicast_cfg, direction);
       stream_map.is_initial = false;
+      stream_map.has_changed = false;
+    }
+  }
+
+  void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config,
+                              uint8_t remote_direction) const {
+    if ((remote_direction & bluetooth::le_audio::types::kLeAudioDirectionSink) &&
+        unicast_local_source_hal_client) {
+      unicast_local_source_hal_client->UpdateAudioConfigToHal(config);
+    }
+    if ((remote_direction & bluetooth::le_audio::types::kLeAudioDirectionSource) &&
+        unicast_local_sink_hal_client) {
+      unicast_local_sink_hal_client->UpdateAudioConfigToHal(config);
+    }
+  }
+
+  void UpdateSelectedCodecConfig(
+          const ::bluetooth::le_audio::types::AudioSetConfiguration& audio_set_conf) const {
+    if (GetCodecLocation() != bluetooth::le_audio::types::CodecLocation::ADSP) {
+      return;
+    }
+
+    if (!codec_provider_info_.has_value()) {
+      log::debug("Codec extensions not enabled");
+      return;
+    }
+
+    log::debug("isMulticodecSupported: {}", codec_provider_info_->isMulticodecSupported);
+
+    if (!codec_provider_info_->isMulticodecSupported) {
+      log::debug("UpdateSelectedCodecConfig is not supported by the HAL");
+      return;
+    }
+
+    if (!com_android_bluetooth_flags_leaudio_add_opus_hi_res_codec_type()) {
+      log::verbose("Skipped due to disabled `leaudio_add_opus_hi_res_codec_type` flag.");
+      return;
+    }
+
+    // Since `offloader_stream_maps` may not be populated yet due to CISes not yet being allocated
+    // for the audio channels, we can send only the codec information now and update the stream map
+    // later, when the CISes are
+    for (auto remote_direction : {bluetooth::le_audio::types::kLeAudioDirectionSink,
+                                  bluetooth::le_audio::types::kLeAudioDirectionSource}) {
+      auto const& configs = audio_set_conf.confs.get(remote_direction);
+      if (configs.empty()) {
+        continue;
+      }
+
+      bluetooth::le_audio::stream_config config;
+      for (auto const& ase_cfg : configs) {
+        log::debug("Update before session resumes. Freq:{}",
+                   ase_cfg.codec.GetSamplingFrequencyHz());
+
+        // Currently there is no CISes bound to the channels yet - send only the codec information
+        const uint8_t stream_handle = 0;
+        const auto channel_allocation =
+                AdjustAllocationForOffloader(ase_cfg.codec.GetAudioChannelAllocation());
+        bluetooth::le_audio::stream_map_info map_info(stream_handle, channel_allocation, false);
+
+        map_info.codec_config = ase_cfg.codec;
+        config.stream_map.push_back(map_info);
+        config.sampling_frequency_hz = ase_cfg.codec.GetSamplingFrequencyHz();
+      }
+
+      UpdateAudioConfigToHal(config, remote_direction);
     }
   }
 
   bool UpdateActiveUnicastAudioHalClient(LeAudioSourceAudioHalClient* source_unicast_client,
                                          LeAudioSinkAudioHalClient* sink_unicast_client,
                                          bool is_active) {
-    log::debug("local_source: {}, local_sink: {}, is_active: {}", fmt::ptr(source_unicast_client),
-               fmt::ptr(sink_unicast_client), is_active);
+    log::debug("local_source: {}, local_sink: {}, is_active: {}",
+               std::format_ptr(source_unicast_client), std::format_ptr(sink_unicast_client),
+               is_active);
 
     if (source_unicast_client == nullptr && sink_unicast_client == nullptr) {
       return false;
@@ -205,13 +423,13 @@ public:
     if (is_active) {
       if (source_unicast_client && unicast_local_source_hal_client != nullptr) {
         log::error("Trying to override previous source hal client {}",
-                   fmt::ptr(unicast_local_source_hal_client));
+                   std::format_ptr(unicast_local_source_hal_client));
         return false;
       }
 
       if (sink_unicast_client && unicast_local_sink_hal_client != nullptr) {
         log::error("Trying to override previous sink hal client {}",
-                   fmt::ptr(unicast_local_sink_hal_client));
+                   std::format_ptr(unicast_local_sink_hal_client));
         return false;
       }
 
@@ -227,14 +445,16 @@ public:
     }
 
     if (source_unicast_client && source_unicast_client != unicast_local_source_hal_client) {
-      log::error("local source session does not match {} != {}", fmt::ptr(source_unicast_client),
-                 fmt::ptr(unicast_local_source_hal_client));
+      log::error("local source session does not match {} != {}",
+                 std::format_ptr(source_unicast_client),
+                 std::format_ptr(unicast_local_source_hal_client));
       return false;
     }
 
     if (sink_unicast_client && sink_unicast_client != unicast_local_sink_hal_client) {
-      log::error("local source session does not match {} != {}", fmt::ptr(sink_unicast_client),
-                 fmt::ptr(unicast_local_sink_hal_client));
+      log::error("local source session does not match {} != {}",
+                 std::format_ptr(sink_unicast_client),
+                 std::format_ptr(unicast_local_sink_hal_client));
       return false;
     }
 
@@ -251,7 +471,8 @@ public:
 
   bool UpdateActiveBroadcastAudioHalClient(LeAudioSourceAudioHalClient* source_broadcast_client,
                                            bool is_active) {
-    log::debug("local_source: {},is_active: {}", fmt::ptr(source_broadcast_client), is_active);
+    log::debug("local_source: {},is_active: {}", std::format_ptr(source_broadcast_client),
+               is_active);
 
     if (source_broadcast_client == nullptr) {
       return false;
@@ -260,7 +481,7 @@ public:
     if (is_active) {
       if (broadcast_local_source_hal_client != nullptr) {
         log::error("Trying to override previous source hal client {}",
-                   fmt::ptr(broadcast_local_source_hal_client));
+                   std::format_ptr(broadcast_local_source_hal_client));
         return false;
       }
       broadcast_local_source_hal_client = source_broadcast_client;
@@ -268,8 +489,9 @@ public:
     }
 
     if (source_broadcast_client != broadcast_local_source_hal_client) {
-      log::error("local source session does not match {} != {}", fmt::ptr(source_broadcast_client),
-                 fmt::ptr(broadcast_local_source_hal_client));
+      log::error("local source session does not match {} != {}",
+                 std::format_ptr(source_broadcast_client),
+                 std::format_ptr(broadcast_local_source_hal_client));
       return false;
     }
 
@@ -278,23 +500,47 @@ public:
     return true;
   }
 
-  AudioSetConfigurations GetSupportedCodecConfigurations(
-          const CodecManager::UnicastConfigurationRequirements& requirements) const {
+  std::unique_ptr<AudioSetConfiguration> GetLocalCodecConfigurations(
+          const CodecManager::UnicastConfigurationRequirements& requirements,
+          CodecManager::UnicastConfigurationProvider provider) const {
+    AudioSetConfigurations configs;
     if (GetCodecLocation() == le_audio::types::CodecLocation::ADSP) {
       log::verbose("Get offload config for the context type: {}",
                    (int)requirements.audio_context_type);
-
       // TODO: Need to have a mechanism to switch to software session if offload
       // doesn't support.
-      return context_type_offload_config_map_.count(requirements.audio_context_type)
-                     ? context_type_offload_config_map_.at(requirements.audio_context_type)
-                     : AudioSetConfigurations();
+      configs = context_type_offload_config_map_.count(requirements.audio_context_type)
+                        ? context_type_offload_config_map_.at(requirements.audio_context_type)
+                        : AudioSetConfigurations();
+    } else {
+      log::verbose("Get software config for the context type: {}",
+                   (int)requirements.audio_context_type);
+      configs = *AudioSetConfigurationProvider::Get()->GetConfigurations(
+              requirements.audio_context_type);
     }
 
-    log::verbose("Get software config for the context type: {}",
-                 (int)requirements.audio_context_type);
-    return *AudioSetConfigurationProvider::Get()->GetConfigurations(
-            requirements.audio_context_type);
+    if (configs.empty()) {
+      log::error("No valid configuration matching the requirements: {}", requirements);
+      PrintDebugState();
+      return nullptr;
+    }
+
+    // Remove the dual bidir SWB config if not supported
+    if (!IsDualBiDirSwbSupported()) {
+      configs.erase(std::remove_if(configs.begin(), configs.end(),
+                                   [](auto const& el) {
+                                     if (el->confs.source.empty()) {
+                                       return false;
+                                     }
+                                     return AudioSetConfigurationProvider::Get()
+                                             ->CheckConfigurationIsDualBiDirSwb(*el);
+                                   }),
+                    configs.end());
+    }
+
+    // Note: For the software configuration provider, we use the provider matcher
+    //       logic to match the proper configuration with group capabilities.
+    return provider(requirements, &configs);
   }
 
   void PrintDebugState() const {
@@ -315,9 +561,12 @@ public:
   }
 
   bool IsUsingCodecExtensibility() const {
+    if (GetCodecLocation() == types::CodecLocation::HOST) {
+      return false;
+    }
+
     auto codec_ext_status =
-            osi_property_get_bool("bluetooth.core.le_audio.codec_extension_aidl.enabled", false) &&
-            com::android::bluetooth::flags::leaudio_multicodec_aidl_support();
+            osi_property_get_bool("bluetooth.core.le_audio.codec_extension_aidl.enabled", false);
 
     log::debug("Using codec extensibility AIDL: {}", codec_ext_status);
     return codec_ext_status;
@@ -327,41 +576,17 @@ public:
           const CodecManager::UnicastConfigurationRequirements& requirements,
           CodecManager::UnicastConfigurationProvider provider) {
     if (IsUsingCodecExtensibility()) {
+      if (unicast_local_source_hal_client == nullptr) {
+        log::warn("No HAL client available. Potentially no active device is currently set.");
+        return nullptr;
+      }
       auto hal_config = unicast_local_source_hal_client->GetUnicastConfig(requirements);
       if (hal_config) {
         return std::make_unique<AudioSetConfiguration>(*hal_config);
       }
-      log::debug(
-              "No configuration received from AIDL, fall back to static "
-              "configuration.");
+      log::debug("No configuration received from AIDL, fall back to static configuration.");
     }
-
-    auto configs = GetSupportedCodecConfigurations(requirements);
-    if (configs.empty()) {
-      log::error("No valid configuration matching the requirements: {}", requirements);
-      PrintDebugState();
-      return nullptr;
-    }
-
-    // Remove the dual bidir SWB config if not supported
-    if (!IsDualBiDirSwbSupported()) {
-      configs.erase(std::remove_if(configs.begin(), configs.end(),
-                                   [](auto const& el) {
-                                     if (el->confs.source.empty()) {
-                                       return false;
-                                     }
-                                     return AudioSetConfigurationProvider::Get()
-                                             ->CheckConfigurationIsDualBiDirSwb(*el);
-                                   }),
-                    configs.end());
-    }
-
-    // Note: For the only supported right now legacy software configuration
-    //       provider, we use the device group logic to match the proper
-    //       configuration with group capabilities. Note that this path only
-    //       supports the LC3 codec format. For the multicodec support we should
-    //       rely on the configuration matcher behind the AIDL interface.
-    return provider(requirements, &configs);
+    return GetLocalCodecConfigurations(requirements, provider);
   }
 
   bool CheckCodecConfigIsBiDirSwb(const AudioSetConfiguration& config) {
@@ -671,11 +896,14 @@ public:
     }
 
     auto& stream_map = offloader_stream_maps.get(direction);
+    if (!stream_map.streams_map_target.empty() || !stream_map.streams_map_current.empty()) {
+      stream_map.has_changed = true;
+    }
     stream_map.streams_map_target.clear();
     stream_map.streams_map_current.clear();
   }
 
-  static uint32_t AdjustAllocationForOffloader(uint32_t allocation) {
+  static int AdjustAllocationForOffloader(uint32_t allocation) {
     if ((allocation & codec_spec_conf::kLeAudioLocationAnyLeft) &&
         (allocation & codec_spec_conf::kLeAudioLocationAnyRight)) {
       return codec_spec_conf::kLeAudioLocationStereo;
@@ -686,23 +914,113 @@ public:
     if (allocation & codec_spec_conf::kLeAudioLocationAnyRight) {
       return codec_spec_conf::kLeAudioLocationFrontRight;
     }
-    return 0;
-  }
 
-  void UpdateCisConfiguration(const std::vector<struct types::cis>& cises,
-                              const stream_parameters& stream_params, uint8_t direction) {
-    if (GetCodecLocation() != bluetooth::le_audio::types::CodecLocation::ADSP) {
-      return;
+    if (allocation == codec_spec_conf::kLeAudioLocationMonoAudio) {
+      return codec_spec_conf::kLeAudioLocationMonoAudio;
     }
 
-    auto available_allocations =
-            AdjustAllocationForOffloader(stream_params.audio_channel_allocation);
-    if (available_allocations == 0) {
-      log::error("There is no CIS connected");
-      return;
+    return -1;
+  }
+
+  bool AppendStreamMapExtension(const std::vector<struct types::cis>& cises,
+                                const stream_parameters& stream_params, uint8_t direction) {
+    /* Without the codec extensibility enabled, we still need the BT stack structure to
+     * have the valid extended codec configuration entries, as these are used for codec type
+     * matching. The extended data fields of the AIDL API data structures are filed
+     * right before the AIDL call, only if the codec extensibility is enabled
+     */
+
+    const std::string tag =
+            types::BidirectionalPair<std::string>({.sink = "Sink", .source = "Source"})
+                    .get(direction);
+
+    const auto cis_type = types::BidirectionalPair<types::CisType>(
+                                  {.sink = types::CisType::CIS_TYPE_UNIDIRECTIONAL_SINK,
+                                   .source = types::CisType::CIS_TYPE_UNIDIRECTIONAL_SOURCE})
+                                  .get(direction);
+
+    auto stream_info_updater =
+            [](const bluetooth::le_audio::stream_map_info& source_info,
+               std::vector<bluetooth::le_audio::stream_map_info>& dest_info_vec) {
+              for (auto& dest_entry : dest_info_vec) {
+                if (source_info.stream_handle == dest_entry.stream_handle) {
+                  dest_entry.codec_config = source_info.codec_config;
+                  dest_entry.target_latency = source_info.target_latency;
+                  dest_entry.target_phy = source_info.target_phy;
+                  dest_entry.metadata = source_info.metadata;
+                  dest_entry.address = source_info.address;
+                  dest_entry.address_type = source_info.address_type;
+                }
+              }
+            };
+
+    auto& dest_stream_map = offloader_stream_maps.get(direction);
+    for (auto const& cis_entry : cises) {
+      if ((cis_entry.type == types::CisType::CIS_TYPE_BIDIRECTIONAL ||
+           cis_entry.type == cis_type) &&
+          cis_entry.conn_handle != 0) {
+        auto const& source_stream_map = stream_params.stream_config.stream_map;
+        auto source_info = std::find_if(source_stream_map.begin(), source_stream_map.end(),
+                                        [&cis_entry](auto const& info) {
+                                          return info.stream_handle == cis_entry.conn_handle;
+                                        });
+
+        if (source_info != source_stream_map.end()) {
+          // Update both map entries
+          stream_info_updater(*source_info, dest_stream_map.streams_map_target);
+          stream_info_updater(*source_info, dest_stream_map.streams_map_current);
+        }
+      }
+    }
+
+    return true;
+  }
+
+  bool UpdateCisMonoConfiguration(const std::vector<struct types::cis>& cises,
+                                  const stream_parameters& stream_params, uint8_t direction) {
+    if (!LeAudioHalVerifier::SupportsStreamActiveApi()) {
+      log::error("SupportsStreamActiveApi() not supported. Mono stream cannot be enabled");
+      return false;
     }
 
     auto& stream_map = offloader_stream_maps.get(direction);
+
+    stream_map.has_changed = true;
+    stream_map.streams_map_target.clear();
+    stream_map.streams_map_current.clear();
+
+    const std::string tag =
+            types::BidirectionalPair<std::string>({.sink = "Sink", .source = "Source"})
+                    .get(direction);
+
+    constexpr types::BidirectionalPair<types::CisType> cis_types = {
+            .sink = types::CisType::CIS_TYPE_UNIDIRECTIONAL_SINK,
+            .source = types::CisType::CIS_TYPE_UNIDIRECTIONAL_SOURCE};
+    auto cis_type = cis_types.get(direction);
+
+    for (auto const& cis_entry : cises) {
+      if ((cis_entry.type == types::CisType::CIS_TYPE_BIDIRECTIONAL ||
+           cis_entry.type == cis_type) &&
+          cis_entry.conn_handle != 0) {
+        bool is_active = cis_entry.addr != RawAddress::kEmpty;
+        log::info("{}: {}, Cis handle {:#x}, allocation  {:#x}, active: {}", tag, cis_entry.addr,
+                  cis_entry.conn_handle, codec_spec_conf::kLeAudioLocationMonoAudio, is_active);
+        stream_map.streams_map_target.emplace_back(stream_map_info(
+                cis_entry.conn_handle, codec_spec_conf::kLeAudioLocationMonoAudio, is_active));
+        stream_map.streams_map_current.emplace_back(stream_map_info(
+                cis_entry.conn_handle, codec_spec_conf::kLeAudioLocationMonoAudio, is_active));
+      }
+    }
+
+    return AppendStreamMapExtension(cises, stream_params, direction);
+  }
+
+  bool UpdateCisStereoConfiguration(const std::vector<struct types::cis>& cises,
+                                    const stream_parameters& stream_params, uint8_t direction) {
+    auto available_allocations =
+            AdjustAllocationForOffloader(stream_params.audio_channel_allocation);
+    auto& stream_map = offloader_stream_maps.get(direction);
+
     if (stream_map.streams_map_target.empty()) {
       stream_map.is_initial = true;
     } else if (stream_map.is_initial || LeAudioHalVerifier::SupportsStreamActiveApi()) {
@@ -739,10 +1057,10 @@ public:
         uint32_t target_allocation = 0;
         uint32_t current_allocation = 0;
         bool is_active = false;
-        for (const auto& s : stream_params.stream_locations) {
-          if (s.first == cis_entry.conn_handle) {
+        for (const auto& s : stream_params.stream_config.stream_map) {
+          if (s.stream_handle == cis_entry.conn_handle) {
             is_active = true;
-            target_allocation = AdjustAllocationForOffloader(s.second);
+            target_allocation = AdjustAllocationForOffloader(s.audio_channel_allocation);
             current_allocation = target_allocation;
             if (!all_cises_connected) {
               /* Tell offloader to mix on this CIS.*/
@@ -770,6 +1088,25 @@ public:
                 stream_map_info(cis_entry.conn_handle, current_allocation, is_active));
       }
     }
+
+    return AppendStreamMapExtension(cises, stream_params, direction);
+  }
+
+  bool UpdateCisConfiguration(const std::vector<struct types::cis>& cises,
+                              const stream_parameters& stream_params, uint8_t direction) {
+    if (GetCodecLocation() != bluetooth::le_audio::types::CodecLocation::ADSP) {
+      return false;
+    }
+
+    switch (AdjustAllocationForOffloader(stream_params.audio_channel_allocation)) {
+      case -1:
+        log::error("Unsupported allocation {:#x}", stream_params.audio_channel_allocation);
+        return false;
+      case codec_spec_conf::kLeAudioLocationMonoAudio:
+        return UpdateCisMonoConfiguration(cises, stream_params, direction);
+      default:
+        return UpdateCisStereoConfiguration(cises, stream_params, direction);
+    };
   }
 
 private:
@@ -780,8 +1117,8 @@ private:
     codec_location_ = location;
   }
 
-  bool IsLc3ConfigMatched(const set_configurations::CodecConfigSetting& target_config,
-                          const set_configurations::CodecConfigSetting& adsp_config) {
+  bool IsLc3ConfigMatched(const types::CodecConfigSetting& target_config,
+                          const types::CodecConfigSetting& adsp_config) {
     if (adsp_config.id.coding_format != types::kLeAudioCodingFormatLC3 ||
         target_config.id.coding_format != types::kLeAudioCodingFormatLC3) {
       return false;
@@ -845,6 +1182,8 @@ private:
           log::error("{}: ADSP config size mismatches the software: {} != {}",
                      direction == types::kLeAudioDirectionSink ? "Sink" : "Source",
                      adsp_set_ase_confs.size(), software_set_ase_confs.size());
+          log::error("software: {}, adsp: {}", software_audio_set_conf->name,
+                     adsp_audio_set_conf.name);
           continue;
         }
 
@@ -909,9 +1248,9 @@ private:
     return bluetooth::le_audio::codec_spec_caps::kLeAudioSamplingFreq8000Hz;
   }
 
-  void storeLocalCapa(std::vector<::bluetooth::le_audio::set_configurations::AudioSetConfiguration>&
-                              adsp_capabilities,
-                      const std::vector<btle_audio_codec_config_t>& offload_preference_set) {
+  void storeLocalCapa(
+          const std::vector<::bluetooth::le_audio::types::AudioSetConfiguration>& adsp_capabilities,
+          const std::vector<btle_audio_codec_config_t>& offload_preference_set) {
     log::debug("Print adsp_capabilities:");
 
     for (auto& adsp : adsp_capabilities) {
@@ -926,7 +1265,6 @@ private:
                      conf.codec.id.coding_format, conf.codec.GetSamplingFrequencyHz(),
                      conf.codec.GetDataIntervalUs(), conf.codec.GetChannelCountPerIsoStream());
 
-          /* TODO: How to get bits_per_sample ? */
           btle_audio_codec_config_t capa_to_add = {
                   .codec_type =
                           (conf.codec.id.coding_format == types::kLeAudioCodingFormatLC3)
@@ -934,11 +1272,13 @@ private:
                                   : btle_audio_codec_index_t::LE_AUDIO_CODEC_INDEX_SOURCE_INVALID,
                   .sample_rate = utils::translateToBtLeAudioCodecConfigSampleRate(
                           conf.codec.GetSamplingFrequencyHz()),
-                  .bits_per_sample = utils::translateToBtLeAudioCodecConfigBitPerSample(16),
+                  .bits_per_sample = utils::translateToBtLeAudioCodecConfigBitPerSample(
+                          conf.codec.GetBitsPerSample()),
                   .channel_count = utils::translateToBtLeAudioCodecConfigChannelCount(
                           conf.codec.GetChannelCountPerIsoStream()),
                   .frame_duration = utils::translateToBtLeAudioCodecConfigFrameDuration(
                           conf.codec.GetDataIntervalUs()),
+                  .codec_frame_blocks_per_sdu = conf.codec.GetCodecFrameBlocksPerSdu(),
           };
 
           auto& capa_container = (direction == types::kLeAudioDirectionSink) ? codec_output_capa
@@ -1021,6 +1361,8 @@ private:
   std::unordered_map<btle_audio_codec_index_t, uint8_t> btle_audio_codec_type_map_ = {
           {::bluetooth::le_audio::LE_AUDIO_CODEC_INDEX_SOURCE_LC3, types::kLeAudioCodingFormatLC3}};
 
+  std::optional<ProviderInfo> codec_provider_info_;
+
   std::vector<btle_audio_codec_config_t> codec_input_capa = {};
   std::vector<btle_audio_codec_config_t> codec_output_capa = {};
   int broadcast_target_config = -1;
@@ -1040,7 +1382,7 @@ std::ostream& operator<<(std::ostream& os,
       os << ", codec_id: " << pac.codec_id;
       os << ", caps size: " << pac.codec_spec_caps.Size();
       os << ", caps_raw size: " << pac.codec_spec_caps_raw.size();
-      os << ", caps_raw size: " << pac.metadata.size();
+      os << ", metadata size: " << pac.metadata.Size();
       os << "}, ";
     }
     os << "\b\b]";
@@ -1055,7 +1397,7 @@ std::ostream& operator<<(std::ostream& os,
       os << ", codec_id: " << pac.codec_id;
       os << ", caps size: " << pac.codec_spec_caps.Size();
       os << ", caps_raw size: " << pac.codec_spec_caps_raw.size();
-      os << ", caps_raw size: " << pac.metadata.size();
+      os << ", metadata size: " << pac.metadata.Size();
       os << "}, ";
     }
     os << "\b\b]";
@@ -1065,26 +1407,24 @@ std::ostream& operator<<(std::ostream& os,
 
   if (req.sink_requirements.has_value()) {
     for (auto const& sink_req : req.sink_requirements.value()) {
-      os << "sink_req: {";
+      os << ", sink_req: {";
       os << ", target_latency: " << +sink_req.target_latency;
       os << ", target_Phy: " << +sink_req.target_Phy;
-      // os << sink_req.params.GetAsCoreCodecCapabilities();
       os << "}";
     }
   } else {
-    os << "sink_req: None";
+    os << ", sink_req: None";
   }
 
   if (req.source_requirements.has_value()) {
     for (auto const& source_req : req.source_requirements.value()) {
-      os << "source_req: {";
+      os << ", source_req: {";
       os << ", target_latency: " << +source_req.target_latency;
       os << ", target_Phy: " << +source_req.target_Phy;
-      // os << source_req.params.GetAsCoreCodecCapabilities();
       os << "}";
     }
   } else {
-    os << "source_req: None";
+    os << ", source_req: None";
   }
 
   os << "}";
@@ -1134,6 +1474,14 @@ types::CodecLocation CodecManager::GetCodecLocation(void) const {
   return pimpl_->codec_manager_impl_->GetCodecLocation();
 }
 
+std::optional<ProviderInfo> CodecManager::GetCodecConfigProviderInfo(void) const {
+  if (!pimpl_->IsRunning()) {
+    return std::nullopt;
+  }
+
+  return pimpl_->codec_manager_impl_->GetCodecConfigProviderInfo();
+}
+
 bool CodecManager::IsDualBiDirSwbSupported(void) const {
   if (!pimpl_->IsRunning()) {
     return false;
@@ -1155,18 +1503,27 @@ CodecManager::GetLocalAudioOutputCodecCapa() {
 std::vector<bluetooth::le_audio::btle_audio_codec_config_t>
 CodecManager::GetLocalAudioInputCodecCapa() {
   if (pimpl_->IsRunning()) {
-    return pimpl_->codec_manager_impl_->GetLocalAudioOutputCodecCapa();
+    return pimpl_->codec_manager_impl_->GetLocalAudioInputCodecCapa();
   }
   std::vector<bluetooth::le_audio::btle_audio_codec_config_t> empty{};
   return empty;
 }
 
+std::vector<bluetooth::le_audio::btle_audio_codec_config_t> CodecManager::GetRemoteAudioCodecCapa(
+        const bluetooth::le_audio::types::PublishedAudioCapabilities& pac) const {
+  if (pimpl_->IsRunning()) {
+    return pimpl_->codec_manager_impl_->GetRemoteAudioCodecCapa(pac);
+  }
+  return std::vector<bluetooth::le_audio::btle_audio_codec_config_t>{};
+}
+
 void CodecManager::UpdateActiveAudioConfig(
         const types::BidirectionalPair<stream_parameters>& stream_params,
-        types::BidirectionalPair<uint16_t> delays_ms,
-        std::function<void(const offload_config& config, uint8_t direction)> update_receiver) {
+        std::function<void(const stream_config& config, uint8_t direction)> update_receiver,
+        uint8_t remote_directions_to_update, bool force_update) {
   if (pimpl_->IsRunning()) {
-    pimpl_->codec_manager_impl_->UpdateActiveAudioConfig(stream_params, delays_ms, update_receiver);
+    pimpl_->codec_manager_impl_->UpdateActiveAudioConfig(stream_params, update_receiver,
+                                                         remote_directions_to_update, force_update);
   }
 }
 
@@ -1199,8 +1556,14 @@ std::unique_ptr<AudioSetConfiguration> CodecManager::GetCodecConfig(
   return nullptr;
 }
 
-bool CodecManager::CheckCodecConfigIsBiDirSwb(
-        const set_configurations::AudioSetConfiguration& config) const {
+void CodecManager::UpdateSelectedCodecConfig(
+        const ::bluetooth::le_audio::types::AudioSetConfiguration& config) const {
+  if (pimpl_->IsRunning()) {
+    pimpl_->codec_manager_impl_->UpdateSelectedCodecConfig(config);
+  }
+}
+
+bool CodecManager::CheckCodecConfigIsBiDirSwb(const types::AudioSetConfiguration& config) const {
   if (pimpl_->IsRunning()) {
     return pimpl_->codec_manager_impl_->CheckCodecConfigIsBiDirSwb(config);
   }
@@ -1208,7 +1571,7 @@ bool CodecManager::CheckCodecConfigIsBiDirSwb(
 }
 
 bool CodecManager::CheckCodecConfigIsDualBiDirSwb(
-        const set_configurations::AudioSetConfiguration& config) const {
+        const types::AudioSetConfiguration& config) const {
   if (pimpl_->IsRunning()) {
     return pimpl_->codec_manager_impl_->CheckCodecConfigIsDualBiDirSwb(config);
   }
@@ -1233,12 +1596,13 @@ void CodecManager::UpdateBroadcastConnHandle(
   }
 }
 
-void CodecManager::UpdateCisConfiguration(const std::vector<struct types::cis>& cises,
+bool CodecManager::UpdateCisConfiguration(const std::vector<struct types::cis>& cises,
                                           const stream_parameters& stream_params,
                                           uint8_t direction) {
   if (pimpl_->IsRunning()) {
     return pimpl_->codec_manager_impl_->UpdateCisConfiguration(cises, stream_params, direction);
   }
+  return false;
 }
 
 void CodecManager::ClearCisConfiguration(uint8_t direction) {
@@ -1252,6 +1616,13 @@ bool CodecManager::IsUsingCodecExtensibility() const {
     return pimpl_->codec_manager_impl_->IsUsingCodecExtensibility();
   }
   return false;
+}
+
+void CodecManager::ConfigureDataPath(hci_data_direction_t direction, uint8_t dataPathId,
+                                     std::vector<uint8_t> dataPathConfig) const {
+  if (pimpl_->IsRunning()) {
+    pimpl_->codec_manager_impl_->ConfigureDataPath(direction, dataPathId, dataPathConfig);
+  }
 }
 
 }  // namespace bluetooth::le_audio

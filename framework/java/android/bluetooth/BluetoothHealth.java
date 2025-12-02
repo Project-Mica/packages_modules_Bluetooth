@@ -18,6 +18,7 @@ package android.bluetooth;
 
 import static android.Manifest.permission.BLUETOOTH_CONNECT;
 
+import android.annotation.RequiresNoPermission;
 import android.annotation.RequiresPermission;
 import android.annotation.SuppressLint;
 import android.bluetooth.annotations.RequiresBluetoothConnectPermission;
@@ -56,7 +57,7 @@ import java.util.List;
  */
 @Deprecated
 public final class BluetoothHealth implements BluetoothProfile {
-    private static final String TAG = "BluetoothHealth";
+    private static final String TAG = BluetoothHealth.class.getSimpleName();
 
     /**
      * Health Profile Source Role - the health device.
@@ -107,14 +108,17 @@ public final class BluetoothHealth implements BluetoothProfile {
 
     /** @hide */
     @Override
+    @RequiresNoPermission
     public void onServiceConnected(IBinder service) {}
 
     /** @hide */
     @Override
+    @RequiresNoPermission
     public void onServiceDisconnected() {}
 
     /** @hide */
     @Override
+    @RequiresNoPermission
     public BluetoothAdapter getAdapter() {
         return null;
     }

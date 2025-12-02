@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -134,6 +134,7 @@ public:
   // TODO implement LeRemoteConnectionParameterRequestReply,
   // LeRemoteConnectionParameterRequestNegativeReply
 
+  virtual void ClearEventCallbacks();
   // Called once before passing the connection to the client
   virtual LeConnectionManagementCallbacks* GetEventCallbacks(
           std::function<void(uint16_t)> invalidate_callbacks);
@@ -147,6 +148,7 @@ private:
   virtual bool check_connection_parameters(uint16_t conn_interval_min, uint16_t conn_interval_max,
                                            uint16_t expected_conn_latency,
                                            uint16_t expected_supervision_timeout);
+  bool is_disconnecting_ = false;
   struct impl;
   struct impl* pimpl_ = nullptr;
 };

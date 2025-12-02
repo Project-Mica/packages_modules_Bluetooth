@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,10 +20,9 @@
 
 #include "common/bidi_queue.h"
 #include "common/callback.h"
-#include "hci/controller.h"
+#include "hci/controller_mock.h"
 #include "hci/hci_packets.h"
 #include "os/handler.h"
-#include "os/log.h"
 #include "packet/raw_builder.h"
 
 using ::bluetooth::common::BidiQueue;
@@ -38,7 +37,7 @@ namespace hci {
 namespace acl_manager {
 namespace {
 
-class TestController : public Controller {
+class TestController : public testing::MockController {
 public:
   uint16_t GetNumAclPacketBuffers() const { return max_acl_packet_credits_; }
 
@@ -75,8 +74,9 @@ public:
   void SetUp() override {
     thread_ = new Thread("thread", Thread::Priority::NORMAL);
     handler_ = new Handler(thread_);
-    controller_ = new TestController();
-    round_robin_scheduler_ = new RoundRobinScheduler(handler_, controller_, hci_queue_.GetUpEnd());
+    controller_ = std::make_unique<TestController>();
+    round_robin_scheduler_ =
+            std::make_unique<RoundRobinScheduler>(handler_, *controller_, hci_queue_.GetUpEnd());
     hci_queue_.GetDownEnd()->RegisterDequeue(
             handler_,
             common::Bind(&RoundRobinSchedulerTest::HciDownEndDequeue, common::Unretained(this)));
@@ -84,8 +84,8 @@ public:
 
   void TearDown() override {
     hci_queue_.GetDownEnd()->UnregisterDequeue();
-    delete round_robin_scheduler_;
-    delete controller_;
+    round_robin_scheduler_.reset();
+    controller_.reset();
     handler_->Clear();
     delete handler_;
     delete thread_;
@@ -158,8 +158,8 @@ public:
   BidiQueue<AclView, AclBuilder> hci_queue_{3};
   Thread* thread_;
   Handler* handler_;
-  TestController* controller_;
-  RoundRobinScheduler* round_robin_scheduler_;
+  std::unique_ptr<TestController> controller_;
+  std::unique_ptr<RoundRobinScheduler> round_robin_scheduler_;
   std::queue<AclView> sent_acl_packets_;
   uint16_t packet_count_;
   std::unique_ptr<std::promise<void>> packet_promise_;
@@ -419,6 +419,57 @@ TEST_F(RoundRobinSchedulerTest, receive_le_credit_when_next_fragment_is_classic)
 
   round_robin_scheduler_->Unregister(handle);
   round_robin_scheduler_->Unregister(le_handle);
+}
+
+TEST_F(RoundRobinSchedulerTest, unregister_reclaim_credits) {
+  uint16_t handle = 0x01;
+  auto connection_queue = std::make_shared<AclConnection::Queue>(20);
+  auto new_connection_queue = std::make_shared<AclConnection::Queue>(20);
+
+  round_robin_scheduler_->Register(RoundRobinScheduler::ConnectionType::CLASSIC, handle,
+                                   connection_queue);
+
+  ASSERT_NO_FATAL_FAILURE(SetPacketFuture(controller_->max_acl_packet_credits_));
+
+  AclConnection::QueueUpEnd* queue_up_end = connection_queue->GetUpEnd();
+
+  std::vector<uint8_t> huge_packet(2000);
+  std::vector<uint8_t> packet = {0x01, 0x02, 0x03};
+  std::vector<uint8_t> new_packet = {0x04, 0x05, 0x06};
+
+  // Make acl_packet_credits_ = 0 and remain 1 acl fragment in fragments_to_send_
+  for (uint16_t i = 0; i < controller_->max_acl_packet_credits_ - 1; i++) {
+    EnqueueAclUpEnd(queue_up_end, packet);
+  }
+  EnqueueAclUpEnd(queue_up_end, huge_packet);
+
+  packet_future_->wait();
+  ASSERT_EQ(round_robin_scheduler_->GetCredits(), 0);
+
+  // Credits should be reclaimed
+  round_robin_scheduler_->Unregister(handle);
+  ASSERT_EQ(round_robin_scheduler_->GetCredits(), controller_->max_acl_packet_credits_);
+
+  while (!sent_acl_packets_.empty()) {
+    sent_acl_packets_.pop();
+  }
+
+  round_robin_scheduler_->Register(RoundRobinScheduler::ConnectionType::CLASSIC, handle,
+                                   new_connection_queue);
+  ASSERT_NO_FATAL_FAILURE(SetPacketFuture(controller_->max_acl_packet_credits_));
+
+  AclConnection::QueueUpEnd* new_queue_up_end = new_connection_queue->GetUpEnd();
+  for (uint16_t i = 0; i < controller_->max_acl_packet_credits_; i++) {
+    EnqueueAclUpEnd(new_queue_up_end, new_packet);
+  }
+
+  packet_future_->wait();
+
+  // Pending fragments shouldn't be sent
+  for (uint16_t i = 0; i < controller_->max_acl_packet_credits_; i++) {
+    VerifyPacket(handle, new_packet);
+  }
+  round_robin_scheduler_->Unregister(handle);
 }
 
 }  // namespace

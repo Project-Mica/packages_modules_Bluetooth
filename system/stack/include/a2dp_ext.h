@@ -36,6 +36,7 @@ public:
   tA2DP_STATUS setCodecConfig(const uint8_t* p_peer_codec_info, bool is_capability,
                               uint8_t* p_result_codec_config) override;
   bool setPeerCodecCapabilities(const uint8_t* p_peer_codec_capabilities) override;
+  bool isHardwareProviderCodec() const override { return true; }
 
   const std::vector<uint8_t>& getVendorCodecParameters() const {
     return vendor_specific_parameters_;
@@ -45,12 +46,7 @@ public:
 
   void setCodecConfig(btav_a2dp_codec_config_t codec_parameters,
                       uint8_t const codec_config[AVDT_CODEC_SIZE],
-                      std::vector<uint8_t> const& vendor_specific_parameters) {
-    codec_config_ = codec_parameters;
-    codec_capability_ = codec_parameters;
-    memcpy(ota_codec_config_, codec_config, sizeof(ota_codec_config_));
-    vendor_specific_parameters_ = vendor_specific_parameters;
-  }
+                      std::vector<uint8_t> const& vendor_specific_parameters);
 
 private:
   [[maybe_unused]] bool is_source_;  // True if local is Source

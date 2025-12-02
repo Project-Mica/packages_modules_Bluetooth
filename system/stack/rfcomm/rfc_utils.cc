@@ -25,16 +25,16 @@
 #define LOG_TAG "rfcomm"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <cstdint>
 
+#include "common/time_util.h"
 #include "internal_include/bt_target.h"
-#include "os/logging/log_adapter.h"
 #include "osi/include/allocator.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/port_ext.h"
 #include "stack/rfcomm/rfc_int.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
@@ -145,7 +145,7 @@ tRFC_MCB* rfc_alloc_multiplexer_channel(const RawAddress& bd_addr, bool is_initi
       log::verbose(
               "rfc_alloc_multiplexer_channel:is_initiator:{}, found, state:{}, "
               "p_mcb:{}",
-              is_initiator, rfc_cb.port.rfc_mcb[i].state, fmt::ptr(&rfc_cb.port.rfc_mcb[i]));
+              is_initiator, rfc_cb.port.rfc_mcb[i].state, std::format_ptr(&rfc_cb.port.rfc_mcb[i]));
       return &rfc_cb.port.rfc_mcb[i];
     }
   }
@@ -166,7 +166,7 @@ tRFC_MCB* rfc_alloc_multiplexer_channel(const RawAddress& bd_addr, bool is_initi
       log::verbose(
               "rfc_alloc_multiplexer_channel:is_initiator:{}, create new p_mcb:{}, "
               "index:{}",
-              is_initiator, fmt::ptr(&rfc_cb.port.rfc_mcb[j]), j);
+              is_initiator, std::format_ptr(&rfc_cb.port.rfc_mcb[j]), j);
 
       p_mcb->mcb_timer = alarm_new("rfcomm_mcb.mcb_timer");
       p_mcb->cmd_q = fixed_queue_new(SIZE_MAX);
@@ -320,8 +320,8 @@ void rfc_sec_check_complete(RawAddress /* bd_addr */, tBT_TRANSPORT /* transport
   tPORT* p_port = (tPORT*)p_ref_data;
 
   /* Verify that PORT is still waiting for Security to complete */
-  if (!p_port->in_use || ((p_port->rfc.state != RFC_STATE_ORIG_WAIT_SEC_CHECK) &&
-                          (p_port->rfc.state != RFC_STATE_TERM_WAIT_SEC_CHECK))) {
+  if (!p_port->in_use || ((p_port->rfc.sm_cb.state != RFC_STATE_ORIG_WAIT_SEC_CHECK) &&
+                          (p_port->rfc.sm_cb.state != RFC_STATE_TERM_WAIT_SEC_CHECK))) {
     return;
   }
 
@@ -342,7 +342,7 @@ void rfc_sec_check_complete(RawAddress /* bd_addr */, tBT_TRANSPORT /* transport
 void rfc_port_closed(tPORT* p_port) {
   tRFC_MCB* p_mcb = p_port->rfc.p_mcb;
   rfc_port_timer_stop(p_port);
-  p_port->rfc.state = RFC_STATE_CLOSED;
+  rfc_set_state(RFC_STATE_CLOSED, p_port);
 
   /* If multiplexer channel was up mark it as down */
   if (p_mcb) {
@@ -416,8 +416,9 @@ void rfc_check_send_cmd(tRFC_MCB* p_mcb, BT_HDR* p_buf) {
   /* if passed a buffer queue it */
   if (p_buf != NULL) {
     if (p_mcb->cmd_q == NULL) {
-      log::error("empty queue: p_mcb = {} p_mcb->lcid = {} cached p_mcb = {}", fmt::ptr(p_mcb),
-                 p_mcb->lcid, fmt::ptr(rfc_find_lcid_mcb(p_mcb->lcid)));
+      log::error("empty queue: p_mcb = {} p_mcb->lcid = {} cached p_mcb = {}",
+                 std::format_ptr(p_mcb), p_mcb->lcid,
+                 std::format_ptr(rfc_find_lcid_mcb(p_mcb->lcid)));
     }
     fixed_queue_enqueue(p_mcb->cmd_q, p_buf);
   }
@@ -428,9 +429,35 @@ void rfc_check_send_cmd(tRFC_MCB* p_mcb, BT_HDR* p_buf) {
     if (p == NULL) {
       break;
     }
-    if (L2CA_DataWrite(p_mcb->lcid, p) != tL2CAP_DW_RESULT::SUCCESS) {
+    uint16_t len = p->len;
+    if (stack::l2cap::get_interface().L2CA_DataWrite(p_mcb->lcid, p) != tL2CAP_DW_RESULT::SUCCESS) {
       log::warn("Unable to write L2CAP data peer:{} cid:{} len:{}", p_mcb->bd_addr, p_mcb->lcid,
-                p->len);
+                len);
     }
+  }
+}
+
+/*******************************************************************************
+ *
+ * Function         rfc_set_state
+ *
+ * Description      This function updates the RfcommPortSm control block with a
+ *                  new state
+ *
+ ******************************************************************************/
+void rfc_set_state(tRFC_PORT_STATE state, tPORT* p_port) {
+  // nothing is going to change if the state doesn't change
+  if (p_port->rfc.sm_cb.state == state) {
+    log::debug("Already at state {}, no need to update", rfcomm_port_state_text(state));
+    return;
+  }
+
+  p_port->rfc.sm_cb.state_prior = p_port->rfc.sm_cb.state;
+  p_port->rfc.sm_cb.state = state;
+
+  if (state == RFC_STATE_OPENED) {
+    p_port->rfc.sm_cb.open_timestamp = bluetooth::common::time_gettimeofday_us();
+  } else if (state == RFC_STATE_CLOSED && p_port->rfc.sm_cb.open_timestamp != 0) {
+    p_port->rfc.sm_cb.close_timestamp = bluetooth::common::time_gettimeofday_us();
   }
 }

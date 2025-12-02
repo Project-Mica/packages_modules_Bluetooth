@@ -19,7 +19,8 @@
 #pragma once
 
 #include <base/functional/callback_forward.h>
-#include <base/strings/stringprintf.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 
 #include <cstdint>
 
@@ -29,8 +30,6 @@
 #include "stack/include/sdpdefs.h"
 #include "stack/sdp/internal/sdp_api.h"
 #include "stack/sdp/sdp_discovery_db.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 namespace bluetooth {
 namespace legacy {
@@ -562,7 +561,6 @@ struct tSdpApi {
     [[nodiscard]] tSDP_STATUS (*SDP_GetDiRecord)(uint8_t getRecordIndex,
                                                  tSDP_DI_GET_RECORD* device_info,
                                                  const tSDP_DISCOVERY_DB* p_db);
-
   } device_id;
 };
 

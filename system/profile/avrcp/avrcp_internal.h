@@ -16,13 +16,12 @@
 
 #pragma once
 
-#include "avrcp_config.h"
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+
 #include "stack/include/a2dp_api.h"
 #include "stack/include/avrc_api.h"
 #include "stack/include/bt_hdr.h"
-#include "stack/include/sdp_api.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 /**
  * Wrapper classes for the API functions currently defined in
@@ -48,7 +47,7 @@ public:
 
   virtual uint16_t Open(uint8_t* p_handle, tAVRC_CONN_CB* p_ccb, const RawAddress& bd_addr) = 0;
 
-  virtual uint16_t OpenBrowse(uint8_t handle, uint8_t conn_role) = 0;
+  virtual uint16_t OpenBrowse(uint8_t handle, tAVCT_ROLE conn_role) = 0;
 
   virtual uint16_t GetPeerMtu(uint8_t handle) = 0;
 
@@ -61,6 +60,8 @@ public:
   virtual uint16_t MsgReq(uint8_t handle, uint8_t label, uint8_t ctype, BT_HDR* p_pkt) = 0;
 
   virtual void SaveControllerVersion(const RawAddress& bdaddr, uint16_t version) = 0;
+
+  virtual void ResetServiceUuid() = 0;
 
   virtual ~AvrcpInterface() = default;
 };

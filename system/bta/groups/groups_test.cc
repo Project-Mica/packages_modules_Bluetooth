@@ -15,14 +15,14 @@
  * limitations under the License.
  */
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "bta_groups.h"
 #include "gd/os/rand.h"
 #include "test/common/mock_functions.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 namespace bluetooth {
 namespace groups {
@@ -41,7 +41,7 @@ using bluetooth::groups::DeviceGroupsCallbacks;
 
 DeviceGroupsCallbacks* dev_callbacks;
 
-RawAddress GetTestAddress(int index) {
+static RawAddress GetTestAddress(int index) {
   EXPECT_LT(index, UINT8_MAX);
   RawAddress result = {{0xC0, 0xDE, 0xC0, 0xDE, 0x00, static_cast<uint8_t>(index)}};
   return result;

@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,9 +19,13 @@
 #include <bluetooth/log.h>
 #include <com_android_bluetooth_flags.h>
 
+#include <ctime>
+
 #include "hci/octets.h"
 #include "include/macros.h"
 #include "os/rand.h"
+
+// TODO(b/378143579) For peer address not in resolving list
 
 namespace bluetooth {
 namespace hci {
@@ -45,7 +49,7 @@ std::string LeAddressManager::ClientStateText(const ClientState cs) {
   RETURN_UNKNOWN_TYPE_STRING(ClientState, cs);
 }
 
-std::string AddressPolicyText(const LeAddressManager::AddressPolicy policy) {
+static std::string AddressPolicyText(const LeAddressManager::AddressPolicy policy) {
   switch (policy) {
     CASE_RETURN_STRING(LeAddressManager::AddressPolicy::POLICY_NOT_SET);
     CASE_RETURN_STRING(LeAddressManager::AddressPolicy::USE_PUBLIC_ADDRESS);
@@ -59,17 +63,28 @@ std::string AddressPolicyText(const LeAddressManager::AddressPolicy policy) {
 LeAddressManager::LeAddressManager(
         common::Callback<void(std::unique_ptr<CommandBuilder>)> enqueue_command,
         os::Handler* handler, Address public_address, uint8_t accept_list_size,
-        uint8_t resolving_list_size)
+        uint8_t resolving_list_size, Controller* controller)
     : enqueue_command_(enqueue_command),
       handler_(handler),
       public_address_(public_address),
       accept_list_size_(accept_list_size),
-      resolving_list_size_(resolving_list_size) {}
+      resolving_list_size_(resolving_list_size),
+      controller_(controller) {}
 
 LeAddressManager::~LeAddressManager() {
-  if (address_rotation_alarm_ != nullptr) {
-    address_rotation_alarm_->Cancel();
-    address_rotation_alarm_.reset();
+  if (address_rotation_wake_alarm_ != nullptr) {
+    address_rotation_wake_alarm_->Cancel();
+    address_rotation_wake_alarm_.reset();
+  }
+  if (address_rotation_non_wake_alarm_ != nullptr) {
+    address_rotation_non_wake_alarm_->Cancel();
+    address_rotation_non_wake_alarm_.reset();
+  }
+  if (address_rotation_interval_min.has_value()) {
+    address_rotation_interval_min.reset();
+  }
+  if (address_rotation_interval_max.has_value()) {
+    address_rotation_interval_max.reset();
   }
 }
 
@@ -80,7 +95,7 @@ void LeAddressManager::SetPrivacyPolicyForInitiatorAddress(
         std::chrono::milliseconds maximum_rotation_time) {
   // Handle repeated calls to the function for IRK rotation
   if (address_policy_ != AddressPolicy::POLICY_NOT_SET) {
-    // Need to update some parameteres like IRK if privacy is supported
+    // Need to update some parameters like IRK if privacy is supported
     if (supports_ble_privacy) {
       log::info("Updating rotation parameters.");
       handler_->CallOn(
@@ -99,9 +114,11 @@ void LeAddressManager::SetPrivacyPolicyForInitiatorAddress(
   supports_ble_privacy_ = supports_ble_privacy;
   log::info("New policy: {}", AddressPolicyText(address_policy));
 
-  if (com::android::bluetooth::flags::nrpa_non_connectable_adv()) {
+  if (com_android_bluetooth_flags_nrpa_non_connectable_adv()) {
     minimum_rotation_time_ = minimum_rotation_time;
     maximum_rotation_time_ = maximum_rotation_time;
+    log::info("minimum_rotation_time_={}ms, maximum_rotation_time_={}ms",
+              minimum_rotation_time_.count(), maximum_rotation_time_.count());
   }
 
   switch (address_policy_) {
@@ -130,11 +147,26 @@ void LeAddressManager::SetPrivacyPolicyForInitiatorAddress(
     case AddressPolicy::USE_RESOLVABLE_ADDRESS:
       le_address_ = fixed_address;
       rotation_irk_ = rotation_irk;
-      if (!com::android::bluetooth::flags::nrpa_non_connectable_adv()) {
+      if (!com_android_bluetooth_flags_nrpa_non_connectable_adv()) {
         minimum_rotation_time_ = minimum_rotation_time;
         maximum_rotation_time_ = maximum_rotation_time;
+        log::info("minimum_rotation_time_={}ms, maximum_rotation_time_={}ms",
+                  minimum_rotation_time_.count(), maximum_rotation_time_.count());
       }
-      address_rotation_alarm_ = std::make_unique<os::Alarm>(handler_);
+      if (controller_->IsRpaGenerationSupported()) {
+        auto min_seconds = std::chrono::duration_cast<std::chrono::seconds>(minimum_rotation_time_);
+        auto max_seconds = std::chrono::duration_cast<std::chrono::seconds>(maximum_rotation_time_);
+        log::info("Support RPA offload, set min_seconds={}s, max_seconds={}s", min_seconds.count(),
+                  max_seconds.count());
+        /* Default to 7 minutes minimum, 15 minutes maximum for random address refreshing;
+         * device can override. */
+        auto packet = hci::LeSetResolvablePrivateAddressTimeoutV2Builder::Create(
+                min_seconds.count(), max_seconds.count());
+        enqueue_command_.Run(std::move(packet));
+      } else {
+        address_rotation_wake_alarm_ = std::make_unique<os::Alarm>(&handler_->thread(), true);
+        address_rotation_non_wake_alarm_ = std::make_unique<os::Alarm>(&handler_->thread(), false);
+      }
       set_random_address();
       break;
     case AddressPolicy::POLICY_NOT_SET:
@@ -179,8 +211,23 @@ void LeAddressManager::SetPrivacyPolicyForInitiatorAddressForTest(
       rotation_irk_ = rotation_irk;
       minimum_rotation_time_ = minimum_rotation_time;
       maximum_rotation_time_ = maximum_rotation_time;
-      address_rotation_alarm_ = std::make_unique<os::Alarm>(handler_);
-      set_random_address();
+      log::info("minimum_rotation_time_={}ms, maximum_rotation_time_={}ms",
+                minimum_rotation_time_.count(), maximum_rotation_time_.count());
+      if (controller_->IsRpaGenerationSupported()) {
+        auto min_seconds = std::chrono::duration_cast<std::chrono::seconds>(minimum_rotation_time_);
+        auto max_seconds = std::chrono::duration_cast<std::chrono::seconds>(maximum_rotation_time_);
+        log::info("Support RPA offload, set min_seconds={}s, max_seconds={}s", min_seconds.count(),
+                  max_seconds.count());
+        /* Default to 7 minutes minimum, 15 minutes maximum for random address refreshing;
+         * device can override. */
+        auto packet = hci::LeSetResolvablePrivateAddressTimeoutV2Builder::Create(
+                min_seconds.count(), max_seconds.count());
+        enqueue_command_.Run(std::move(packet));
+      } else {
+        address_rotation_wake_alarm_ = std::make_unique<os::Alarm>(&handler_->thread(), true);
+        address_rotation_non_wake_alarm_ = std::make_unique<os::Alarm>(&handler_->thread(), false);
+        set_random_address();
+      }
       break;
     case AddressPolicy::POLICY_NOT_SET:
       log::fatal("invalid parameters");
@@ -206,8 +253,10 @@ void LeAddressManager::register_client(LeAddressManagerCallback* callback) {
   } else if (address_policy_ == AddressPolicy::USE_RESOLVABLE_ADDRESS ||
              address_policy_ == AddressPolicy::USE_NON_RESOLVABLE_ADDRESS) {
     if (registered_clients_.size() == 1) {
-      schedule_rotate_random_address();
-      log::info("Scheduled address rotation for first client registered");
+      if (!controller_->IsRpaGenerationSupported()) {
+        schedule_rotate_random_address();
+        log::info("Scheduled address rotation for first client registered");
+      }
     }
   }
   log::info("Client registered");
@@ -227,8 +276,19 @@ void LeAddressManager::unregister_client(LeAddressManagerCallback* callback) {
     registered_clients_.erase(callback);
     log::info("Client unregistered");
   }
-  if (registered_clients_.empty() && address_rotation_alarm_ != nullptr) {
-    address_rotation_alarm_->Cancel();
+  if (registered_clients_.empty()) {
+    if (address_rotation_wake_alarm_ != nullptr) {
+      address_rotation_wake_alarm_->Cancel();
+    }
+    if (address_rotation_non_wake_alarm_ != nullptr) {
+      address_rotation_non_wake_alarm_->Cancel();
+    }
+    if (address_rotation_interval_min.has_value()) {
+      address_rotation_interval_min.reset();
+    }
+    if (address_rotation_interval_max.has_value()) {
+      address_rotation_interval_max.reset();
+    }
     log::info("Cancelled address rotation alarm");
   }
 }
@@ -238,7 +298,13 @@ bool LeAddressManager::UnregisterSync(LeAddressManagerCallback* callback,
   handler_->BindOnceOn(this, &LeAddressManager::unregister_client, callback)();
   std::promise<void> promise;
   auto future = promise.get_future();
-  handler_->Post(common::BindOnce(&std::promise<void>::set_value, common::Unretained(&promise)));
+  if (com_android_bluetooth_flags_use_shared_promise_for_le_address_manager()) {
+    handler_->Post(common::BindOnce([](std::promise<void> promise) { promise.set_value(); },
+                                    std::move(promise)));
+  } else {
+    handler_->Post(common::BindOnce(&std::promise<void>::set_value, common::Unretained(&promise)));
+  }
+
   return future.wait_for(timeout) == std::future_status::ready;
 }
 
@@ -264,7 +330,7 @@ AddressWithType LeAddressManager::NewResolvableAddress() {
 }
 
 AddressWithType LeAddressManager::NewNonResolvableAddress() {
-  if (!com::android::bluetooth::flags::nrpa_non_connectable_adv()) {
+  if (!com_android_bluetooth_flags_nrpa_non_connectable_adv()) {
     log::assert_that(RotatingAddress(), "assert failed: RotatingAddress()");
   }
   hci::Address address = generate_nrpa();
@@ -298,7 +364,7 @@ void LeAddressManager::ack_pause(LeAddressManagerCallback* callback) {
     return;
   }
   registered_clients_.find(callback)->second = ClientState::PAUSED;
-  for (auto client : registered_clients_) {
+  for (auto& client : registered_clients_) {
     switch (client.second) {
       case ClientState::PAUSED:
         log::verbose("Client already in paused state");
@@ -353,9 +419,25 @@ void LeAddressManager::prepare_to_rotate() {
 }
 
 void LeAddressManager::schedule_rotate_random_address() {
-  address_rotation_alarm_->Schedule(
+  std::string client_name = "LeAddressManager";
+  auto privateAddressIntervalRange = GetNextPrivateAddressIntervalRange(client_name);
+  address_rotation_wake_alarm_->Schedule(
+          common::BindOnce(
+                  []() { log::info("deadline wakeup in schedule_rotate_random_address"); }),
+          privateAddressIntervalRange.max);
+  address_rotation_non_wake_alarm_->Schedule(
           common::BindOnce(&LeAddressManager::prepare_to_rotate, common::Unretained(this)),
-          GetNextPrivateAddressIntervalMs());
+          privateAddressIntervalRange.min);
+
+  auto now = std::chrono::system_clock::now();
+  if (address_rotation_interval_min.has_value()) {
+    CheckAddressRotationHappenedInExpectedTimeInterval(
+            *address_rotation_interval_min, *address_rotation_interval_max, now, client_name);
+  }
+
+  // Update the expected range here.
+  address_rotation_interval_min.emplace(now + privateAddressIntervalRange.min);
+  address_rotation_interval_max.emplace(now + privateAddressIntervalRange.max);
 }
 
 void LeAddressManager::set_random_address() {
@@ -401,6 +483,8 @@ void LeAddressManager::update_irk(UpdateIRKCommand command) {
   rotation_irk_ = command.rotation_irk;
   minimum_rotation_time_ = command.minimum_rotation_time;
   maximum_rotation_time_ = command.maximum_rotation_time;
+  log::info("minimum_rotation_time_={}ms, maximum_rotation_time_={}ms",
+            minimum_rotation_time_.count(), maximum_rotation_time_.count());
   set_random_address();
   for (auto& client : registered_clients_) {
     client.first->NotifyOnIRKChange();
@@ -466,9 +550,60 @@ hci::Address LeAddressManager::generate_nrpa() {
 }
 
 std::chrono::milliseconds LeAddressManager::GetNextPrivateAddressIntervalMs() {
-  auto interval_random_part_max_ms = maximum_rotation_time_ - minimum_rotation_time_;
-  auto random_ms = std::chrono::milliseconds(os::GenerateRandom()) % (interval_random_part_max_ms);
+  auto interval_random_part_wake_delay = maximum_rotation_time_ - minimum_rotation_time_;
+  auto random_ms =
+          std::chrono::milliseconds(os::GenerateRandom()) % (interval_random_part_wake_delay);
   return minimum_rotation_time_ + random_ms;
+}
+
+PrivateAddressIntervalRange LeAddressManager::GetNextPrivateAddressIntervalRange(
+        const std::string& client_name) {
+  // Get both alarms' delays as following:
+  // - Non-wake  : Random between [minimum_rotation_time_, (minimum_rotation_time_ + 2 min)]
+  // - Wake      : Random between [(maximum_rotation_time_ - 2 min), maximum_rotation_time_]
+  // - Ensure that delays are in the given range [minimum_rotation_time_, maximum_rotation_time_]
+  // - Ensure that the non-wake alarm's delay is not greater than wake alarm's delay.
+  auto random_part_max_length = std::chrono::minutes(2);
+
+  auto nonwake_delay = minimum_rotation_time_ +
+                       (std::chrono::milliseconds(os::GenerateRandom()) % random_part_max_length);
+  nonwake_delay = min(nonwake_delay, maximum_rotation_time_);
+
+  auto wake_delay = maximum_rotation_time_ -
+                    (std::chrono::milliseconds(os::GenerateRandom()) % random_part_max_length);
+  wake_delay = max(nonwake_delay, max(wake_delay, minimum_rotation_time_));
+
+  // For readable logging, the durations are rounded down to integer seconds.
+  auto min_minutes = std::chrono::duration_cast<std::chrono::minutes>(nonwake_delay);
+  auto min_seconds = std::chrono::duration_cast<std::chrono::seconds>(nonwake_delay - min_minutes);
+  auto max_minutes = std::chrono::duration_cast<std::chrono::minutes>(wake_delay);
+  auto max_seconds = std::chrono::duration_cast<std::chrono::seconds>(wake_delay - max_minutes);
+  log::info("client={}, nonwake={}m{}s, wake={}m{}s", client_name, min_minutes.count(),
+            min_seconds.count(), max_minutes.count(), max_seconds.count());
+
+  return PrivateAddressIntervalRange{nonwake_delay, wake_delay};
+}
+
+void LeAddressManager::CheckAddressRotationHappenedInExpectedTimeInterval(
+        const std::chrono::time_point<std::chrono::system_clock>& interval_min,
+        const std::chrono::time_point<std::chrono::system_clock>& interval_max,
+        const std::chrono::time_point<std::chrono::system_clock>& event_time,
+        const std::string& client_name) {
+  // Give some tolerance since alarms may ring a little bit early or late.
+  auto lower_limit_tolerance = std::chrono::seconds(2);
+  auto upper_limit_tolerance = std::chrono::seconds(5);
+
+  if (event_time < interval_min - lower_limit_tolerance ||
+      event_time > interval_max + upper_limit_tolerance) {
+    log::warn("RPA rotation happened outside expected time interval. client={}", client_name);
+
+    auto tt_interval_min = std::chrono::system_clock::to_time_t(interval_min);
+    auto tt_interval_max = std::chrono::system_clock::to_time_t(interval_max);
+    auto tt_event_time = std::chrono::system_clock::to_time_t(event_time);
+    log::warn("interval_min={}", ctime(&tt_interval_min));
+    log::warn("interval_max={}", ctime(&tt_interval_max));
+    log::warn("event_time=  {}", ctime(&tt_event_time));
+  }
 }
 
 uint8_t LeAddressManager::GetFilterAcceptListSize() { return accept_list_size_; }
@@ -700,6 +835,10 @@ void LeAddressManager::OnCommandComplete(bluetooth::hci::CommandCompleteView vie
 
     case OpCode::LE_CLEAR_FILTER_ACCEPT_LIST:
       on_command_complete<LeClearFilterAcceptListCompleteView>(view);
+      break;
+
+    case OpCode::LE_SET_RESOLVABLE_PRIVATE_ADDRESS_TIMEOUT_V2:
+      on_command_complete<LeSetResolvablePrivateAddressTimeoutV2CompleteView>(view);
       break;
 
     default:

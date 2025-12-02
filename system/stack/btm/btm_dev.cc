@@ -27,32 +27,30 @@
 #include "stack/btm/btm_dev.h"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 
 #include <string>
 
 #include "btif/include/btif_storage.h"
-#include "btm_api.h"
 #include "btm_int_types.h"
 #include "btm_sec_api.h"
 #include "btm_sec_cb.h"
-#include "common/init_flags.h"
+#include "connection_manager/connection_manager.h"
 #include "internal_include/bt_target.h"
-#include "l2c_api.h"
+#include "main/shim/dumpsys.h"
 #include "osi/include/allocator.h"
-#include "rust/src/connection/ffi/connection_shim.h"
 #include "stack/btm/btm_sec.h"
+#include "stack/btm/internal/btm_api.h"
 #include "stack/include/acl_api.h"
 #include "stack/include/bt_octets.h"
 #include "stack/include/btm_ble_privacy.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/btm_log_history.h"
-#include "types/raw_address.h"
+#include "stack/include/gatt_api.h"
+#include "stack/include/l2cap_interface.h"
 
 using namespace bluetooth;
-
-extern tBTM_CB btm_cb;
-void gatt_consolidate(const RawAddress& identity_addr, const RawAddress& rpa);
 
 namespace {
 
@@ -85,12 +83,18 @@ void BTM_SecAddDevice(const RawAddress& bd_addr, DEV_CLASS dev_class, LinkKey li
                       uint8_t key_type, uint8_t pin_length) {
   tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bd_addr);
 
-  if (!p_dev_rec) {
+  if (p_dev_rec == nullptr) {
     p_dev_rec = btm_sec_allocate_dev_rec();
+
+    if (p_dev_rec == nullptr) {
+      log::warn("device record allocation failed bd_addr:{}", bd_addr);
+      return;
+    }
+
     log::info(
-            "Caching new record from config file device: {}, dev_class: 0x{:02x}, "
+            "Caching new record from config file device: {}, dev_class: {:02x}:{:02x}:{:02x}, "
             "link_key_type: 0x{:x}",
-            bd_addr, fmt::join(dev_class, ""), key_type);
+            bd_addr, dev_class[0], dev_class[1], dev_class[2], key_type);
 
     p_dev_rec->bd_addr = bd_addr;
     p_dev_rec->hci_handle =
@@ -100,35 +104,22 @@ void BTM_SecAddDevice(const RawAddress& bd_addr, DEV_CLASS dev_class, LinkKey li
     /* update conn params, use default value for background connection params */
     memset(&p_dev_rec->conn_params, 0xff, sizeof(tBTM_LE_CONN_PRAMS));
 
-    if (com::android::bluetooth::flags::name_discovery_for_le_pairing() &&
-        btif_storage_get_stored_remote_name(bd_addr,
+    if (btif_storage_get_stored_remote_name(bd_addr,
                                             reinterpret_cast<char*>(&p_dev_rec->sec_bd_name))) {
       p_dev_rec->sec_rec.sec_flags |= BTM_SEC_NAME_KNOWN;
     }
   } else {
     log::info(
-            "Caching existing record from config file device: {}, dev_class: "
-            "0x{:02x}, link_key_type: 0x{:x}",
-            bd_addr, fmt::join(dev_class, ""), key_type);
+            "Caching existing record from config file device: {},"
+            " dev_class: {:02x}:{:02x}:{:02x}, link_key_type: 0x{:x}",
+            bd_addr, dev_class[0], dev_class[1], dev_class[2], key_type);
 
     /* "Bump" timestamp for existing record */
     p_dev_rec->timestamp = btm_sec_cb.dev_rec_count++;
-
-    /* TODO(eisenbach):
-     * Small refactor, but leaving original logic for now.
-     * On the surface, this does not make any sense at all. Why change the
-     * bond state for an existing device here? This logic should be verified
-     * as part of a larger refactor.
-     */
-    p_dev_rec->sec_rec.bond_type = BOND_TYPE_UNKNOWN;
   }
 
   if (dev_class != kDevClassEmpty) {
     p_dev_rec->dev_class = dev_class;
-  }
-
-  if (!com::android::bluetooth::flags::name_discovery_for_le_pairing()) {
-    bd_name_clear(p_dev_rec->sec_bd_name);
   }
 
   p_dev_rec->sec_rec.sec_flags |= BTM_SEC_LINK_KEY_KNOWN;
@@ -149,9 +140,6 @@ void BTM_SecAddDevice(const RawAddress& bd_addr, DEV_CLASS dev_class, LinkKey li
   p_dev_rec->device_type |= BT_DEVICE_TYPE_BREDR;
 }
 
-/** Removes the device from acceptlist */
-void BTM_AcceptlistRemove(const RawAddress& address);
-
 /** Free resources associated with the device associated with |bd_addr| address.
  *
  * *** WARNING ***
@@ -164,7 +152,7 @@ void BTM_AcceptlistRemove(const RawAddress& address);
  */
 bool BTM_SecDeleteDevice(const RawAddress& bd_addr) {
   tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bd_addr);
-  if (p_dev_rec == NULL) {
+  if (p_dev_rec == nullptr) {
     log::warn("Unable to delete link key for unknown device {}", bd_addr);
     return true;
   }
@@ -182,12 +170,7 @@ bool BTM_SecDeleteDevice(const RawAddress& bd_addr) {
   RawAddress bda = p_dev_rec->bd_addr;
 
   log::info("Remove device {} from filter accept list before delete record", bd_addr);
-  if (bluetooth::common::init_flags::use_unified_connection_manager_is_enabled()) {
-    bluetooth::connection::GetConnectionManager().stop_all_connections_to_device(
-            bluetooth::connection::ResolveRawAddress(p_dev_rec->bd_addr));
-  } else {
-    BTM_AcceptlistRemove(p_dev_rec->bd_addr);
-  }
+  connection_manager::remove_unconditional(bd_addr);
 
   const auto device_type = p_dev_rec->device_type;
   const auto bond_type = p_dev_rec->sec_rec.bond_type;
@@ -198,10 +181,9 @@ bool BTM_SecDeleteDevice(const RawAddress& bd_addr) {
   /* Tell controller to get rid of the link key, if it has one stored */
   BTM_DeleteStoredLinkKey(&bda, NULL);
   log::info("{} complete", bd_addr);
-  BTM_LogHistory(
-          kBtmLogTag, bd_addr, "Device removed",
-          base::StringPrintf("device_type:%s bond_type:%s", DeviceTypeText(device_type).c_str(),
-                             bond_type_text(bond_type).c_str()));
+  BTM_LogHistory(kBtmLogTag, bd_addr, "Device removed",
+                 std::format("device_type:{} bond_type:{}", DeviceTypeText(device_type),
+                             bond_type_text(bond_type)));
 
   return true;
 }
@@ -216,7 +198,8 @@ bool BTM_SecDeleteDevice(const RawAddress& bd_addr) {
  ******************************************************************************/
 void BTM_SecClearSecurityFlags(const RawAddress& bd_addr) {
   tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bd_addr);
-  if (p_dev_rec == NULL) {
+  if (p_dev_rec == nullptr) {
+    log::warn("Unable to clear security flags for unknown device {}", bd_addr);
     return;
   }
 
@@ -250,6 +233,25 @@ const char* BTM_SecReadDevName(const RawAddress& bd_addr) {
 
 /*******************************************************************************
  *
+ * Function         BTM_SecReadDevClass
+ *
+ * Description      Looks for the class of device in the security database for
+ *                  the specified BD address.
+ *
+ * Returns          Class of device or kDevClassEmpty
+ *
+ ******************************************************************************/
+DEV_CLASS BTM_SecReadDevClass(const RawAddress& bd_addr) {
+  tBTM_SEC_DEV_REC* p_srec = btm_find_dev(bd_addr);
+  if (p_srec != nullptr) {
+    return p_srec->dev_class;
+  }
+
+  return kDevClassEmpty;
+}
+
+/*******************************************************************************
+ *
  * Function         btm_sec_alloc_dev
  *
  * Description      Allocate a security device record with specified address,
@@ -263,6 +265,11 @@ tBTM_SEC_DEV_REC* btm_sec_alloc_dev(const RawAddress& bd_addr) {
   tBTM_INQ_INFO* p_inq_info;
 
   tBTM_SEC_DEV_REC* p_dev_rec = btm_sec_allocate_dev_rec();
+
+  if (p_dev_rec == nullptr) {
+    log::warn("device record allocation failed bd_addr:{}", bd_addr);
+    return NULL;
+  }
 
   log::debug("Allocated device record bd_addr:{}", bd_addr);
 
@@ -318,6 +325,10 @@ static bool is_handle_equal(void* data, void* context) {
  *
  ******************************************************************************/
 tBTM_SEC_DEV_REC* btm_find_dev_by_handle(uint16_t handle) {
+  if (handle == HCI_INVALID_HANDLE) {
+    return nullptr;
+  }
+
   if (btm_sec_cb.sec_dev_rec == nullptr) {
     return nullptr;
   }
@@ -327,10 +338,10 @@ tBTM_SEC_DEV_REC* btm_find_dev_by_handle(uint16_t handle) {
     return static_cast<tBTM_SEC_DEV_REC*>(list_node(n));
   }
 
-  return NULL;
+  return nullptr;
 }
 
-static bool is_address_equal(void* data, void* context) {
+static bool is_not_same_identity_or_pseudo_address(void* data, void* context) {
   tBTM_SEC_DEV_REC* p_dev_rec = static_cast<tBTM_SEC_DEV_REC*>(data);
   const RawAddress* bd_addr = ((RawAddress*)context);
 
@@ -342,12 +353,18 @@ static bool is_address_equal(void* data, void* context) {
     return false;
   }
 
+  return true;
+}
+
+static bool is_rpa_unresolvable(void* data, void* context) {
+  tBTM_SEC_DEV_REC* p_dev_rec = static_cast<tBTM_SEC_DEV_REC*>(data);
+  const RawAddress* bd_addr = ((RawAddress*)context);
+
   if (btm_ble_addr_resolvable(*bd_addr, p_dev_rec)) {
     return false;
   }
   return true;
 }
-
 /*******************************************************************************
  *
  * Function         btm_find_dev
@@ -363,12 +380,19 @@ tBTM_SEC_DEV_REC* btm_find_dev(const RawAddress& bd_addr) {
     return nullptr;
   }
 
-  list_node_t* n = list_foreach(btm_sec_cb.sec_dev_rec, is_address_equal, (void*)&bd_addr);
-  if (n) {
+  // Find by matching identity address or pseudo address.
+  list_node_t* n = list_foreach(btm_sec_cb.sec_dev_rec, is_not_same_identity_or_pseudo_address,
+                                (void*)&bd_addr);
+  // If not found by matching identity address or pseudo address, find by RPA
+  if (n == nullptr) {
+    n = list_foreach(btm_sec_cb.sec_dev_rec, is_rpa_unresolvable, (void*)&bd_addr);
+  }
+
+  if (n != nullptr) {
     return static_cast<tBTM_SEC_DEV_REC*>(list_node(n));
   }
 
-  return NULL;
+  return nullptr;
 }
 
 static bool has_lenc_and_address_is_equal(void* data, void* context) {
@@ -377,7 +401,7 @@ static bool has_lenc_and_address_is_equal(void* data, void* context) {
     return true;
   }
 
-  return is_address_equal(data, context);
+  return is_not_same_identity_or_pseudo_address(data, context);
 }
 
 /*******************************************************************************
@@ -514,7 +538,7 @@ void btm_dev_consolidate_existing_connections(const RawAddress& bd_addr) {
       wipe_secrets_and_remove(p_dev_rec);
 
       btm_acl_consolidate(bd_addr, ble_conn_addr);
-      L2CA_Consolidate(bd_addr, ble_conn_addr);
+      stack::l2cap::get_interface().L2CA_Consolidate(bd_addr, ble_conn_addr);
       gatt_consolidate(bd_addr, ble_conn_addr);
       if (btm_consolidate_cb) {
         btm_consolidate_cb(bd_addr, ble_conn_addr);
@@ -522,7 +546,7 @@ void btm_dev_consolidate_existing_connections(const RawAddress& bd_addr) {
 
       /* To avoid race conditions between central/peripheral starting encryption
        * at same time, initiate it just from central. */
-      if (L2CA_GetBleConnRole(ble_conn_addr) == HCI_ROLE_CENTRAL) {
+      if (stack::l2cap::get_interface().L2CA_GetBleConnRole(ble_conn_addr) == HCI_ROLE_CENTRAL) {
         log::info("Will encrypt existing connection");
         BTM_SetEncryption(bd_addr, BT_TRANSPORT_LE, nullptr, nullptr, BTM_BLE_SEC_ENCRYPT);
       }
@@ -543,9 +567,8 @@ void btm_dev_consolidate_existing_connections(const RawAddress& bd_addr) {
  ******************************************************************************/
 tBTM_SEC_DEV_REC* btm_find_or_alloc_dev(const RawAddress& bd_addr) {
   tBTM_SEC_DEV_REC* p_dev_rec;
-  log::verbose("btm_find_or_alloc_dev");
   p_dev_rec = btm_find_dev(bd_addr);
-  if (p_dev_rec == NULL) {
+  if (p_dev_rec == nullptr) {
     /* Allocate a new device record or reuse the oldest one */
     p_dev_rec = btm_sec_alloc_dev(bd_addr);
   }
@@ -649,7 +672,7 @@ tBTM_SEC_DEV_REC* btm_sec_allocate_dev_rec(void) {
 tBTM_BOND_TYPE btm_get_bond_type_dev(const RawAddress& bd_addr) {
   tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bd_addr);
 
-  if (p_dev_rec == NULL) {
+  if (p_dev_rec == nullptr) {
     return BOND_TYPE_UNKNOWN;
   }
 
@@ -669,8 +692,14 @@ tBTM_BOND_TYPE btm_get_bond_type_dev(const RawAddress& bd_addr) {
 bool btm_set_bond_type_dev(const RawAddress& bd_addr, tBTM_BOND_TYPE bond_type) {
   tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bd_addr);
 
-  if (p_dev_rec == NULL) {
+  if (p_dev_rec == nullptr) {
+    log::warn("No security record for device {}", bd_addr);
     return false;
+  }
+
+  if (p_dev_rec->sec_rec.bond_type != bond_type) {
+    log::info("{} bond_type changed: {} -> {}", bd_addr,
+              bond_type_text(p_dev_rec->sec_rec.bond_type), bond_type_text(bond_type));
   }
 
   p_dev_rec->sec_rec.bond_type = bond_type;
@@ -720,7 +749,7 @@ bool BTM_Sec_AddressKnown(const RawAddress& address) {
   tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(address);
 
   // not a known device, we assume public address
-  if (p_dev_rec == NULL) {
+  if (p_dev_rec == nullptr) {
     log::warn("{}, unknown device", address);
     return true;
   }
@@ -779,12 +808,32 @@ const tBLE_BD_ADDR BTM_Sec_GetAddressWithType(const RawAddress& bd_addr) {
   }
 }
 
+#define DUMPSYS_TAG "shim::record"
+void DumpsysRecord(int fd) {
+  LOG_DUMPSYS_TITLE(fd, DUMPSYS_TAG);
+
+  if (btm_sec_cb.sec_dev_rec == nullptr) {
+    LOG_DUMPSYS(fd, "Record is empty - no devices");
+    return;
+  }
+
+  unsigned cnt = 0;
+  list_node_t* end = list_end(btm_sec_cb.sec_dev_rec);
+  for (list_node_t* node = list_begin(btm_sec_cb.sec_dev_rec); node != end;
+       node = list_next(node)) {
+    tBTM_SEC_DEV_REC* p_dev_rec = static_cast<tBTM_SEC_DEV_REC*>(list_node(node));
+    // TODO: handle in tBTM_SEC_DEV_REC.ToString
+    LOG_DUMPSYS(fd, "%03u %s", ++cnt, p_dev_rec->ToString().c_str());
+  }
+}
+#undef DUMPSYS_TAG
+
 namespace bluetooth {
-namespace testing {
 namespace legacy {
+namespace testing {
 
 void wipe_secrets_and_remove(tBTM_SEC_DEV_REC* p_dev_rec) { ::wipe_secrets_and_remove(p_dev_rec); }
 
-}  // namespace legacy
 }  // namespace testing
+}  // namespace legacy
 }  // namespace bluetooth

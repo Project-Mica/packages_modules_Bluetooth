@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,15 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#if TARGET_FLOSS
 #include "hci/msft.h"
 
 #include <bluetooth/log.h>
 #include <com_android_bluetooth_flags.h>
 #include <hardware/bt_common_types.h>
 
-#include "hal/hci_hal.h"
-#include "hci/hci_layer.h"
 #include "hci/hci_packets.h"
 
 namespace bluetooth {
@@ -38,17 +35,10 @@ struct Msft {
   std::vector<uint8_t> prefix;
 };
 
-const ModuleFactory MsftExtensionManager::Factory =
-        ModuleFactory([]() { return new MsftExtensionManager(); });
-
 struct MsftExtensionManager::impl {
-  impl(Module* module) : module_(module) {}
-
-  ~impl() {}
-
-  void start(os::Handler* handler, hal::HciHal* hal, hci::HciLayer* hci_layer) {
+  impl(os::Handler* handler, hal::HciHal* hal, hci::HciInterface* hci_layer) {
     log::info("MsftExtensionManager start()");
-    module_handler_ = handler;
+    handler_ = handler;
     hal_ = hal;
     hci_layer_ = hci_layer;
 
@@ -57,10 +47,13 @@ struct MsftExtensionManager::impl {
      * Query the kernel/drivers to derive the MSFT opcode so that
      * we can issue MSFT vendor specific commands.
      */
-    if (!supports_msft_extensions()) {
+    uint16_t opcode = hal_->getMsftOpcode();
+    if (opcode == 0) {
       log::info("MSFT extension is not supported.");
       return;
     }
+    msft_.opcode = opcode;
+    log::info("MSFT opcode 0x{:04x}", msft_.opcode.value());
 
     /*
      * The vendor prefix is required to distinguish among the vendor events
@@ -69,10 +62,16 @@ struct MsftExtensionManager::impl {
      */
     hci_layer_->EnqueueCommand(
             MsftReadSupportedFeaturesBuilder::Create(static_cast<OpCode>(msft_.opcode.value())),
-            module_handler_->BindOnceOn(this, &impl::on_msft_read_supported_features_complete));
+            handler_->BindOnceOn(this, &impl::on_msft_read_supported_features_complete));
   }
 
-  void stop() { log::info("MsftExtensionManager stop()"); }
+  ~impl() {
+    if (!com_android_bluetooth_flags_same_handler_for_all_modules()) {
+      handler_->Clear();
+      handler_->WaitUntilStopped(std::chrono::milliseconds(2000));
+      delete handler_;
+    }
+  }
 
   void handle_rssi_event(MsftRssiEventPayloadView /* view */) {
     log::warn("The Microsoft MSFT_RSSI_EVENT is not supported yet.");
@@ -122,20 +121,7 @@ struct MsftExtensionManager::impl {
     }
   }
 
-  bool supports_msft_extensions() {
-    if (msft_.opcode.has_value()) {
-      return true;
-    }
-
-    uint16_t opcode = hal_->getMsftOpcode();
-    if (opcode == 0) {
-      return false;
-    }
-
-    msft_.opcode = opcode;
-    log::info("MSFT opcode 0x{:04x}", msft_.opcode.value());
-    return true;
-  }
+  bool supports_msft_extensions() { return msft_.opcode.has_value(); }
 
   void msft_adv_monitor_add(const MsftAdvMonitor& monitor, MsftAdvMonitorAddCallback cb) {
     if (!supports_msft_extensions()) {
@@ -143,7 +129,7 @@ struct MsftExtensionManager::impl {
       return;
     }
 
-    if (com::android::bluetooth::flags::msft_addr_tracking_quirk()) {
+    if (com_android_bluetooth_flags_msft_addr_tracking_quirk()) {
       if (monitor.condition_type != MSFT_CONDITION_TYPE_ADDRESS &&
           monitor.condition_type != MSFT_CONDITION_TYPE_PATTERNS) {
         log::warn("Disallowed as MSFT condition type {} is not supported.", monitor.condition_type);
@@ -159,7 +145,7 @@ struct MsftExtensionManager::impl {
                         static_cast<OpCode>(msft_.opcode.value()), monitor.rssi_threshold_high,
                         monitor.rssi_threshold_low, monitor.rssi_threshold_low_time_interval,
                         monitor.rssi_sampling_period, monitor.addr_info.addr_type, addr),
-                module_handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_add_complete));
+                handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_add_complete));
         return;
       }
     }
@@ -187,7 +173,7 @@ struct MsftExtensionManager::impl {
                     static_cast<OpCode>(msft_.opcode.value()), monitor.rssi_threshold_high,
                     monitor.rssi_threshold_low, monitor.rssi_threshold_low_time_interval,
                     monitor.rssi_sampling_period, patterns),
-            module_handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_add_complete));
+            handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_add_complete));
   }
 
   void msft_adv_monitor_remove(uint8_t monitor_handle, MsftAdvMonitorRemoveCallback cb) {
@@ -200,7 +186,7 @@ struct MsftExtensionManager::impl {
     hci_layer_->EnqueueCommand(
             MsftLeCancelMonitorAdvBuilder::Create(static_cast<OpCode>(msft_.opcode.value()),
                                                   monitor_handle),
-            module_handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_remove_complete));
+            handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_remove_complete));
   }
 
   void msft_adv_monitor_enable(bool enable, MsftAdvMonitorEnableCallback cb) {
@@ -213,7 +199,7 @@ struct MsftExtensionManager::impl {
     hci_layer_->EnqueueCommand(
             MsftLeSetAdvFilterEnableBuilder::Create(static_cast<OpCode>(msft_.opcode.value()),
                                                     enable),
-            module_handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_enable_complete));
+            handler_->BindOnceOn(this, &impl::on_msft_adv_monitor_enable_complete));
   }
 
   void set_scanning_callback(ScanningCallback* callbacks) { scanning_callbacks_ = callbacks; }
@@ -226,7 +212,11 @@ struct MsftExtensionManager::impl {
     log::assert_that(view.IsValid(), "assert failed: view.IsValid()");
     auto status_view = MsftReadSupportedFeaturesCommandCompleteView::Create(
             MsftCommandCompleteView::Create(view));
-    log::assert_that(status_view.IsValid(), "assert failed: status_view.IsValid()");
+    if (!status_view.IsValid()) {
+      log::error("MSFT Read supported features failed");
+      msft_.opcode = std::nullopt;
+      return;
+    }
 
     if (status_view.GetStatus() != ErrorCode::SUCCESS) {
       log::warn("MSFT Command complete status {}", ErrorCodeText(status_view.GetStatus()));
@@ -259,7 +249,7 @@ struct MsftExtensionManager::impl {
     //       is unique within the vendor's events.
     hci_layer_->RegisterVendorSpecificEventHandler(
             static_cast<VseSubeventCode>(msft_.prefix[0]),
-            module_handler_->BindOn(this, &impl::handle_msft_events));
+            handler_->BindOn(this, &impl::handle_msft_events));
   }
 
   void on_msft_adv_monitor_add_complete(CommandCompleteView view) {
@@ -307,10 +297,9 @@ struct MsftExtensionManager::impl {
     msft_adv_monitor_enable_cb_.Run(status_view.GetStatus());
   }
 
-  Module* module_;
-  os::Handler* module_handler_;
+  os::Handler* handler_;
   hal::HciHal* hal_;
-  hci::HciLayer* hci_layer_;
+  hci::HciInterface* hci_layer_;
   Msft msft_;
   MsftAdvMonitorAddCallback msft_adv_monitor_add_cb_;
   MsftAdvMonitorRemoveCallback msft_adv_monitor_remove_cb_;
@@ -318,44 +307,36 @@ struct MsftExtensionManager::impl {
   ScanningCallback* scanning_callbacks_;
 };
 
-MsftExtensionManager::MsftExtensionManager() {
+MsftExtensionManager::MsftExtensionManager(os::Handler* handler, hal::HciHal* hal,
+                                           hci::HciInterface* hci_layer) {
   log::info("MsftExtensionManager()");
-  pimpl_ = std::make_unique<impl>(this);
+  pimpl_ = std::make_unique<impl>(handler, hal, hci_layer);
+  log::verbose("module started !!");
 }
 
-void MsftExtensionManager::ListDependencies(ModuleList* list) const {
-  list->add<hal::HciHal>();
-  list->add<hci::HciLayer>();
-}
-
-void MsftExtensionManager::Start() {
-  pimpl_->start(GetHandler(), GetDependency<hal::HciHal>(), GetDependency<hci::HciLayer>());
-}
-
-void MsftExtensionManager::Stop() { pimpl_->stop(); }
-
-std::string MsftExtensionManager::ToString() const { return "Microsoft Extension Manager"; }
+MsftExtensionManager::~MsftExtensionManager() {
+  log::verbose("module stopped !!");
+};
 
 bool MsftExtensionManager::SupportsMsftExtensions() { return pimpl_->supports_msft_extensions(); }
 
 void MsftExtensionManager::MsftAdvMonitorAdd(const MsftAdvMonitor& monitor,
                                              MsftAdvMonitorAddCallback cb) {
-  CallOn(pimpl_.get(), &impl::msft_adv_monitor_add, monitor, cb);
+  pimpl_->handler_->CallOn(pimpl_.get(), &impl::msft_adv_monitor_add, monitor, cb);
 }
 
 void MsftExtensionManager::MsftAdvMonitorRemove(uint8_t monitor_handle,
                                                 MsftAdvMonitorRemoveCallback cb) {
-  CallOn(pimpl_.get(), &impl::msft_adv_monitor_remove, monitor_handle, cb);
+  pimpl_->handler_->CallOn(pimpl_.get(), &impl::msft_adv_monitor_remove, monitor_handle, cb);
 }
 
 void MsftExtensionManager::MsftAdvMonitorEnable(bool enable, MsftAdvMonitorEnableCallback cb) {
-  CallOn(pimpl_.get(), &impl::msft_adv_monitor_enable, enable, cb);
+  pimpl_->handler_->CallOn(pimpl_.get(), &impl::msft_adv_monitor_enable, enable, cb);
 }
 
 void MsftExtensionManager::SetScanningCallback(ScanningCallback* callbacks) {
-  CallOn(pimpl_.get(), &impl::set_scanning_callback, callbacks);
+  pimpl_->handler_->CallOn(pimpl_.get(), &impl::set_scanning_callback, callbacks);
 }
 
 }  // namespace hci
 }  // namespace bluetooth
-#endif

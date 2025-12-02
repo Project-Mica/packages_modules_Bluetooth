@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,9 +15,9 @@
  */
 #pragma once
 
-#include <cstdint>
+#include <bluetooth/types/address.h>
 
-#include "types/raw_address.h"
+#include <cstdint>
 
 namespace bluetooth {
 namespace metrics {
@@ -38,6 +38,19 @@ void LogMetricsAclConnectionStateChanged(RawAddress* addr, uint32_t transport, u
 void LogMetricsChipsetInfoReport();
 
 void LogMetricsSuspendIdState(uint32_t state);
+
+void LogMetricsLLPrivacyState(uint32_t llp_state, uint32_t rpa_state);
+
+/**
+ * Log Mmc transcode round-trip time statistics
+ *
+ * @param maximum_rtt maximum round-trip time in this session
+ * @param mean_rtt the average of round-trip time in this session
+ * @param num_requests the number of transcoding requests in the session
+ * @param codec_type codec type used in this session
+ */
+void LogMetricMmcTranscodeRttStats(int maximum_rtt, double mean_rtt, int num_requests,
+                                   int codec_type);
 
 }  // namespace metrics
 }  // namespace bluetooth

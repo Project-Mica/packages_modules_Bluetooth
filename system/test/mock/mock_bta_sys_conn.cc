@@ -19,12 +19,13 @@
  *   Functions generated:19
  */
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/hci_role.h>
+
 #include <cstdint>
 
 #include "bta/sys/bta_sys.h"
 #include "test/common/mock_functions.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
 
 void bta_sys_app_close(tBTA_SYS_ID /* id */, uint8_t /* app_id */,
                        const RawAddress& /* peer_addr */) {
@@ -63,7 +64,7 @@ void bta_sys_reset_sniff(uint8_t /* id */, uint8_t /* app_id */,
   inc_func_call_count(__func__);
 }
 void bta_sys_rm_register(tBTA_SYS_CONN_CBACK* /* p_cback */) { inc_func_call_count(__func__); }
-void bta_sys_role_chg_register(tBTA_SYS_CONN_CBACK* /* p_cback */) {
+void bta_sys_role_chg_register(tBTA_SYS_ROLE_SWITCH_CBACK* /* p_cback */) {
   inc_func_call_count(__func__);
 }
 void bta_sys_sco_close(tBTA_SYS_ID /* id */, uint8_t /* app_id */,

@@ -24,12 +24,12 @@
 #ifndef BTA_HH_CO_H
 #define BTA_HH_CO_H
 
+#include <bluetooth/types/address.h>
 #include <linux/uhid.h>
 
 #include <cstdint>
 
 #include "bta/include/bta_hh_api.h"
-#include "types/raw_address.h"
 
 typedef struct {
   uint16_t rpt_uuid;
@@ -41,7 +41,7 @@ typedef struct {
 
 typedef enum : uint8_t {
   BTA_HH_UHID_INBOUND_INPUT_EVT,
-  BTA_HH_UHID_INBOUND_OPEN_TIMEOUT_EVT,
+  BTA_HH_UHID_INBOUND_READY_EVT,
   BTA_HH_UHID_INBOUND_CLOSE_EVT,
   BTA_HH_UHID_INBOUND_DSCP_EVT,
   BTA_HH_UHID_INBOUND_GET_REPORT_EVT,
@@ -53,7 +53,7 @@ typedef struct {
   union {
     uhid_event uhid;
   };
-} tBTA_HH_TO_UHID_EVT;
+} __attribute__((__packed__)) tBTA_HH_TO_UHID_EVT;
 
 /*******************************************************************************
  *

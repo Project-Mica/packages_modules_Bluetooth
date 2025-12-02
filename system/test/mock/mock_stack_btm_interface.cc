@@ -18,13 +18,17 @@
  * Generated mock file from original source file
  */
 
+#include "mock_stack_btm_interface.h"
+
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/bt_transport.h>
+
+#include "stack/include/btm_ble_api.h"
 #include "stack/include/btm_ble_api_types.h"
 #include "stack/include/btm_ble_sec_api_types.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/btm_sec_api_types.h"
 #include "stack/include/btm_status.h"
-#include "types/bt_transport.h"
-#include "types/raw_address.h"
 
 // Test accessible feature page
 uint8_t hci_feature_bytes_per_page[HCI_FEATURE_BYTES_PER_PAGE] = {};
@@ -54,13 +58,9 @@ struct btm_client_interface_t default_btm_client_interface = {
                                                         tBT_TRANSPORT /* transport */) -> bool {
                   return false;
                 },
-                .BTM_CancelRemoteDeviceName = []() -> tBTM_STATUS {
-                  return tBTM_STATUS::BTM_SUCCESS;
-                },
-                .BTM_ReadRemoteDeviceName = [](const RawAddress& /* remote_bda */,
-                                               tBTM_NAME_CMPL_CB* /* p_cb */,
-                                               tBT_TRANSPORT /* transport */) -> tBTM_STATUS {
-                  return tBTM_STATUS::BTM_SUCCESS;
+                .BTM_GetConnectedTransportAddress =
+                        [](RawAddress /* remote_bda */) -> std::pair<RawAddress, RawAddress> {
+                  return std::pair<RawAddress, RawAddress>();
                 },
                 .BTM_ReadRemoteFeatures = [](const RawAddress& /* addr */) -> uint8_t* {
                   return hci_feature_bytes_per_page;
@@ -89,7 +89,8 @@ struct btm_client_interface_t default_btm_client_interface = {
                                            tBT_TRANSPORT /* transport */) -> uint16_t { return 0; },
         },
         .link_policy = {
-                .BTM_GetRole = [](const RawAddress& /* remote_bd_addr */, tHCI_ROLE* /* p_role */)
+                .BTM_GetRole = [](const RawAddress& /* remote_bd_addr */,
+                                  tBT_TRANSPORT /* transport */, tHCI_ROLE* /* p_role */)
                         -> tBTM_STATUS { return tBTM_STATUS::BTM_SUCCESS; },
                 .BTM_SetPowerMode = [](uint8_t /* pm_id */, const RawAddress& /* remote_bda */,
                                        const tBTM_PM_PWR_MD* /* p_mode */) -> tBTM_STATUS {
@@ -142,11 +143,15 @@ struct btm_client_interface_t default_btm_client_interface = {
                 },
                 .BTM_IsEncrypted = [](const RawAddress& /* bd_addr */,
                                       tBT_TRANSPORT /* transport */) -> bool { return false; },
-                .BTM_SecIsSecurityPending = [](const RawAddress& /* bd_addr */) -> bool {
+                .BTM_SecIsLeSecurityPending = [](const RawAddress& /* bd_addr */) -> bool {
                   return false;
                 },
-                .BTM_IsLinkKeyKnown = [](const RawAddress& /* bd_addr */,
-                                         tBT_TRANSPORT /* transport */) -> bool { return false; },
+                .BTM_IsBonded = [](const RawAddress& /* bd_addr */,
+                                   tBT_TRANSPORT /* transport */) -> bool { return false; },
+                .BTM_SetSecurityLevel = [](bool /* is_originator */, const char* /*p_name */,
+                                           uint8_t /* service_id */, uint16_t /* sec_level */,
+                                           uint16_t /* psm */, uint32_t /* mx_proto_id */,
+                                           uint32_t /* mx_chan_id */) -> bool { return false; },
                 .BTM_SecClrService = [](uint8_t /* service_id */) -> uint8_t { return 0; },
                 .BTM_SecClrServiceByPsm = [](uint16_t /* psm */) -> uint8_t { return 0; },
                 .BTM_SecBond = [](const RawAddress& /* bd_addr */, tBLE_ADDR_TYPE /* addr_type */,
@@ -155,7 +160,6 @@ struct btm_client_interface_t default_btm_client_interface = {
                 .BTM_SecBondCancel = [](const RawAddress& /* bd_addr */) -> tBTM_STATUS {
                   return tBTM_STATUS::BTM_SUCCESS;
                 },
-
                 .BTM_RemoteOobDataReply = [](tBTM_STATUS /* res */, const RawAddress& /* bd_addr */,
                                              const Octet16& /* c */, const Octet16& /* r */) {},
                 .BTM_PINCodeReply = [](const RawAddress& /* bd_addr */, tBTM_STATUS /* res */,
@@ -170,10 +174,9 @@ struct btm_client_interface_t default_btm_client_interface = {
                 .BTM_SecReadDevName = [](const RawAddress& /* bd_addr */) -> const char* {
                   return nullptr;
                 },
-                .BTM_SecAddRmtNameNotifyCallback =
-                        [](tBTM_RMT_NAME_CALLBACK* /* p_callback */) -> bool { return false; },
-                .BTM_SecDeleteRmtNameNotifyCallback =
-                        [](tBTM_RMT_NAME_CALLBACK* /* p_callback */) -> bool { return false; },
+                .BTM_SecReadDevClass = [](const RawAddress& /* bd_addr */) -> DEV_CLASS {
+                  return kDevClassEmpty;
+                },
         },
         .ble = {
                 .BTM_BleGetEnergyInfo = [](tBTM_BLE_ENERGY_INFO_CBACK* /* p_ener_cback */)
@@ -184,7 +187,8 @@ struct btm_client_interface_t default_btm_client_interface = {
                   return tBTM_STATUS::BTM_SUCCESS;
                 },
                 .BTM_SetBleDataLength = [](const RawAddress& /* bd_addr */,
-                                           uint16_t /* tx_pdu_length */) -> tBTM_STATUS {
+                                           uint16_t /* tx_pdu_length */,
+                                           bool /* is_privileged_client */) -> tBTM_STATUS {
                   return tBTM_STATUS::BTM_SUCCESS;
                 },
                 .BTM_BleReadControllerFeatures =
@@ -230,8 +234,6 @@ struct btm_client_interface_t default_btm_client_interface = {
                 .BTM_ReadLocalDeviceName = [](const char** /* p_name */) -> tBTM_STATUS {
                   return tBTM_STATUS::BTM_SUCCESS;
                 },
-                .BTM_ReadLocalDeviceNameFromController = [](tBTM_CMPL_CB* /* p_rln_cmpl_cback */)
-                        -> tBTM_STATUS { return tBTM_STATUS::BTM_SUCCESS; },
                 .BTM_SetLocalDeviceName = [](const char* /* p_name */) -> tBTM_STATUS {
                   return tBTM_STATUS::BTM_SUCCESS;
                 },

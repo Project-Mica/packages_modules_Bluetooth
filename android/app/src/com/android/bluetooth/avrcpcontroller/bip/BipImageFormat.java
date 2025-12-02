@@ -16,6 +16,8 @@
 
 package com.android.bluetooth.avrcpcontroller;
 
+import static java.util.Objects.requireNonNull;
+
 import android.annotation.SuppressLint;
 import android.util.Log;
 
@@ -36,7 +38,8 @@ import java.util.Objects;
  * pixel="80*60-640*480"/>
  */
 public class BipImageFormat {
-    private static final String TAG = "avrcpcontroller.BipImageFormat";
+    private static final String TAG =
+            AvrcpControllerUtils.TAG_PREFIX_AVRCP_CONTROLLER + BipImageFormat.class.getSimpleName();
 
     public static final int FORMAT_NATIVE = 0;
     public static final int FORMAT_VARIANT = 1;
@@ -109,8 +112,8 @@ public class BipImageFormat {
             int maxSize,
             BipTransformation transformation) {
         mFormatType = type;
-        mEncoding = Objects.requireNonNull(encoding, "Encoding cannot be null");
-        mPixel = Objects.requireNonNull(pixel, "Pixel cannot be null");
+        mEncoding = requireNonNull(encoding);
+        mPixel = requireNonNull(pixel);
         mTransformation = transformation;
         mSize = size;
         mMaxSize = maxSize;
@@ -183,6 +186,12 @@ public class BipImageFormat {
     }
 
     @Override
+    public int hashCode() {
+        return Objects.hash(
+                getType(), getEncoding(), getPixel(), getTransformation(), getSize(), getMaxSize());
+    }
+
+    @Override
     @SuppressLint("ToStringReturnsNull") // Since this is used for encoding to xml
     public String toString() {
         if (mEncoding == null
@@ -197,8 +206,8 @@ public class BipImageFormat {
         }
 
         StringBuilder sb = new StringBuilder();
-        switch (mFormatType) {
-            case FORMAT_NATIVE:
+        return switch (mFormatType) {
+            case FORMAT_NATIVE -> {
                 sb.append("<native");
                 sb.append(" encoding=\"").append(mEncoding.toString()).append("\"");
                 sb.append(" pixel=\"").append(mPixel.toString()).append("\"");
@@ -206,8 +215,9 @@ public class BipImageFormat {
                     sb.append(" size=\"").append(mSize).append("\"");
                 }
                 sb.append(" />");
-                return sb.toString();
-            case FORMAT_VARIANT:
+                yield sb.toString();
+            }
+            case FORMAT_VARIANT -> {
                 sb.append("<variant");
                 sb.append(" encoding=\"").append(mEncoding.toString()).append("\"");
                 sb.append(" pixel=\"").append(mPixel.toString()).append("\"");
@@ -221,11 +231,13 @@ public class BipImageFormat {
                     sb.append(" maxsize=\"").append(mMaxSize).append("\"");
                 }
                 sb.append(" />");
-                return sb.toString();
-            default:
+                yield sb.toString();
+            }
+            default -> {
                 error("Unsupported format type '" + mFormatType + "'");
-        }
-        return null;
+                yield null;
+            }
+        };
     }
 
     private static void error(String msg) {

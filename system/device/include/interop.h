@@ -18,12 +18,12 @@
 
 #pragma once
 
+#include <bluetooth/types/address.h>
 #include <hardware/bluetooth.h>
 #include <stdbool.h>
 
 #include "include/hardware/bluetooth.h"
 #include "osi/include/list.h"
-#include "raw_address.h"
 
 static const char INTEROP_MODULE[] = "interop_module";
 
@@ -31,7 +31,6 @@ static const char INTEROP_MODULE[] = "interop_module";
 // Only add values at the end of this enum and before END_OF_INTEROP_LIST
 // do NOT delete values as they may be used in dynamic device configuration.
 typedef enum {
-
   BEGINNING_OF_INTEROP_LIST = 0,
   // Disable secure connections
   // This is for pre BT 4.1/2 devices that do not handle secure mode
@@ -48,6 +47,9 @@ typedef enum {
   // control correctly, leading to undesirable (potentially harmful) volume
   // levels or general lack of controlability.
   INTEROP_DISABLE_ABSOLUTE_VOLUME,
+
+  // Devices requiring this read characteristics via GATT_READ_CHAR_VALUE
+  INTEROP_DISABLE_SIRK_READ_BY_TYPE,
 
   // Disable automatic pairing with headsets/car-kits
   // Some car kits do not react kindly to a failed pairing attempt and
@@ -345,6 +347,9 @@ typedef enum {
   // collision.
   INTEROP_DELAY_AUTH,
 
+  // Add remote device into INTEROP_A2DP_DELAY_DISCONNECT blacklist
+  INTEROP_A2DP_DELAY_DISCONNECT,
+
   // Some LE HID devices contain more than one HOGP service.
   INTEROP_MULTIPLE_HOGP_SERVICE_CHOOSE_THIRD,
 
@@ -355,6 +360,31 @@ typedef enum {
   // To avoid slowing down profile connection set latency to 0.
   // Peer can request proper latency based on its power state later.
   INTEROP_HID_PREF_CONN_ZERO_LATENCY,
+
+  // Some HOGP devices have the report map longer than the maximum GATT
+  // attribute value length (512 bytes).
+  INTEROP_HOGP_LONG_REPORT,
+
+  // Some HOGP devices requires MTU exchange be part of the initial setup to
+  // function.
+  INTEROP_HOGP_FORCE_MTU_EXCHANGE,
+
+  // Some devices claim to support HFP in EIR but does not actually support it.
+  INTEROP_DISABLE_HF_PROFILE,
+
+  INTEROP_DISABLE_READ_LE_APPEARANCE,
+
+  // Some devices need inband ringing disabled
+  INTEROP_INBAND_RINGTONE_SET_TO_FALSE,
+
+  // Some devices don't respond when accept connection request
+  // with central role.
+  INTEROP_REMAIN_PERIPHERAL_ON_ACCEPT_CONNECTION_REQUEST,
+
+  // Some devices do not work well with incoming SMP over BR/EDR pairing requests
+  INTEROP_DISABLE_OUTGOING_BR_SMP,
+
+  INTEROP_HFP_SEND_OK_FOR_CLCC_AFTER_VOIP_CALL_END,
 
   END_OF_INTEROP_LIST
 } interop_feature_t;

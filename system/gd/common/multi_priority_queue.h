@@ -1,6 +1,6 @@
 /******************************************************************************
  *
- *  Copyright 2021 The Android Open Source Project
+ *  Copyright (C) 2021 The Android Open Source Project
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
  *  you may not use this file except in compliance with the License.
@@ -42,6 +42,12 @@ public:
   [[nodiscard]] bool empty() const { return next_to_dequeue_.empty(); }
 
   [[nodiscard]] size_t size() const { return next_to_dequeue_.size(); }
+
+  // Swaps the contents with the given instance.
+  void swap(MultiPriorityQueue& that) {
+    queues_.swap(that.queues_);
+    next_to_dequeue_.swap(that.next_to_dequeue_);
+  }
 
   // Push the item with specified priority
   void push(const T& t, int priority = 0) {

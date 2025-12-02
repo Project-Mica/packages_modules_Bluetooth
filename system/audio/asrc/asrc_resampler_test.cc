@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <iostream>
 
+#pragma GCC diagnostic ignored "-Wmissing-prototypes"
+
 bluetooth::common::MessageLoopThread message_loop_thread("main message loop");
 bluetooth::common::MessageLoopThread* get_main_thread() { return &message_loop_thread; }
 

@@ -26,22 +26,26 @@
 #define LOG_TAG "l2c_ble_conn_params"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <com_android_bluetooth_flags.h>
 
-#include "hci/controller_interface.h"
+#include "common/le_conn_params.h"
+#include "hci/controller.h"
 #include "hci/event_checkers.h"
 #include "hci/hci_interface.h"
 #include "hci/hci_packets.h"
 #include "internal_include/stack_config.h"
 #include "main/shim/acl_api.h"
 #include "main/shim/entry.h"
+#include "osi/include/properties.h"
 #include "stack/btm/btm_dev.h"
 #include "stack/include/acl_api.h"
 #include "stack/include/btm_ble_api_types.h"
 #include "stack/include/btm_client_interface.h"
-#include "stack/include/l2c_api.h"
+#include "stack/include/l2cap_hci_link_interface.h"
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/main_thread.h"
 #include "stack/l2cap/l2c_int.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
@@ -84,6 +88,10 @@ bool L2CA_UpdateBleConnParams(const RawAddress& rem_bda, uint16_t min_int, uint1
   p_lcb->latency = latency;
   p_lcb->timeout = timeout;
   p_lcb->conn_update_mask |= L2C_BLE_NEW_CONN_PARAM;
+  if (com_android_bluetooth_flags_initial_conn_params_p1()) {
+    p_lcb->conn_update_mask &= ~L2C_BLE_AGGRESSIVE_INITIAL_PARAM;
+  }
+
   p_lcb->min_ce_len = min_ce_len;
   p_lcb->max_ce_len = max_ce_len;
 
@@ -116,13 +124,26 @@ void L2CA_LockBleConnParamsForServiceDiscovery(const RawAddress& rem_bda, bool l
 
   if (lock == p_lcb->conn_update_blocked_by_service_discovery) {
     log::warn("{} service discovery already locked/unlocked conn params: {}", rem_bda, lock);
-    return;
+
+    if (!lock && com_android_bluetooth_flags_initial_conn_params_p1() &&
+        (p_lcb->conn_update_mask & L2C_BLE_AGGRESSIVE_INITIAL_PARAM)) {
+      p_lcb->conn_update_mask &= ~L2C_BLE_NOT_DEFAULT_PARAM;
+      p_lcb->conn_update_mask |= L2C_BLE_NEW_CONN_PARAM;
+      log::info("Service discovery is skipped. Relaxing connection parameters.");
+    } else {
+      return;
+    }
   }
 
   p_lcb->conn_update_blocked_by_service_discovery = lock;
 
   if (p_lcb->conn_update_blocked_by_profile_connection) {
     log::info("{} conn params stay locked because of audio setup", rem_bda);
+    return;
+  }
+
+  if (p_lcb->conn_update_blocked_by_lea_subrate_device) {
+    log::info("{} conn params stay locked because of lea subrate", rem_bda);
     return;
   }
 
@@ -162,8 +183,56 @@ void L2CA_LockBleConnParamsForProfileConnection(const RawAddress& rem_bda, bool 
     return;
   }
 
+  if (p_lcb->conn_update_blocked_by_lea_subrate_device) {
+    log::info("{} conn params stay locked because of lea subrate device", rem_bda);
+    return;
+  }
+
   log::info("{} Locking/unlocking conn params for audio setup: {}", rem_bda, lock);
   l2c_enable_update_ble_conn_params(p_lcb, !lock);
+}
+
+/* When called with lock=true, LE connection parameters will be locked on
+ * le audio subrate capable device, and we won't accept request to change it from remote. When
+ * called with lock=false, parameters are relaxed.
+ */
+void L2CA_LockBleConnParamsForLeAudioSubrate(const RawAddress& rem_bda, bool lock) {
+  if (stack_config_get_interface()->get_pts_conn_updates_disabled()) {
+    return;
+  }
+
+  tL2C_LCB* p_lcb = l2cu_find_lcb_by_bd_addr(rem_bda, BT_TRANSPORT_LE);
+  if (!p_lcb) {
+    log::warn("unknown address {}", rem_bda);
+    return;
+  }
+
+  if (p_lcb->transport != BT_TRANSPORT_LE) {
+    log::warn("{} not LE, link role {}", rem_bda, p_lcb->LinkRole());
+    return;
+  }
+
+  if (lock == p_lcb->conn_update_blocked_by_lea_subrate_device) {
+    log::info("{} lea subrate device already locked/unlocked conn params: {}", rem_bda, lock);
+    return;
+  }
+
+  p_lcb->conn_update_blocked_by_lea_subrate_device = lock;
+
+  if (lock) {
+    p_lcb->conn_update_mask |= L2C_BLE_AUDIO_PARAM_SUBRATE;
+    l2c_enable_update_ble_conn_params(p_lcb, false);
+    return;
+  }
+
+  p_lcb->conn_update_mask &= ~L2C_BLE_AUDIO_PARAM_SUBRATE;
+  if (!(p_lcb->conn_update_blocked_by_service_discovery ||
+        p_lcb->conn_update_blocked_by_profile_connection)) {
+    l2c_enable_update_ble_conn_params(p_lcb, true);
+    return;
+  }
+
+  l2cble_start_conn_update(p_lcb);
 }
 
 static bool l2c_enable_update_ble_conn_params(tL2C_LCB* p_lcb, bool enable) {
@@ -212,17 +281,49 @@ void l2cble_start_conn_update(tL2C_LCB* p_lcb) {
     return;
   }
 
-  if (p_lcb->conn_update_mask & L2C_BLE_CONN_UPDATE_DISABLE) {
+  if ((p_lcb->conn_update_mask & L2C_BLE_CONN_UPDATE_DISABLE) &&
+      !(p_lcb->conn_update_mask & L2C_BLE_AUDIO_PARAM_SUBRATE)) {
     /* application requests to disable parameters update.
        If parameters are already updated, lets set them
        up to what has been requested during connection establishement */
-    if (p_lcb->conn_update_mask & L2C_BLE_NOT_DEFAULT_PARAM &&
-        /* current connection interval is greater than default min */
-        p_lcb->min_interval > BTM_BLE_CONN_INT_MIN) {
-      /* use 7.5 ms as fast connection parameter, 0 peripheral latency */
-      min_conn_int = max_conn_int = BTM_BLE_CONN_INT_MIN;
+    if (p_lcb->conn_update_mask & L2C_BLE_NOT_DEFAULT_PARAM) {
+      if (com_android_bluetooth_flags_initial_conn_params_p1()) {
+        min_conn_int = LeConnectionParameters::GetMinConnIntervalAggressive();
+        max_conn_int = LeConnectionParameters::GetMaxConnIntervalAggressive();
+        log::info("min_conn_int={}, max_conn_int={}", min_conn_int, max_conn_int);
 
-      L2CA_AdjustConnectionIntervals(&min_conn_int, &max_conn_int, BTM_BLE_CONN_INT_MIN);
+        if (p_lcb->conn_update_mask & L2C_BLE_AGGRESSIVE_INITIAL_PARAM) {
+          // Usually, we can use the same aggressive connection parameters for service discovery.
+          // However when hearing aid is being used, the connection intervals may need to be
+          // adjusted.
+          uint16_t adjusted_min_conn_int = min_conn_int;
+          uint16_t adjusted_max_conn_int = max_conn_int;
+
+          stack::l2cap::get_interface().L2CA_AdjustConnectionIntervals(
+                  &adjusted_min_conn_int, &adjusted_max_conn_int, BTM_BLE_CONN_INT_MIN);
+
+          log::info("adjusted_min_conn_int={}, adjusted_max_conn_int={}", adjusted_min_conn_int,
+                    adjusted_max_conn_int);
+
+          if ((adjusted_min_conn_int == min_conn_int) && (adjusted_max_conn_int == max_conn_int)) {
+            log::info("No need to update connection parameters.");
+            p_lcb->conn_update_mask &= ~L2C_BLE_NOT_DEFAULT_PARAM;
+            p_lcb->conn_update_mask |= L2C_BLE_NEW_CONN_PARAM;
+            return;
+          }
+        }
+      } else {
+        if (p_lcb->min_interval <= BTM_BLE_CONN_INT_MIN) {
+          // Skip updating connection parameters for service discovery if we are already
+          // using default minimum interval.
+          return;
+        }
+        /* use 7.5 ms as fast connection parameter, 0 peripheral latency */
+        min_conn_int = max_conn_int = BTM_BLE_CONN_INT_MIN;
+      }
+
+      stack::l2cap::get_interface().L2CA_AdjustConnectionIntervals(&min_conn_int, &max_conn_int,
+                                                                   BTM_BLE_CONN_INT_MIN);
 
       peripheral_latency = BTM_BLE_CONN_PERIPHERAL_LATENCY_DEF;
       supervision_tout = BTM_BLE_CONN_TIMEOUT_DEF;
@@ -248,6 +349,26 @@ void l2cble_start_conn_update(tL2C_LCB* p_lcb) {
       if (p_lcb->IsLinkRoleCentral() ||
           (bluetooth::shim::GetController()->SupportsBleConnectionParametersRequest() &&
            acl_peer_supports_ble_connection_parameters_request(p_lcb->remote_bd_addr))) {
+        if (com_android_bluetooth_flags_initial_conn_params_p1() &&
+            (p_lcb->conn_update_mask & L2C_BLE_AGGRESSIVE_INITIAL_PARAM)) {
+          log::info("Relaxing aggressive initial connection parameters. addr={}",
+                    p_lcb->remote_bd_addr);
+          p_lcb->min_interval = LeConnectionParameters::GetMinConnIntervalRelaxed();
+          p_lcb->max_interval = LeConnectionParameters::GetMaxConnIntervalRelaxed();
+          p_lcb->conn_update_mask &= ~L2C_BLE_AGGRESSIVE_INITIAL_PARAM;
+        } else if (p_lcb->conn_update_mask & L2C_BLE_AUDIO_PARAM_SUBRATE) {
+          if (p_lcb->ConnInterval() <=
+                      LeConnectionParameters::GetMaxConnIntervalLeIsoAggressive() &&
+              p_lcb->ConnInterval() >=
+                      LeConnectionParameters::GetMinConnIntervalLeIsoAggressive()) {
+            return;
+          }
+          log::info("Use aggressive connection parameters for LE audio. addr={}",
+                    p_lcb->remote_bd_addr);
+          p_lcb->min_interval = LeConnectionParameters::GetMinConnIntervalLeIsoAggressive();
+          p_lcb->max_interval = LeConnectionParameters::GetMaxConnIntervalLeIsoAggressive();
+        }
+
         acl_ble_connection_parameters_request(p_lcb->Handle(), p_lcb->min_interval,
                                               p_lcb->max_interval, p_lcb->latency, p_lcb->timeout,
                                               p_lcb->min_ce_len, p_lcb->max_ce_len);
@@ -273,7 +394,7 @@ void l2cble_start_conn_update(tL2C_LCB* p_lcb) {
  * Returns          void
  *
  ******************************************************************************/
-void l2cble_process_conn_update_evt(uint16_t handle, uint8_t status, uint16_t /* interval */,
+void l2cble_process_conn_update_evt(uint16_t handle, uint8_t status, uint16_t interval,
                                     uint16_t /* latency */, uint16_t /* timeout */) {
   log::verbose("");
 
@@ -283,7 +404,7 @@ void l2cble_process_conn_update_evt(uint16_t handle, uint8_t status, uint16_t /*
     log::warn("Invalid handle: {}", handle);
     return;
   }
-
+  p_lcb->SetConnInterval(interval);
   p_lcb->conn_update_mask &= ~L2C_BLE_UPDATE_PENDING;
 
   if (status != HCI_SUCCESS) {
@@ -319,6 +440,9 @@ void l2cble_process_rc_param_request_evt(uint16_t handle, uint16_t int_min, uint
   p_lcb->max_interval = int_max;
   p_lcb->latency = latency;
   p_lcb->timeout = timeout;
+  if (com_android_bluetooth_flags_initial_conn_params_p1()) {
+    p_lcb->conn_update_mask &= ~L2C_BLE_AGGRESSIVE_INITIAL_PARAM;
+  }
 
   /* if update is enabled, always accept connection parameter update */
   if ((p_lcb->conn_update_mask & L2C_BLE_CONN_UPDATE_DISABLE) == 0) {
@@ -368,11 +492,12 @@ void l2cble_use_preferred_conn_params(const RawAddress& bda) {
     p_lcb->max_interval = p_dev_rec->conn_params.max_conn_int;
     p_lcb->timeout = p_dev_rec->conn_params.supervision_tout;
     p_lcb->latency = p_dev_rec->conn_params.peripheral_latency;
+    if (com_android_bluetooth_flags_initial_conn_params_p1()) {
+      p_lcb->conn_update_mask &= ~L2C_BLE_AGGRESSIVE_INITIAL_PARAM;
+    }
 
-    acl_ble_connection_parameters_request(p_lcb->Handle(), p_dev_rec->conn_params.min_conn_int,
-                                          p_dev_rec->conn_params.max_conn_int,
-                                          p_dev_rec->conn_params.peripheral_latency,
-                                          p_dev_rec->conn_params.supervision_tout, 0, 0);
+    p_lcb->conn_update_mask |= L2C_BLE_NEW_CONN_PARAM;
+    l2cble_start_conn_update(p_lcb);
   }
 }
 
@@ -405,17 +530,24 @@ static void l2cble_start_subrate_change(tL2C_LCB* p_lcb) {
     return;
   }
 
-  if (p_lcb->subrate_req_mask & L2C_BLE_SUBRATE_REQ_DISABLE) {
-    log::verbose("returning L2C_BLE_SUBRATE_REQ_DISABLE");
+  /* application allows to do update, if we were delaying one do it now */
+  if (!(p_lcb->subrate_req_mask & L2C_BLE_NEW_SUBRATE_PARAM)) {
+    log::verbose("returning no L2C_BLE_NEW_SUBRATE_PARAM");
     return;
   }
 
-  /* application allows to do update, if we were delaying one do it now */
-  if (!(p_lcb->subrate_req_mask & L2C_BLE_NEW_SUBRATE_PARAM) ||
-      (p_lcb->conn_update_mask & L2C_BLE_UPDATE_PENDING) ||
-      (p_lcb->conn_update_mask & L2C_BLE_NEW_CONN_PARAM)) {
-    log::verbose("returning L2C_BLE_NEW_SUBRATE_PARAM");
-    return;
+  if (!(p_lcb->conn_update_mask & L2C_BLE_AUDIO_PARAM_SUBRATE)) {
+    if (p_lcb->subrate_req_mask & L2C_BLE_SUBRATE_REQ_DISABLE) {
+      log::verbose("returning L2C_BLE_SUBRATE_REQ_DISABLE");
+      return;
+    }
+
+    /* application allows to do update, if we were delaying one do it now */
+    if ((p_lcb->conn_update_mask & L2C_BLE_UPDATE_PENDING) ||
+        (p_lcb->conn_update_mask & L2C_BLE_NEW_CONN_PARAM)) {
+      log::verbose("returning L2C_BLE_UPDATE_PENDING or L2C_BLE_NEW_CONN_PARAM");
+      return;
+    }
   }
 
   if (!bluetooth::shim::GetController()->SupportsBleConnectionSubrating() ||
@@ -439,26 +571,6 @@ static void l2cble_start_subrate_change(tL2C_LCB* p_lcb) {
   p_lcb->subrate_req_mask |= L2C_BLE_SUBRATE_REQ_PENDING;
   p_lcb->subrate_req_mask &= ~L2C_BLE_NEW_SUBRATE_PARAM;
   p_lcb->conn_update_mask |= L2C_BLE_NOT_DEFAULT_PARAM;
-}
-
-/*******************************************************************************
- *
- *  Function        L2CA_SetDefaultSubrate
- *
- *  Description     BLE Set Default Subrate
- *
- *  Parameters:     Subrate parameters
- *
- *  Return value:   void
- *
- ******************************************************************************/
-void L2CA_SetDefaultSubrate(uint16_t subrate_min, uint16_t subrate_max, uint16_t max_latency,
-                            uint16_t cont_num, uint16_t timeout) {
-  log::verbose("subrate_min={}, subrate_max={}, max_latency={}, cont_num={}, timeout={}",
-               subrate_min, subrate_max, max_latency, cont_num, timeout);
-
-  bluetooth::shim::ACL_LeSetDefaultSubrate(subrate_min, subrate_max, max_latency, cont_num,
-                                           timeout);
 }
 
 /*******************************************************************************

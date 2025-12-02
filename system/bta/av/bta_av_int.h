@@ -25,6 +25,8 @@
 #define BTA_AV_INT_H
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/hci_role.h>
 
 #include <cstdint>
 #include <string>
@@ -37,12 +39,11 @@
 #include "macros.h"
 #include "osi/include/list.h"
 #include "stack/include/a2dp_constants.h"
+#include "stack/include/avct_api.h"
 #include "stack/include/avdt_api.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/hci_error_code.h"
 #include "stack/sdp/sdp_discovery_db.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
 
 /*****************************************************************************
  *  Constants
@@ -63,8 +64,7 @@ enum {
   /* these events are handled by the AV stream state machine */
   BTA_AV_API_OPEN_EVT,
   BTA_AV_API_CLOSE_EVT,
-  BTA_AV_AP_START_EVT, /* the following 2 events must be in the same order as
-                          the *API_*EVT */
+  BTA_AV_AP_START_EVT,
   BTA_AV_AP_STOP_EVT,
   BTA_AV_API_RECONFIG_EVT,
   BTA_AV_API_PROTECT_REQ_EVT,
@@ -116,9 +116,6 @@ enum {
   BTA_AV_DEREG_COMP_EVT,
   BTA_AV_AVDT_RPT_CONN_EVT,
   BTA_AV_API_PEER_SEP_EVT,
-  BTA_AV_API_START_EVT, /* the following 2 events must be in the same order as
-                           the *AP_*EVT */
-  BTA_AV_API_STOP_EVT,
   BTA_AV_API_SET_LATENCY_EVT,
 };
 
@@ -132,10 +129,6 @@ enum {
 /* events that do not go through state machine */
 #define BTA_AV_FIRST_NSM_EVT BTA_AV_API_ENABLE_EVT
 #define BTA_AV_LAST_NSM_EVT BTA_AV_API_SET_LATENCY_EVT
-
-/* API events passed to both SSMs (by bta_av_api_to_ssm) */
-#define BTA_AV_FIRST_A2S_API_EVT BTA_AV_API_START_EVT
-#define BTA_AV_FIRST_A2S_SSM_EVT BTA_AV_AP_START_EVT
 
 #define BTA_AV_LAST_EVT BTA_AV_API_SET_LATENCY_EVT
 
@@ -262,13 +255,13 @@ typedef struct {
   bool is_low_latency;
 } tBTA_AV_API_SET_LATENCY;
 
-/* data type for BTA_AV_API_START_EVT and bta_av_do_start */
+/* data type for BTA_AV_AP_START_EVT from API and bta_av_do_start */
 typedef struct {
   BT_HDR_RIGID hdr;
   bool use_latency_mode;
 } tBTA_AV_DO_START;
 
-/* data type for BTA_AV_API_STOP_EVT */
+/* data type for BTA_AV_AP_STOP_EVT from API*/
 typedef struct {
   BT_HDR_RIGID hdr;
   bool suspend;
@@ -411,7 +404,7 @@ typedef struct {
 } tBTA_AV_SEP;
 
 enum : uint8_t {
-  /* initiator/acceptor role for adaption */
+  /* initiator/acceptor role for adaptation */
   BTA_AV_ROLE_AD_INT = 0x00, /* initiator */
   BTA_AV_ROLE_AD_ACP = 0x01, /* acceptor */
 
@@ -495,10 +488,12 @@ public:
   list_t* a2dp_list;       /* used for audio channels only */
   tBTA_AV_Q_INFO q_info;
   tAVDT_SEP_INFO sep_info[BTA_AV_NUM_SEPS]; /* stream discovery results */
+  AvdtpSepConfig default_sep_cfg;           /* local default SEP configuration */
   AvdtpSepConfig cfg;                       /* local SEP configuration */
   alarm_t* avrc_ct_timer;                   /* delay timer for AVRC CT */
   alarm_t* link_signalling_timer;
   alarm_t* accept_signalling_timer; /* timer to monitor signalling when accepting */
+  alarm_t* accept_open_timer;       /* timer to monitor AVDT open when accepting */
   uint16_t l2c_cid;                 /* L2CAP channel ID */
   uint16_t stream_mtu;              /* MTU of stream */
   uint8_t media_type;               /* Media type: AVDT_MEDIA_TYPE_* */
@@ -526,13 +521,15 @@ public:
   bool use_rc;                    /* true if AVRCP is allowed */
   bool started;                   /* true if stream started */
   bool use_rtp_header_marker_bit; /* true if the encoded data packets have RTP
-                                   * headers, and the Marker bit in the header
+                                   * headers, with the Marker bit in the header
                                    * is set according to RFC 6416 */
   uint8_t co_started;             /* non-zero, if stream started from call-out perspective */
   bool recfg_sup;                 /* true if the first attempt to reconfigure the stream was
-                                     successful, else False if command fails */
-  bool suspend_sup;               /* true if Suspend stream is supported, else false if
-                                     suspend command fails */
+                                     successful, false if command fails */
+  bool suspend_sup;               /* true if Suspend stream is supported, false if suspend command
+                                     fails */
+  bool suspending;                /* true if outgoing Suspend is sent, else false if
+                                     confirmation is received */
   bool deregistering;             /* true if deregistering */
   bool sco_suspend;               /* true if SUSPEND is issued automatically for SCO */
   uint8_t coll_mask;              /* Mask to check incoming and outgoing collision */
@@ -654,22 +651,6 @@ typedef struct {
 constexpr uint32_t kEnablingAttemptsIntervalMs = 100;
 constexpr uint8_t kEnablingAttemptsCountMaximum = 5;
 
-// A2DP offload VSC parameters
-class tBT_A2DP_OFFLOAD {
-public:
-  uint32_t codec_type;                  /* codec types ex: SBC/AAC/LDAC/APTx */
-  uint16_t max_latency;                 /* maximum latency */
-  std::array<uint8_t, 2> scms_t_enable; /* SCMS-T enable */
-  uint32_t sample_rate;                 /* Sample rates ex: 44.1/48/88.2/96 Khz */
-  uint8_t bits_per_sample;              /* bits per sample ex: 16/24/32 */
-  uint8_t ch_mode;                      /* None:0 Left:1 Right:2 */
-  uint32_t encoded_audio_bitrate;       /* encoder audio bitrates */
-  uint16_t acl_hdl;                     /* connection handle */
-  uint16_t l2c_rcid;                    /* l2cap channel id */
-  uint16_t mtu;                         /* MTU size */
-  uint8_t codec_info[32];               /* Codec specific information */
-};
-
 /* Vendor OFFLOAD VSC */
 #define HCI_VSQC_CONTROLLER_A2DP_OPCODE 0x000A
 
@@ -708,7 +689,7 @@ bool bta_av_chk_start(tBTA_AV_SCB* p_scb);
 void bta_av_restore_switch(void);
 void bta_av_conn_cback(uint8_t handle, const RawAddress& bd_addr, uint8_t event, tAVDT_CTRL* p_data,
                        uint8_t scb_index);
-uint8_t bta_av_rc_create(tBTA_AV_CB* p_cb, uint8_t role, uint8_t shdl, uint8_t lidx);
+uint8_t bta_av_rc_create(tBTA_AV_CB* p_cb, tAVCT_ROLE role, uint8_t shdl, uint8_t lidx);
 void bta_av_stream_chg(tBTA_AV_SCB* p_scb, bool started);
 bool bta_av_is_scb_opening(tBTA_AV_SCB* p_scb);
 bool bta_av_is_scb_incoming(tBTA_AV_SCB* p_scb);
@@ -724,7 +705,6 @@ void bta_av_sm_execute(tBTA_AV_CB* p_cb, uint16_t event, tBTA_AV_DATA* p_data);
 void bta_av_ssm_execute(tBTA_AV_SCB* p_scb, uint16_t event, tBTA_AV_DATA* p_data);
 bool bta_av_hdl_event(const BT_HDR_RIGID* p_msg);
 const char* bta_av_evt_code(uint16_t evt_code);
-bool bta_av_switch_if_needed(tBTA_AV_SCB* p_scb);
 bool bta_av_link_role_ok(tBTA_AV_SCB* p_scb, uint8_t bits);
 
 /* nsm action functions */
@@ -814,9 +794,9 @@ void bta_av_vendor_offload_stop(void);
 void bta_av_st_rc_timer(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data);
 void bta_av_api_set_peer_sep(tBTA_AV_DATA* p_data);
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<tBTA_AV_RS_RES> : enum_formatter<tBTA_AV_RS_RES> {};
-}  // namespace fmt
+}  // namespace std
 
 #endif /* BTA_AV_INT_H */

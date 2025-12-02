@@ -27,6 +27,8 @@
 
 #include <base/functional/callback.h>
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <com_android_bluetooth_flags.h>
 #include <frameworks/proto_logging/stats/enums/bluetooth/enums.pb.h>
 
 #include <cstdint>
@@ -35,12 +37,11 @@
 #include "internal_include/bt_target.h"
 #include "internal_include/bt_trace.h"
 #include "main/shim/entry.h"
-#include "os/logging/log_adapter.h"
 #include "osi/include/allocator.h"
 #include "osi/include/mutex.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
-#include "stack/include/stack_metrics_logging.h"
+#include "stack/include/rfc_metrics.h"
 #include "stack/l2cap/l2c_int.h"
 #include "stack/rfcomm/port_int.h"
 #include "stack/rfcomm/rfc_int.h"
@@ -50,9 +51,8 @@ using namespace bluetooth;
 /*
  * Local function definitions
  */
-uint32_t port_rfc_send_tx_data(tPORT* p_port);
-void port_rfc_closed(tPORT* p_port, uint8_t res);
-void port_get_credits(tPORT* p_port, uint8_t k);
+static uint32_t port_rfc_send_tx_data(tPORT* p_port);
+static void port_get_credits(tPORT* p_port, uint8_t k);
 
 /*******************************************************************************
  *
@@ -65,7 +65,7 @@ void port_get_credits(tPORT* p_port, uint8_t k);
  *
  ******************************************************************************/
 int port_open_continue(tPORT* p_port) {
-  log::verbose("port_open_continue, p_port:{}", fmt::ptr(p_port));
+  log::verbose("port_open_continue, p_port:{}", std::format_ptr(p_port));
 
   /* Check if multiplexer channel has already been established */
   tRFC_MCB* p_mcb = rfc_alloc_multiplexer_channel(p_port->bd_addr, true);
@@ -120,7 +120,7 @@ int port_open_continue(tPORT* p_port) {
 void port_start_control(tPORT* p_port) {
   tRFC_MCB* p_mcb = p_port->rfc.p_mcb;
 
-  if (p_mcb == NULL) {
+  if (p_mcb == nullptr) {
     return;
   }
 
@@ -138,11 +138,11 @@ void port_start_control(tPORT* p_port) {
 void port_start_par_neg(tPORT* p_port) {
   tRFC_MCB* p_mcb = p_port->rfc.p_mcb;
 
-  if (p_mcb == NULL) {
+  if (p_mcb == nullptr) {
     return;
   }
 
-  RFCOMM_PortParameterNegotiationRequest(p_mcb, p_port->dlci, &p_port->user_port_pars);
+  RFCOMM_PortParameterNegotiationRequest(p_mcb, p_port->dlci, &p_port->user_port_settings);
 }
 
 /*******************************************************************************
@@ -175,17 +175,17 @@ void port_start_close(tPORT* p_port) {
     events |= PORT_EV_ERR;
   }
 
-  if ((p_port->p_callback != NULL) && events) {
+  if ((p_port->p_callback != nullptr) && events) {
     p_port->p_callback(events, p_port->handle);
   }
 
   /* Check if RFCOMM side has been closed while the message was queued */
-  if ((p_mcb == NULL) || (p_port->rfc.state == RFC_STATE_CLOSED)) {
+  if ((p_mcb == nullptr) || (p_port->rfc.sm_cb.state == RFC_STATE_CLOSED)) {
     /* Call management callback function before calling port_release_port() to
      * clear tPort */
     if (p_port->p_mgmt_callback) {
       p_port->p_mgmt_callback(PORT_CLOSED, p_port->handle);
-      log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::RFCOMM_PORT_START_CLOSE, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_PORT_START_CLOSE);
     }
 
     port_release_port(p_port);
@@ -220,7 +220,9 @@ void PORT_StartCnf(tRFC_MCB* p_mcb, uint16_t result) {
       } else {
         log::warn("Unable start configuration dlci:{} result:{}", p_port->dlci, result);
 
-        rfc_release_multiplexer_channel(p_mcb);
+        if (!com_android_bluetooth_flags_fix_socket_connection_failed_no_callback()) {
+          rfc_release_multiplexer_channel(p_mcb);
+        }
 
         /* Send event to the application */
         if (p_port->p_callback && (p_port->ev_mask & PORT_EV_CONNECT_ERR)) {
@@ -229,18 +231,29 @@ void PORT_StartCnf(tRFC_MCB* p_mcb, uint16_t result) {
 
         if (p_port->p_mgmt_callback) {
           p_port->p_mgmt_callback(PORT_START_FAILED, p_port->handle);
-          log_counter_metrics(
-                  android::bluetooth::CodePathCounterKeyEnum::RFCOMM_PORT_START_CNF_FAILED, 1);
+          bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_PORT_START_CNF_FAILED);
         }
         port_release_port(p_port);
       }
     }
   }
 
-  /* There can be a situation when after starting connection, user closes the */
-  /* port, we can catch it here to close multiplexor channel */
-  if (no_ports_up) {
-    rfc_check_mcb_active(p_mcb);
+  if (com_android_bluetooth_flags_fix_socket_connection_failed_no_callback()) {
+    /* There can be a situation when after starting connection, user closes the */
+    /* port, we can catch it here to close multiplexor channel */
+    if (no_ports_up) {
+      rfc_check_mcb_active(p_mcb);
+    } else if (result != RFCOMM_SUCCESS) {
+      /* If we failed to start rfcomm socket connection, */
+      /* we should release multiplexor channel with p_mcb */
+      rfc_release_multiplexer_channel(p_mcb);
+    }
+  } else {
+    /* There can be a situation when after starting connection, user closes the */
+    /* port, we can catch it here to close multiplexor channel */
+    if (no_ports_up) {
+      rfc_check_mcb_active(p_mcb);
+    }
   }
 }
 
@@ -262,8 +275,9 @@ void PORT_StartInd(tRFC_MCB* p_mcb) {
 
   p_port = &rfc_cb.port.port[0];
   for (i = 0; i < MAX_RFC_PORTS; i++, p_port++) {
-    if ((p_port->rfc.p_mcb == NULL) || (p_port->rfc.p_mcb == p_mcb)) {
-      log::verbose("PORT_StartInd, RFCOMM_StartRsp RFCOMM_SUCCESS: p_mcb:{}", fmt::ptr(p_mcb));
+    if ((p_port->rfc.p_mcb == nullptr) || (p_port->rfc.p_mcb == p_mcb)) {
+      log::verbose("PORT_StartInd, RFCOMM_StartRsp RFCOMM_SUCCESS: p_mcb:{}",
+                   std::format_ptr(p_mcb));
       RFCOMM_StartRsp(p_mcb, RFCOMM_SUCCESS);
       return;
     }
@@ -284,12 +298,12 @@ void PORT_StartInd(tRFC_MCB* p_mcb) {
 void PORT_ParNegInd(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint8_t cl, uint8_t k) {
   log::verbose("bd_addr={}, dlci={}, mtu={}", p_mcb->bd_addr, dlci, mtu);
   tPORT* p_port = port_find_mcb_dlci_port(p_mcb, dlci);
-  if (!p_port) {
+  if (p_port == nullptr) {
     /* This can be a first request for this port */
     p_port = port_find_dlci_port(dlci);
-    if (!p_port) {
+    if (p_port == nullptr) {
       log::error("Disconnect RFCOMM, port not found, dlci={}, p_mcb={}, bd_addr={}", dlci,
-                 fmt::ptr(p_mcb), p_mcb->bd_addr);
+                 std::format_ptr(p_mcb), p_mcb->bd_addr);
       /* If the port cannot be opened, send a DM.  Per Errata 1205 */
       rfc_send_dm(p_mcb, dlci, false);
       /* check if this is the last port open, some headsets have
@@ -343,7 +357,9 @@ void PORT_ParNegInd(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint8_t cl, uin
 
     /* Set convergence layer and number of credits (k) */
     our_cl = RFCOMM_PN_CONV_LAYER_CBFC_R;
-    our_k = (p_port->credit_rx_max < RFCOMM_K_MAX) ? p_port->credit_rx_max : RFCOMM_K_MAX;
+    our_k = (p_port->rfc_cfg_info.init_credit_present) ? p_port->rfc_cfg_info.init_credit
+            : (p_port->credit_rx_max < RFCOMM_K_MAX)   ? p_port->credit_rx_max
+                                                       : RFCOMM_K_MAX;
     p_port->credit_rx = our_k;
   } else {
     /* must not be using credit based flow control; use TS 7.10 */
@@ -367,7 +383,7 @@ void PORT_ParNegInd(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint8_t cl, uin
 void PORT_ParNegCnf(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint8_t cl, uint8_t k) {
   log::verbose("PORT_ParNegCnf dlci:{} mtu:{} cl: {} k: {}", dlci, mtu, cl, k);
   tPORT* p_port = port_find_mcb_dlci_port(p_mcb, dlci);
-  if (!p_port) {
+  if (p_port == nullptr) {
     log::warn("port is null for {}", p_mcb->bd_addr);
     return;
   }
@@ -416,13 +432,13 @@ void PORT_ParNegCnf(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint8_t cl, uin
 void PORT_DlcEstablishInd(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu) {
   tPORT* p_port = port_find_mcb_dlci_port(p_mcb, dlci);
 
-  log::verbose("p_mcb:{}, dlci:{} mtu:{}i, p_port:{}, bd_addr:{}", fmt::ptr(p_mcb), dlci, mtu,
-               fmt::ptr(p_port), p_mcb->bd_addr);
+  log::verbose("p_mcb:{}, dlci:{} mtu:{}i, p_port:{}, bd_addr:{}", std::format_ptr(p_mcb), dlci,
+               mtu, std::format_ptr(p_port), p_mcb->bd_addr);
 
-  if (!p_port) {
+  if (p_port == nullptr) {
     /* This can be a first request for this port */
     p_port = port_find_dlci_port(dlci);
-    if (!p_port) {
+    if (p_port == nullptr) {
       RFCOMM_DlcEstablishRsp(p_mcb, dlci, 0, RFCOMM_ERROR);
       return;
     }
@@ -445,10 +461,17 @@ void PORT_DlcEstablishInd(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu) {
     (p_port->p_callback)(PORT_EV_CONNECTED, p_port->handle);
   }
 
-  if (p_port->p_mgmt_callback) {
-    p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::RFCOMM_CONNECTION_SUCCESS_IND,
-                        1);
+  if (com_android_bluetooth_flags_indicate_rfcomm_connection_complete_after_msc()) {
+    if (p_port->rfc_cfg_info.data_path != BTSOCK_DATA_PATH_HARDWARE_OFFLOAD &&
+        p_port->p_mgmt_callback) {
+      p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_CONNECTION_SUCCESS_IND);
+    }
+  } else {
+    if (p_port->p_mgmt_callback) {
+      p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_CONNECTION_SUCCESS_IND);
+    }
   }
 
   p_port->state = PORT_CONNECTION_STATE_OPENED;
@@ -469,14 +492,15 @@ void PORT_DlcEstablishCnf(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint16_t 
 
   log::verbose("PORT_DlcEstablishCnf dlci:{} mtu:{} result:{}", dlci, mtu, result);
 
-  if (!p_port) {
+  if (p_port == nullptr) {
+    log::warn("port is null for {}", p_mcb->bd_addr);
     return;
   }
 
   if (result != RFCOMM_SUCCESS) {
     log::warn("Unable to establish configuration dlci:{} result:{}", dlci, result);
     port_rfc_closed(p_port, PORT_START_FAILED);
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::RFCOMM_PORT_START_FAILED, 1);
+    bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_PORT_START_FAILED);
     return;
   }
 
@@ -492,17 +516,25 @@ void PORT_DlcEstablishCnf(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint16_t 
     (p_port->p_callback)(PORT_EV_CONNECTED, p_port->handle);
   }
 
-  if (p_port->p_mgmt_callback) {
-    p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::RFCOMM_CONNECTION_SUCCESS_CNF,
-                        1);
+  if (com_android_bluetooth_flags_indicate_rfcomm_connection_complete_after_msc()) {
+    if (p_port->rfc_cfg_info.data_path != BTSOCK_DATA_PATH_HARDWARE_OFFLOAD &&
+        p_port->p_mgmt_callback) {
+      p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_CONNECTION_SUCCESS_CNF);
+    }
+  } else {
+    if (p_port->p_mgmt_callback) {
+      p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_CONNECTION_SUCCESS_CNF);
+    }
   }
+
   p_port->state = PORT_CONNECTION_STATE_OPENED;
 
   /* RPN is required only if we want to tell DTE how the port should be opened
    */
   if ((p_port->uuid == UUID_SERVCLASS_DIALUP_NETWORKING) || (p_port->uuid == UUID_SERVCLASS_FAX)) {
-    RFCOMM_PortParameterNegotiationRequest(p_port->rfc.p_mcb, p_port->dlci, NULL);
+    RFCOMM_PortParameterNegotiationRequest(p_port->rfc.p_mcb, p_port->dlci, nullptr);
   } else {
     RFCOMM_ControlReq(p_port->rfc.p_mcb, p_port->dlci, &p_port->local_ctrl);
   }
@@ -519,24 +551,24 @@ void PORT_DlcEstablishCnf(tRFC_MCB* p_mcb, uint8_t dlci, uint16_t mtu, uint16_t 
  *                  allocated before meaning that application already made open.
  *
  ******************************************************************************/
-void PORT_PortNegInd(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_STATE* p_pars, uint16_t param_mask) {
+void PORT_PortNegInd(tRFC_MCB* p_mcb, uint8_t dlci, PortSettings* p_settings, uint16_t param_mask) {
   tPORT* p_port = port_find_mcb_dlci_port(p_mcb, dlci);
 
   log::verbose("PORT_PortNegInd");
 
-  if (!p_port) {
+  if (p_port == nullptr) {
     /* This can be a first request for this port */
     p_port = port_find_dlci_port(dlci);
-    if (!p_port) {
-      RFCOMM_PortParameterNegotiationResponse(p_mcb, dlci, p_pars, 0);
+    if (p_port == nullptr) {
+      RFCOMM_PortParameterNegotiationResponse(p_mcb, dlci, p_settings, 0);
       return;
     }
     p_mcb->port_handles[dlci] = p_port->handle;
   }
 
   /* Check if the flow control is acceptable on local side */
-  p_port->peer_port_pars = *p_pars;
-  RFCOMM_PortParameterNegotiationResponse(p_mcb, dlci, p_pars, param_mask);
+  p_port->peer_port_settings = *p_settings;
+  RFCOMM_PortParameterNegotiationResponse(p_mcb, dlci, p_settings, param_mask);
 }
 
 /*******************************************************************************
@@ -547,13 +579,14 @@ void PORT_PortNegInd(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_STATE* p_pars, uint16_
  *                  state for the port.  Propagate change to the user.
  *
  ******************************************************************************/
-void PORT_PortNegCnf(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_STATE* /* p_pars */, uint16_t result) {
+void PORT_PortNegCnf(tRFC_MCB* p_mcb, uint8_t dlci, PortSettings* /* p_settings */,
+                     uint16_t result) {
   tPORT* p_port = port_find_mcb_dlci_port(p_mcb, dlci);
 
   log::verbose("PORT_PortNegCnf");
 
-  if (!p_port) {
-    log::warn("PORT_PortNegCnf no port");
+  if (p_port == nullptr) {
+    log::warn("port is null for {}", p_mcb->bd_addr);
     return;
   }
   /* Port negotiation failed. Drop the connection */
@@ -562,7 +595,7 @@ void PORT_PortNegCnf(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_STATE* /* p_pars */, u
     RFCOMM_DlcReleaseReq(p_mcb, p_port->dlci);
 
     port_rfc_closed(p_port, PORT_PORT_NEG_FAILED);
-    log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::RFCOMM_PORT_NEG_FAILED, 1);
+    bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_PORT_NEG_FAILED);
     return;
   }
 
@@ -588,7 +621,8 @@ void PORT_ControlInd(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_CTRL* p_pars) {
 
   log::verbose("PORT_ControlInd");
 
-  if (!p_port) {
+  if (p_port == nullptr) {
+    log::warn("port is null for {}", p_mcb->bd_addr);
     return;
   }
 
@@ -628,6 +662,15 @@ void PORT_ControlInd(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_CTRL* p_pars) {
                (p_port->peer_ctrl.modem_signal & MODEM_SIGNAL_RTSCTS) ? 1 : 0,
                (p_port->peer_ctrl.modem_signal & MODEM_SIGNAL_RI) ? 1 : 0,
                (p_port->peer_ctrl.modem_signal & MODEM_SIGNAL_DCD) ? 1 : 0);
+
+  if (com_android_bluetooth_flags_indicate_rfcomm_connection_complete_after_msc()) {
+    if (p_port->rfc_cfg_info.data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD) {
+      if (p_port->port_ctrl == PORT_CTRL_SETUP_COMPLETED && p_port->p_mgmt_callback) {
+        p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
+        bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_CONNECTION_SUCCESS_IND);
+      }
+    }
+  }
 }
 
 /*******************************************************************************
@@ -644,7 +687,8 @@ void PORT_ControlCnf(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_CTRL* /* p_pars */) {
 
   log::verbose("PORT_ControlCnf");
 
-  if (!p_port) {
+  if (p_port == nullptr) {
+    log::warn("port is null for {}", p_mcb->bd_addr);
     return;
   }
 
@@ -665,6 +709,15 @@ void PORT_ControlCnf(tRFC_MCB* p_mcb, uint8_t dlci, tPORT_CTRL* /* p_pars */) {
   if (event && p_port->p_callback) {
     (p_port->p_callback)(event, p_port->handle);
   }
+
+  if (com_android_bluetooth_flags_indicate_rfcomm_connection_complete_after_msc()) {
+    if (p_port->rfc_cfg_info.data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD) {
+      if (p_port->port_ctrl == PORT_CTRL_SETUP_COMPLETED && p_port->p_mgmt_callback) {
+        p_port->p_mgmt_callback(PORT_SUCCESS, p_port->handle);
+        bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_CONNECTION_SUCCESS_CNF);
+      }
+    }
+  }
 }
 
 /*******************************************************************************
@@ -681,7 +734,8 @@ void PORT_LineStatusInd(tRFC_MCB* p_mcb, uint8_t dlci, uint8_t line_status) {
 
   log::verbose("PORT_LineStatusInd");
 
-  if (!p_port) {
+  if (p_port == nullptr) {
+    log::warn("port is null for {}", p_mcb->bd_addr);
     return;
   }
 
@@ -699,7 +753,7 @@ void PORT_LineStatusInd(tRFC_MCB* p_mcb, uint8_t dlci, uint8_t line_status) {
     event |= PORT_EV_ERR;
   }
 
-  if ((p_port->p_callback != NULL) && (p_port->ev_mask & event)) {
+  if ((p_port->p_callback != nullptr) && (p_port->ev_mask & event)) {
     p_port->p_callback((p_port->ev_mask & event), p_port->handle);
   }
 }
@@ -715,11 +769,12 @@ void PORT_LineStatusInd(tRFC_MCB* p_mcb, uint8_t dlci, uint8_t line_status) {
 void PORT_DlcReleaseInd(tRFC_MCB* p_mcb, uint8_t dlci) {
   log::verbose("dlci:{}, bd_addr:{}", dlci, p_mcb->bd_addr);
   tPORT* p_port = port_find_mcb_dlci_port(p_mcb, dlci);
-  if (!p_port) {
+  if (p_port == nullptr) {
+    log::warn("port is null for {}", p_mcb->bd_addr);
     return;
   }
   port_rfc_closed(p_port, PORT_CLOSED);
-  log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::RFCOMM_PORT_CLOSED, 1);
+  bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_PORT_CLOSED);
 }
 
 /*******************************************************************************
@@ -740,8 +795,8 @@ void PORT_CloseInd(tRFC_MCB* p_mcb) {
   for (i = 0; i < MAX_RFC_PORTS; i++, p_port++) {
     if (p_port->rfc.p_mcb == p_mcb) {
       port_rfc_closed(p_port, PORT_PEER_CONNECTION_FAILED);
-      log_counter_metrics(
-              android::bluetooth::CodePathCounterKeyEnum::RFCOMM_PORT_PEER_CONNECTION_FAILED, 1);
+      bluetooth::metrics::Counter(
+              bluetooth::metrics::CounterKey::RFCOMM_PORT_PEER_CONNECTION_FAILED);
     }
   }
   rfc_release_multiplexer_channel(p_mcb);
@@ -765,7 +820,7 @@ void PORT_TimeOutCloseMux(tRFC_MCB* p_mcb) {
   for (i = 0; i < MAX_RFC_PORTS; i++, p_port++) {
     if (p_port->rfc.p_mcb == p_mcb) {
       port_rfc_closed(p_port, PORT_PEER_TIMEOUT);
-      log_counter_metrics(android::bluetooth::CodePathCounterKeyEnum::RFCOMM_PORT_PEER_TIMEOUT, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::RFCOMM_PORT_PEER_TIMEOUT);
     }
   }
 }
@@ -786,8 +841,9 @@ void PORT_DataInd(tRFC_MCB* p_mcb, uint8_t dlci, BT_HDR* p_buf) {
   int i;
 
   log::verbose("PORT_DataInd with data length {}, p_mcb:{},p_port:{},dlci:{}", p_buf->len,
-               fmt::ptr(p_mcb), fmt::ptr(p_port), dlci);
-  if (!p_port) {
+               std::format_ptr(p_mcb), std::format_ptr(p_port), dlci);
+  if (p_port == nullptr) {
+    log::warn("port is null for {}", p_mcb->bd_addr);
     osi_free(p_buf);
     return;
   }
@@ -822,7 +878,8 @@ void PORT_DataInd(tRFC_MCB* p_mcb, uint8_t dlci, BT_HDR* p_buf) {
   }
   /* If user registered to receive notification when a particular byte is */
   /* received we mast check all received bytes */
-  if (((rx_char1 = p_port->user_port_pars.rx_char1) != 0) && (p_port->ev_mask & PORT_EV_RXFLAG)) {
+  if (((rx_char1 = p_port->user_port_settings.rx_char1) != 0) &&
+      (p_port->ev_mask & PORT_EV_RXFLAG)) {
     for (i = 0, p = (uint8_t*)(p_buf + 1) + p_buf->offset; i < p_buf->len; i++) {
       if (*p++ == rx_char1) {
         events |= PORT_EV_RXFLAG;
@@ -868,7 +925,7 @@ void PORT_DataInd(tRFC_MCB* p_mcb, uint8_t dlci, BT_HDR* p_buf) {
  *
  ******************************************************************************/
 void PORT_FlowInd(tRFC_MCB* p_mcb, uint8_t dlci, bool enable_data) {
-  tPORT* p_port = (tPORT*)NULL;
+  tPORT* p_port = nullptr;
   uint32_t events = 0;
   int i;
 
@@ -878,7 +935,7 @@ void PORT_FlowInd(tRFC_MCB* p_mcb, uint8_t dlci, bool enable_data) {
     p_mcb->peer_ready = enable_data;
   } else {
     p_port = port_find_mcb_dlci_port(p_mcb, dlci);
-    if (p_port == NULL) {
+    if (p_port == nullptr) {
       return;
     }
 
@@ -890,7 +947,7 @@ void PORT_FlowInd(tRFC_MCB* p_mcb, uint8_t dlci, bool enable_data) {
     if (dlci == 0) {
       p_port = &rfc_cb.port.port[i];
       if (!p_port->in_use || (p_port->rfc.p_mcb != p_mcb) ||
-          (p_port->rfc.state != RFC_STATE_OPENED)) {
+          (p_port->rfc.sm_cb.state != RFC_STATE_OPENED)) {
         continue;
       }
     }
@@ -924,7 +981,7 @@ void PORT_FlowInd(tRFC_MCB* p_mcb, uint8_t dlci, bool enable_data) {
  * Description      This function is when forward data can be sent to the peer
  *
  ******************************************************************************/
-uint32_t port_rfc_send_tx_data(tPORT* p_port) {
+static uint32_t port_rfc_send_tx_data(tPORT* p_port) {
   uint32_t events = 0;
   BT_HDR* p_buf;
 
@@ -936,14 +993,17 @@ uint32_t port_rfc_send_tx_data(tPORT* p_port) {
       mutex_global_lock();
 
       p_buf = (BT_HDR*)fixed_queue_try_dequeue(p_port->tx.queue);
-      if (p_buf != NULL) {
+      if (p_buf != nullptr) {
         p_port->tx.queue_size -= p_buf->len;
 
         mutex_global_unlock();
 
         log::verbose("Sending RFCOMM_DataReq tx.queue_size={}", p_port->tx.queue_size);
 
-        RFCOMM_DataReq(p_port->rfc.p_mcb, p_port->dlci, p_buf);
+        if (RFCOMM_DataReq(p_port->rfc.p_mcb, p_port->dlci, p_buf) != PORT_SUCCESS) {
+          log::warn("RFCOMM_DataReq failed");
+          break;
+        }
 
         events |= PORT_EV_TXCHAR;
 
@@ -951,9 +1011,8 @@ uint32_t port_rfc_send_tx_data(tPORT* p_port) {
           events |= PORT_EV_TXEMPTY;
           break;
         }
-      }
-      /* queue is empty-- all data sent */
-      else {
+      } else {
+        /* queue is empty-- all data sent */
         mutex_global_unlock();
 
         events |= PORT_EV_TXEMPTY;
@@ -983,14 +1042,14 @@ void port_rfc_closed(tPORT* p_port, uint8_t res) {
     log::warn("port_rfc_closed in OPENING state ignored");
 
     rfc_port_timer_stop(p_port);
-    p_port->rfc.state = RFC_STATE_CLOSED;
+    rfc_set_state(RFC_STATE_CLOSED, p_port);
 
-    if (p_mcb) {
+    if (p_mcb != nullptr) {
       p_mcb->port_handles[p_port->dlci] = 0;
 
       /* If there are no more ports opened on this MCB release it */
       rfc_check_mcb_active(p_mcb);
-      p_port->rfc.p_mcb = NULL;
+      p_port->rfc.p_mcb = nullptr;
     }
 
     /* Need to restore DLCI to listening state
@@ -1029,7 +1088,7 @@ void port_rfc_closed(tPORT* p_port, uint8_t res) {
     }
   }
 
-  if ((p_port->p_callback != NULL) && events) {
+  if ((p_port->p_callback != nullptr) && events) {
     p_port->p_callback(events, p_port->handle);
   }
 
@@ -1041,10 +1100,11 @@ void port_rfc_closed(tPORT* p_port, uint8_t res) {
     p_port->p_mgmt_callback(static_cast<tPORT_RESULT>(res2), p_port->handle);
   }
 
-  p_port->rfc.state = RFC_STATE_CLOSED;
-
+  rfc_set_state(RFC_STATE_CLOSED, p_port);
+  p_port->rfc.sm_cb.close_reason = static_cast<tPORT_RESULT>(res);
+  port_collect_attempt_metrics(p_port);
   log::info(
-          "RFCOMM connection closed, index={}, state={}, reason={}[{}], "
+          "RFCOMM connection closed, port_handle={}, state={}, reason={}[{}], "
           "UUID=0x{:x}, bd_addr={}, is_server={}",
           p_port->handle, p_port->state, PORT_GetResultString(res), res, p_port->uuid,
           p_port->bd_addr, p_port->is_server);
@@ -1062,7 +1122,7 @@ void port_rfc_closed(tPORT* p_port, uint8_t res) {
  *                  should be less then 255
  *
  ******************************************************************************/
-void port_get_credits(tPORT* p_port, uint8_t k) {
+static void port_get_credits(tPORT* p_port, uint8_t k) {
   p_port->credit_tx = k;
   if (p_port->credit_tx == 0) {
     p_port->tx.peer_fc = true;

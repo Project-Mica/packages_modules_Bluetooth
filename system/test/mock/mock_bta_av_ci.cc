@@ -20,6 +20,7 @@
  */
 
 #include "bta/include/bta_av_api.h"
+#include "bta/include/bta_av_ci.h"
 #include "test/common/mock_functions.h"
 
 void bta_av_ci_setconfig(tBTA_AV_HNDL /* bta_av_handle */, uint8_t /* err_code */,

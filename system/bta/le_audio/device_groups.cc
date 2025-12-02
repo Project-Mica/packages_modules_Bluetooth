@@ -18,16 +18,39 @@
 
 #include "device_groups.h"
 
+#include <android_bluetooth_sysprop.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/bt_transport.h>
+#include <stdio.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <iterator>
+#include <memory>
 #include <optional>
+#include <sstream>
+#include <utility>
+#include <vector>
 
+#include "audio_context_type_manager.h"
+#include "audio_hal_client/audio_hal_client.h"
 #include "bta/include/bta_gatt_api.h"
+#include "bta/le_audio/gmap_server.h"
 #include "bta_csis_api.h"
+#include "bta_groups.h"
 #include "btif/include/btif_profile_storage.h"
+#include "btm_ble_api_types.h"
 #include "btm_iso_api.h"
+#include "btm_iso_api_types.h"
+#include "client_parser.h"
+#include "com_android_bluetooth_flags.h"
 #include "common/strings.h"
-#include "hci/controller_interface.h"
+#include "gatt_api.h"
+#include "hardware/bt_le_audio.h"
+#include "hci/controller.h"
+#include "hci_error_code.h"
 #include "internal_include/bt_trace.h"
 #include "le_audio/codec_manager.h"
 #include "le_audio/devices.h"
@@ -35,6 +58,7 @@
 #include "le_audio_utils.h"
 #include "main/shim/entry.h"
 #include "metrics_collector.h"
+#include "osi/include/properties.h"
 #include "stack/include/btm_client_interface.h"
 
 namespace bluetooth::le_audio {
@@ -44,11 +68,11 @@ using types::AseState;
 using types::AudioContexts;
 using types::AudioLocations;
 using types::BidirectionalPair;
+using types::CigState;
 using types::CisState;
 using types::CisType;
 using types::DataPathState;
 using types::LeAudioContextType;
-using types::LeAudioCoreCodecConfig;
 
 /* LeAudioDeviceGroup Class methods implementation */
 void LeAudioDeviceGroup::AddNode(const std::shared_ptr<LeAudioDevice>& leAudioDevice) {
@@ -62,7 +86,7 @@ void LeAudioDeviceGroup::RemoveNode(const std::shared_ptr<LeAudioDevice>& leAudi
   leAudioDevice->group_id_ = bluetooth::groups::kGroupUnknown;
   for (auto ase : leAudioDevice->ases_) {
     ase.active = false;
-    ase.cis_conn_hdl = 0;
+    ase.cis_conn_hdl = kInvalidCisConnHandle;
   }
 
   leAudioDevices_.erase(
@@ -117,7 +141,7 @@ int LeAudioDeviceGroup::NumOfAvailableForDirection(int direction) const {
 }
 
 void LeAudioDeviceGroup::ClearSinksFromConfiguration(void) {
-  log::info("Group {}, group_id {}", fmt::ptr(this), group_id_);
+  log::info("Group {}, group_id {}", std::format_ptr(this), group_id_);
 
   auto direction = types::kLeAudioDirectionSink;
   stream_conf.stream_params.get(direction).clear();
@@ -125,7 +149,7 @@ void LeAudioDeviceGroup::ClearSinksFromConfiguration(void) {
 }
 
 void LeAudioDeviceGroup::ClearSourcesFromConfiguration(void) {
-  log::info("Group {}, group_id {}", fmt::ptr(this), group_id_);
+  log::info("Group {}, group_id {}", std::format_ptr(this), group_id_);
 
   auto direction = types::kLeAudioDirectionSource;
   stream_conf.stream_params.get(direction).clear();
@@ -147,12 +171,12 @@ void LeAudioDeviceGroup::UpdateCisConfiguration(uint8_t direction) {
 void LeAudioDeviceGroup::Cleanup(void) {
   /* Bluetooth is off while streaming - disconnect CISes and remove CIG */
   if (GetState() == AseState::BTA_LE_AUDIO_ASE_STATE_STREAMING) {
-    auto& sink_stream_locations = stream_conf.stream_params.sink.stream_locations;
-    auto& source_stream_locations = stream_conf.stream_params.source.stream_locations;
+    auto& sink_stream_locations = stream_conf.stream_params.sink.stream_config.stream_map;
+    auto& source_stream_locations = stream_conf.stream_params.source.stream_config.stream_map;
 
     if (!sink_stream_locations.empty()) {
-      for (const auto kv_pair : sink_stream_locations) {
-        auto cis_handle = kv_pair.first;
+      for (const auto& info : sink_stream_locations) {
+        auto cis_handle = info.stream_handle;
         bluetooth::hci::IsoManager::GetInstance()->DisconnectCis(cis_handle, HCI_ERR_PEER_USER);
 
         /* Check the other direction if disconnecting bidirectional CIS */
@@ -160,16 +184,18 @@ void LeAudioDeviceGroup::Cleanup(void) {
           continue;
         }
         source_stream_locations.erase(
-                std::remove_if(source_stream_locations.begin(), source_stream_locations.end(),
-                               [&cis_handle](auto& pair) { return pair.first == cis_handle; }),
+                std::remove_if(
+                        source_stream_locations.begin(), source_stream_locations.end(),
+                        [&cis_handle](auto& inf) { return inf.stream_handle == cis_handle; }),
                 source_stream_locations.end());
       }
     }
 
     /* Take care of the non-bidirectional CISes */
     if (!source_stream_locations.empty()) {
-      for (auto [cis_handle, _] : source_stream_locations) {
-        bluetooth::hci::IsoManager::GetInstance()->DisconnectCis(cis_handle, HCI_ERR_PEER_USER);
+      for (auto info : source_stream_locations) {
+        bluetooth::hci::IsoManager::GetInstance()->DisconnectCis(info.stream_handle,
+                                                                 HCI_ERR_PEER_USER);
       }
     }
   }
@@ -212,6 +238,7 @@ bool LeAudioDeviceGroup::Activate(LeAudioContextType context_type,
         return false;
       }
       is_activate = true;
+      SetMetadataContexts(metadata_context_types);
     }
   }
   return is_activate;
@@ -358,6 +385,23 @@ bool LeAudioDeviceGroup::IsGroupReadyToSuspendStream(void) const {
   return iter == leAudioDevices_.end();
 }
 
+bool LeAudioDeviceGroup::IsDirectionAvailableForConfiguration(
+        LeAudioContextType configuration_context_type, uint8_t remote_direction) const {
+  auto current_config = IsUsingPreferredAudioSetConfiguration(configuration_context_type)
+                                ? GetCachedPreferredConfiguration(configuration_context_type)
+                                : GetCachedConfiguration(configuration_context_type);
+  log::debug("configuration_context_type_ = {}, group_id: {}, remote_direction: {}",
+             common::ToString(configuration_context_type), group_id_,
+             remote_direction == types::kLeAudioDirectionSink ? "Sink" : "Source");
+  if (current_config) {
+    log::debug("name: {}, size: {}", current_config->name,
+               current_config->confs.get(remote_direction).size());
+    return current_config->confs.get(remote_direction).size() != 0;
+  }
+  log::debug("no cached configuration");
+  return false;
+}
+
 bool LeAudioDeviceGroup::HaveAnyActiveDeviceInStreamingState() const {
   auto iter = std::find_if(leAudioDevices_.begin(), leAudioDevices_.end(), [](auto& d) {
     if (d.expired()) {
@@ -380,6 +424,46 @@ bool LeAudioDeviceGroup::HaveAnyActiveDeviceInUnconfiguredState() const {
   });
 
   return iter != leAudioDevices_.end();
+}
+
+uint8_t LeAudioDeviceGroup::GetActiveQoSConfiguredDirections(void) {
+  if (in_transition_ || GetTargetState() != AseState::BTA_LE_AUDIO_ASE_STATE_STREAMING) {
+    log::debug("group_id: {} is not in Streaming state", group_id_);
+    return 0;
+  }
+
+  uint8_t enabled_remote_directions = 0;
+  for (const auto& dev : leAudioDevices_) {
+    auto device = dev.lock();
+    if (device == nullptr) {
+      continue;
+    }
+    enabled_remote_directions |= device->GetActiveQoSConfiguredDirections();
+  }
+  log::debug("group_id: {}, enabled_remote_directions: {}", group_id_, enabled_remote_directions);
+  return enabled_remote_directions;
+}
+
+uint8_t LeAudioDeviceGroup::GetActiveEnabledDirections(void) {
+  uint8_t enabled_remote_directions = 0;
+  for (const auto& dev : leAudioDevices_) {
+    auto device = dev.lock();
+    if (device == nullptr) {
+      continue;
+    }
+    enabled_remote_directions |= device->GetActiveEnabledDirections();
+  }
+  log::debug("group_id: {}, enabled_remote_directions: {}", group_id_, enabled_remote_directions);
+  return enabled_remote_directions;
+}
+
+bool LeAudioDeviceGroup::HasAllRequiredStreamingAses(void) const {
+  for (auto dev = GetFirstActiveDevice(); dev; dev = GetNextActiveDevice(dev)) {
+    if (!dev->HasAllRequiredStreamingAses()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool LeAudioDeviceGroup::HaveAllActiveDevicesAsesTheSameState(AseState state) const {
@@ -433,6 +517,14 @@ LeAudioDevice* LeAudioDeviceGroup::GetNextActiveDevice(LeAudioDevice* leAudioDev
   });
 
   return (iter == leAudioDevices_.end()) ? nullptr : (iter->lock()).get();
+}
+
+int LeAudioDeviceGroup::GetNumOfActiveDevices(void) const {
+  int result = 0;
+  for (auto dev = GetFirstActiveDevice(); dev; dev = GetNextActiveDevice(dev)) {
+    result++;
+  }
+  return result;
 }
 
 LeAudioDevice* LeAudioDeviceGroup::GetFirstActiveDeviceByCisAndDataPathState(
@@ -527,11 +619,21 @@ uint8_t LeAudioDeviceGroup::GetSCA(void) const {
 }
 
 uint8_t LeAudioDeviceGroup::GetPacking(void) const {
-  if (!stream_conf.conf) {
-    log::error("No stream configuration has been set.");
-    return bluetooth::hci::kIsoCigPackingSequential;
+  if (stream_conf.conf) {
+    log::info("packing type: {}",
+              stream_conf.conf->packing == bluetooth::hci::kIsoCigPackingSequential
+                      ? "Sequential"
+                      : "Interleaved");
+    return stream_conf.conf->packing;
   }
-  return stream_conf.conf->packing;
+
+  if (android::sysprop::bluetooth::LeAudio::iso_interleaved_packing_enabled().value_or(false)) {
+    log::info("No stream configuration has been set, return Interleaved packing type");
+    return bluetooth::hci::kIsoCigPackingInterleaved;
+  }
+
+  log::info("No stream configuration has been set, return Sequential packing type");
+  return bluetooth::hci::kIsoCigPackingSequential;
 }
 
 uint8_t LeAudioDeviceGroup::GetFraming(void) const {
@@ -764,8 +866,8 @@ bool LeAudioDeviceGroup::GetPresentationDelay(uint32_t* delay, uint8_t direction
     } while ((ase = leAudioDevice->GetNextActiveAseWithSameDirection(ase)));
   } while ((leAudioDevice = GetNextActiveDevice(leAudioDevice)));
 
-  if (preferred_delay_min <= preferred_delay_max && preferred_delay_min > delay_min &&
-      preferred_delay_min < delay_max) {
+  if (preferred_delay_min <= preferred_delay_max && preferred_delay_min >= delay_min &&
+      preferred_delay_min <= delay_max) {
     *delay = preferred_delay_min;
   } else {
     *delay = delay_min;
@@ -793,69 +895,118 @@ uint16_t LeAudioDeviceGroup::GetRemoteDelay(uint8_t direction) const {
   return remote_delay_ms;
 }
 
-bool LeAudioDeviceGroup::UpdateAudioContextAvailability(void) {
-  log::debug("{}", group_id_);
-  auto old_contexts = GetAvailableContexts();
-  SetAvailableContexts(GetLatestAvailableContexts());
-  return old_contexts != GetAvailableContexts();
+BidirectionalPair<bool> LeAudioDeviceGroup::GetDirectionSupport(
+        types::LeAudioContextType ctx_type) const {
+  if (!com_android_bluetooth_flags_leaudio_use_context_type_manager()) {
+    BidirectionalPair<bool> remote_directions = {true, true};
+    // Remove the Source support if Sink only scenario is used
+    // Note: With the RINGTONE we should already prepare for a call.
+    if ((types::kLeAudioContextAllRemoteSinkOnly.test(ctx_type) &&
+         (ctx_type != types::LeAudioContextType::RINGTONE)) ||
+        ctx_type == types::LeAudioContextType::UNSPECIFIED) {
+      log::debug("Remote source not supported for {}", common::ToString(ctx_type));
+      remote_directions.source = false;
+    }
+    return remote_directions;
+  }
+
+  auto audio_context_type_manager = AudioContextTypeManager::Get();
+  if (audio_context_type_manager == nullptr) {
+    log::warn("audio_context_type_manager is nullptr");
+    return {false, false};
+  }
+
+  if (audio_context_type_manager->IsAnyMetadataSet()) {
+    /* If current configuration according to context type manager is different then provided ctx type
+     * as a parameter, it means, this functions is called to build a cache which should not depend
+     * on current context configuration
+     */
+    auto [config_context, remote_contexts] =
+            audio_context_type_manager->GetAudioContextsForTheGroup(this);
+    if (config_context == ctx_type) {
+      return {.sink = remote_contexts.sink.any(), .source = remote_contexts.source.any()};
+    }
+  }
+
+  return audio_context_type_manager->GetDirectionsForGivenContext(ctx_type, this);
+}
+
+BidirectionalPair<bool> LeAudioDeviceGroup::GetConfiguredDirections(void) {
+  if (stream_conf.conf == nullptr) {
+    log::info("group_id: {} is not configured", group_id_);
+    return {false, false};
+  }
+
+  auto directions = stream_conf.conf->getDirections();
+  log::info("group_id: {}, sink: {}, source: {}", group_id_, directions.sink, directions.source);
+  return directions;
 }
 
 CodecManager::UnicastConfigurationRequirements
 LeAudioDeviceGroup::GetAudioSetConfigurationRequirements(types::LeAudioContextType ctx_type) const {
   auto new_req = CodecManager::UnicastConfigurationRequirements{
           .audio_context_type = ctx_type,
+          .flags = CodecManager::Flags::NONE,
   };
+
+  bool remote_has_gmap = false;
 
   // Define a requirement for each location. Knowing codec specific
   // capabilities (i.e. multiplexing capability) the config provider can
   // determine the number of ASEs to activate.
   for (auto const& weak_dev_ptr : leAudioDevices_) {
     auto device = weak_dev_ptr.lock();
+    if (!device) {
+      log::warn("Device is not reachable");
+      continue;
+    }
     BidirectionalPair<bool> has_location = {false, false};
+    BidirectionalPair<bool> has_direction = GetDirectionSupport(ctx_type);
 
-    for (auto direction : {types::kLeAudioDirectionSink, types::kLeAudioDirectionSource}) {
-      // Do not put any requirements on the Source if Sink only scenario is used
-      // Note: With the RINGTONE we should already prepare for a call.
-      if ((direction == types::kLeAudioDirectionSource) &&
-          ((types::kLeAudioContextAllRemoteSinkOnly.test(ctx_type) &&
-            (ctx_type != types::LeAudioContextType::RINGTONE)) ||
-           ctx_type == types::LeAudioContextType::UNSPECIFIED)) {
-        log::debug("Skipping the remote source requirements.");
+    for (auto remote_direction : {types::kLeAudioDirectionSink, types::kLeAudioDirectionSource}) {
+      if (!device->audio_locations_.get(remote_direction)) {
+        log::debug("Device {} has no audio allocation for direction: {}", device->address_,
+                   (int)remote_direction);
         continue;
       }
 
-      if (device->GetAseCount(direction) == 0) {
-        log::warn("Device {} has no ASEs for direction: {}", device->address_, (int)direction);
+      if (!has_direction.get(remote_direction)) {
+        log::info("Skipping {} direction",
+                  remote_direction == types::kLeAudioDirectionSource ? "Decoding" : "Encoding");
         continue;
       }
 
-      if ((com::android::bluetooth::flags::le_audio_support_unidirectional_voice_assistant() &&
-           ctx_type == types::LeAudioContextType::VOICEASSISTANTS) ||
-          (com::android::bluetooth::flags::leaudio_multicodec_aidl_support() &&
-           ctx_type == types::LeAudioContextType::GAME)) {
-        // For GAME and VOICE ASSISTANT, ignore direction if it is not supported only on a single
-        // direction.
-        auto group_contexts = GetSupportedContexts(types::kLeAudioDirectionBoth);
-        if (group_contexts.test(ctx_type)) {
-          auto direction_contexs = device->GetSupportedContexts(direction);
-          if (!direction_contexs.test(ctx_type)) {
-            log::warn("Device {} has no {} context support", device->address_,
-                      common::ToString(ctx_type));
-            continue;
+      if (device->GetAseCount(remote_direction) == 0) {
+        log::warn("Device {} has no ASEs for direction: {}", device->address_,
+                  (int)remote_direction);
+        continue;
+      }
+
+      if (!com_android_bluetooth_flags_leaudio_use_context_type_manager()) {
+        if (ctx_type == types::LeAudioContextType::VOICEASSISTANTS ||
+            ctx_type == types::LeAudioContextType::GAME) {
+          // For GAME and VOICE ASSISTANT, ignore direction if it is not supported only on a single
+          // direction.
+          auto group_contexts = GetSupportedContexts(types::kLeAudioDirectionBoth);
+          if (group_contexts.test(ctx_type)) {
+            auto direction_contexs = device->GetSupportedContexts(remote_direction);
+            if (!direction_contexs.test(ctx_type)) {
+              log::warn("Device {} has no {} context support", device->address_,
+                        common::ToString(ctx_type));
+              continue;
+            }
           }
         }
       }
 
-      auto& dev_locations = (direction == types::kLeAudioDirectionSink)
-                                    ? device->snk_audio_locations_
-                                    : device->src_audio_locations_;
-      if (dev_locations.none()) {
+      auto const& dev_locations = device->audio_locations_.get(remote_direction);
+      if (dev_locations == std::nullopt) {
         log::warn("Device {} has no specified locations for direction: {}", device->address_,
-                  (int)direction);
+                  (int)remote_direction);
       }
 
-      has_location.get(direction) = true;
-      auto& direction_req = (direction == types::kLeAudioDirectionSink)
+      has_location.get(remote_direction) = true;
+      auto& direction_req = (remote_direction == types::kLeAudioDirectionSink)
                                     ? new_req.sink_requirements
                                     : new_req.source_requirements;
       if (!direction_req) {
@@ -864,28 +1015,37 @@ LeAudioDeviceGroup::GetAudioSetConfigurationRequirements(types::LeAudioContextTy
       }
 
       // Pass the audio channel allocation requirement according to TMAP
-      auto locations = dev_locations.to_ulong() & (codec_spec_conf::kLeAudioLocationFrontLeft |
-                                                   codec_spec_conf::kLeAudioLocationFrontRight);
+      auto locations =
+              dev_locations->value.to_ulong() & (codec_spec_conf::kLeAudioLocationFrontLeft |
+                                                 codec_spec_conf::kLeAudioLocationFrontRight);
       CodecManager::UnicastConfigurationRequirements::DeviceDirectionRequirements config_req;
       config_req.params.Add(codec_spec_conf::kLeAudioLtvTypeAudioChannelAllocation,
                             (uint32_t)locations);
-      if (preferred_config_.get(direction) &&
-          preferred_config_.get(direction)->codec_priority != -1) {
-        config_req.params.Add(
-                codec_spec_conf::kLeAudioLtvTypeSamplingFreq,
-                UINT8_TO_VEC_UINT8(codec_spec_conf::SingleSamplingFreqCapability2Config(
-                        preferred_config_.get(direction)->sample_rate)));
-        config_req.params.Add(
-                codec_spec_conf::kLeAudioLtvTypeFrameDuration,
-                UINT8_TO_VEC_UINT8(codec_spec_conf::SingleFrameDurationCapability2Config(
-                        preferred_config_.get(direction)->frame_duration)));
-        config_req.params.Add(
-                codec_spec_conf::kLeAudioLtvTypeOctetsPerCodecFrame,
-                UINT16_TO_VEC_UINT8(preferred_config_.get(direction)->octets_per_frame));
+      if (preferred_config_.get(remote_direction) &&
+          preferred_config_.get(remote_direction)->codec_priority != -1) {
+        if (preferred_config_.get(remote_direction)->sample_rate !=
+            LE_AUDIO_SAMPLE_RATE_INDEX_NONE) {
+          config_req.params.Add(
+                  codec_spec_conf::kLeAudioLtvTypeSamplingFreq,
+                  UINT8_TO_VEC_UINT8(codec_spec_conf::SingleSamplingFreqCapability2Config(
+                          preferred_config_.get(remote_direction)->sample_rate)));
+        }
+        if (preferred_config_.get(remote_direction)->frame_duration !=
+            LE_AUDIO_FRAME_DURATION_INDEX_NONE) {
+          config_req.params.Add(
+                  codec_spec_conf::kLeAudioLtvTypeFrameDuration,
+                  UINT8_TO_VEC_UINT8(codec_spec_conf::SingleFrameDurationCapability2Config(
+                          preferred_config_.get(remote_direction)->frame_duration)));
+        }
+        if (preferred_config_.get(remote_direction)->octets_per_frame != 0) {
+          config_req.params.Add(
+                  codec_spec_conf::kLeAudioLtvTypeOctetsPerCodecFrame,
+                  UINT16_TO_VEC_UINT8(preferred_config_.get(remote_direction)->octets_per_frame));
+        }
       }
       config_req.target_latency = utils::GetTargetLatencyForAudioContext(ctx_type);
       log::warn("Device {} pushes requirement, location: {}, direction: {}", device->address_,
-                (int)locations, (int)direction);
+                (int)locations, (int)remote_direction);
       direction_req->push_back(std::move(config_req));
     }
 
@@ -912,6 +1072,63 @@ LeAudioDeviceGroup::GetAudioSetConfigurationRequirements(types::LeAudioContextTy
         }
       }
     }
+
+    if (device->gmap_client_) {
+      remote_has_gmap = true;
+    }
+  }
+
+  switch (ctx_type) {
+    case ::bluetooth::le_audio::types::LeAudioContextType::GAME:
+      if (GmapClient::IsGmapClientEnabled() && GmapServer::IsGmapServerEnabled() &&
+          remote_has_gmap) {
+        // Allow asymmetric configurations for the low latency GAME scenarios
+        new_req.flags = CodecManager::Flags(new_req.flags | CodecManager::Flags::ALLOW_ASYMMETRIC |
+                                            CodecManager::Flags::LOW_LATENCY);
+        log::debug(
+                "GMAP is enabled. Set asymmetric flag for the GAME audio context configuration "
+                "requests.");
+      } else {
+        log::debug(
+                "GMAP is disabled, remote_has_gmap: {}, gmap_client_enabled: {}, "
+                "gmap_server_enabled: "
+                "{}",
+                remote_has_gmap, GmapClient::IsGmapClientEnabled(),
+                GmapServer::IsGmapServerEnabled());
+      }
+      break;
+    case ::bluetooth::le_audio::types::LeAudioContextType::MEDIA:
+      if (com_android_bluetooth_flags_dsa_use_codec_extensibility() &&
+          (dsa_.mode == DsaMode::ISO_SW || dsa_.mode == DsaMode::ISO_HW)) {
+        log::debug("Setting the DSA flag for mode: {}", common::ToString(dsa_.mode));
+        // Set the DSA flags
+        new_req.flags = CodecManager::Flags(new_req.flags | CodecManager::Flags::SPATIAL_AUDIO);
+      }
+      break;
+    default:
+      break;
+  }
+
+  // Make sure to provide Headtracking PAC records if DSA back channel is expected
+  if ((new_req.flags & CodecManager::Flags::SPATIAL_AUDIO) && !new_req.source_pacs.has_value()) {
+    for (auto const& weak_dev_ptr : leAudioDevices_) {
+      auto device = weak_dev_ptr.lock();
+      if (!device) {
+        log::warn("Device is not reachable");
+        continue;
+      }
+
+      if (!device->src_pacs_.empty()) {
+        if (!new_req.source_pacs) {
+          new_req.source_pacs = std::vector<types::acs_ac_record>{};
+        }
+        for (auto& [_, pac_char] : device->src_pacs_) {
+          for (auto const& pac_record : pac_char) {
+            new_req.source_pacs->push_back(pac_record);
+          }
+        }
+      }
+    }
   }
 
   return new_req;
@@ -920,6 +1137,12 @@ LeAudioDeviceGroup::GetAudioSetConfigurationRequirements(types::LeAudioContextTy
 bool LeAudioDeviceGroup::UpdateAudioSetConfigurationCache(LeAudioContextType ctx_type,
                                                           bool use_preference) const {
   auto requirements = GetAudioSetConfigurationRequirements(ctx_type);
+  if (com_android_bluetooth_flags_leaudio_use_context_type_manager() && !requirements.sink_pacs &&
+      !requirements.source_pacs) {
+    log::debug("No requirements for context type: {}", common::ToString(ctx_type));
+    return false;
+  }
+
   auto new_conf = CodecManager::GetInstance()->GetCodecConfig(
           requirements, std::bind(&LeAudioDeviceGroup::FindFirstSupportedConfiguration, this,
                                   std::placeholders::_1, std::placeholders::_2, use_preference));
@@ -939,8 +1162,8 @@ bool LeAudioDeviceGroup::UpdateAudioSetConfigurationCache(LeAudioContextType ctx
   }
 
   if (update_config) {
-    log::info("config: {} -> {}, use_preference: {}", ToHexString(ctx_type),
-              (new_conf ? new_conf->name.c_str() : "(none)"), use_preference);
+    log::info("config: {} -> {}, use_preference: {}", common::ToString(ctx_type),
+              new_conf ? new_conf->name.c_str() : "(none)", use_preference);
     cached_map.erase(ctx_type);
     if (new_conf) {
       cached_map.insert(std::make_pair(ctx_type, std::make_pair(true, std::move(new_conf))));
@@ -997,7 +1220,13 @@ void LeAudioDeviceGroup::ResetPreferredAudioSetConfiguration(void) const {
 void LeAudioDeviceGroup::InvalidateCachedConfigurations(void) {
   log::info("Group id: {}", group_id_);
   context_to_configuration_cache_map_.clear();
-  ResetPreferredAudioSetConfiguration();
+  context_to_preferred_configuration_cache_map_.clear();
+}
+
+void LeAudioDeviceGroup::InvalidateCachedConfigurations(LeAudioContextType context_type) {
+  log::info("Group id: {} context_type: {}", group_id_, common::ToString(context_type));
+  context_to_configuration_cache_map_.erase(context_type);
+  context_to_preferred_configuration_cache_map_.erase(context_type);
 }
 
 types::BidirectionalPair<AudioContexts> LeAudioDeviceGroup::GetLatestAvailableContexts() const {
@@ -1013,27 +1242,29 @@ types::BidirectionalPair<AudioContexts> LeAudioDeviceGroup::GetLatestAvailableCo
 }
 
 bool LeAudioDeviceGroup::ReloadAudioLocations(void) {
-  AudioLocations updated_snk_audio_locations_ = codec_spec_conf::kLeAudioLocationMonoAudio;
-  AudioLocations updated_src_audio_locations_ = codec_spec_conf::kLeAudioLocationMonoAudio;
+  types::BidirectionalPair<std::optional<AudioLocations>> updated_audio_locations = {
+          .sink = std::nullopt, .source = std::nullopt};
 
-  for (const auto& device : leAudioDevices_) {
-    if (device.expired() ||
-        (device.lock().get()->GetConnectionState() != DeviceConnectState::CONNECTED)) {
-      continue;
+  for (const auto& device_locked : leAudioDevices_) {
+    auto device = device_locked.lock();
+    if (device && device->GetConnectionState() == DeviceConnectState::CONNECTED) {
+      if (device->audio_locations_.sink) {
+        updated_audio_locations.sink =
+                updated_audio_locations.sink.value_or(0) | device->audio_locations_.sink->value;
+      }
+      if (device->audio_locations_.source) {
+        updated_audio_locations.source =
+                updated_audio_locations.source.value_or(0) | device->audio_locations_.source->value;
+      }
     }
-    updated_snk_audio_locations_ |= device.lock().get()->snk_audio_locations_;
-    updated_src_audio_locations_ |= device.lock().get()->src_audio_locations_;
   }
 
   /* Nothing has changed */
-  if ((updated_snk_audio_locations_ == snk_audio_locations_) &&
-      (updated_src_audio_locations_ == src_audio_locations_)) {
+  if (updated_audio_locations == audio_locations_) {
     return false;
   }
 
-  snk_audio_locations_ = updated_snk_audio_locations_;
-  src_audio_locations_ = updated_src_audio_locations_;
-
+  audio_locations_ = updated_audio_locations;
   return true;
 }
 
@@ -1058,6 +1289,46 @@ bool LeAudioDeviceGroup::ReloadAudioDirections(void) {
   return true;
 }
 
+AudioContexts LeAudioDeviceGroup::GetAllSupportedBidirectionalContextTypes(void) const {
+  auto result = GetSupportedContexts(types::kLeAudioDirectionSink) &
+                GetSupportedContexts(types::kLeAudioDirectionSource);
+
+  result &= types::kLeAudioContextAllBidir;
+
+  return result;
+}
+
+AudioContexts LeAudioDeviceGroup::GetAllSupportedSingleDirectionOnlyContextTypes(
+        uint8_t remote_direction) const {
+  AudioContexts result;
+
+  /* Remote device present supported context types on the different directions.
+   * It might happen that some "single directional" contexts are exposed on both
+   * directions on the remote side.
+   * Android takes the decision on the stream configuration based on the contexts therefore
+   * there is defined list of host bidirectional and host single directional context
+   * types. This function helps to filter out some missconfigurations on the remote side and return
+   * single directional context types.
+   * One of the use cases we want to handle here is is that usually VoiceAssistant and GAME are
+   * bidirectional but some devices might remove it on purpose from one direction.
+   */
+  auto group_single_dir_only_contexts =
+          GetSupportedContexts(remote_direction) & ~GetAllSupportedBidirectionalContextTypes();
+
+  if (remote_direction == types::kLeAudioDirectionSink) {
+    auto host_all_sink_contexts =
+            types::kLeAudioContextAllRemoteSinkOnly | types::kLeAudioContextAllBidir;
+    result = host_all_sink_contexts & group_single_dir_only_contexts;
+
+  } else {
+    auto host_all_source_contexts =
+            types::kLeAudioContextAllRemoteSource | types::kLeAudioContextAllBidir;
+    result = host_all_source_contexts & group_single_dir_only_contexts;
+  }
+
+  return result;
+}
+
 bool LeAudioDeviceGroup::IsInTransition(void) const { return in_transition_; }
 
 bool LeAudioDeviceGroup::IsStreaming(void) const {
@@ -1065,8 +1336,19 @@ bool LeAudioDeviceGroup::IsStreaming(void) const {
 }
 
 bool LeAudioDeviceGroup::IsReleasingOrIdle(void) const {
-  return (target_state_ == AseState::BTA_LE_AUDIO_ASE_STATE_IDLE) ||
-         (current_state_ == AseState::BTA_LE_AUDIO_ASE_STATE_IDLE);
+  /* If target state is IDLE then for sure group is either releasing or idle.
+   * Otherwise, we have "idle states" - Idle or Configured when caching is
+   * supported on the remote side. In both cases to check it is to make sure
+   * group is not in transition.
+   */
+  return target_state_ == AseState::BTA_LE_AUDIO_ASE_STATE_IDLE ||
+         ((current_state_ == AseState::BTA_LE_AUDIO_ASE_STATE_IDLE ||
+           current_state_ == AseState::BTA_LE_AUDIO_ASE_STATE_CODEC_CONFIGURED) &&
+          !in_transition_);
+}
+
+bool LeAudioDeviceGroup::IsReleasing(void) const {
+  return (target_state_ == AseState::BTA_LE_AUDIO_ASE_STATE_IDLE) && in_transition_;
 }
 
 bool LeAudioDeviceGroup::IsGroupStreamReady(void) const {
@@ -1092,7 +1374,7 @@ bool LeAudioDeviceGroup::IsGroupStreamReady(void) const {
 }
 
 bool LeAudioDeviceGroup::HaveAllCisesDisconnected(void) const {
-  for (auto const dev : leAudioDevices_) {
+  for (auto const& dev : leAudioDevices_) {
     if (dev.expired()) {
       continue;
     }
@@ -1104,7 +1386,7 @@ bool LeAudioDeviceGroup::HaveAllCisesDisconnected(void) const {
 }
 
 uint8_t LeAudioDeviceGroup::CigConfiguration::GetFirstFreeCisId(CisType cis_type) const {
-  log::info("Group: {}, group_id: {} cis_type: {}", fmt::ptr(group_), group_->group_id_,
+  log::info("Group: {}, group_id: {} cis_type: {}", std::format_ptr(group_), group_->group_id_,
             static_cast<int>(cis_type));
   for (size_t id = 0; id < cises.size(); id++) {
     if (cises[id].addr.IsEmpty() && cises[id].type == cis_type) {
@@ -1118,8 +1400,13 @@ types::LeAudioConfigurationStrategy LeAudioDeviceGroup::GetGroupSinkStrategy() c
   /* Update the strategy if not set yet or was invalidated */
   if (!strategy_) {
     /* Choose the group configuration strategy based on PAC records */
-    strategy_ = [this]() {
+    auto strategy_selector = [&, this](uint8_t direction) {
       int expected_group_size = Size();
+
+      if (!audio_locations_.get(direction)) {
+        log::error("No audio locations for direction: {} available in the group", +direction);
+        return types::LeAudioConfigurationStrategy::RFU;
+      }
 
       /* Simple strategy picker */
       log::debug("Group {} size {}", group_id_, expected_group_size);
@@ -1127,18 +1414,19 @@ types::LeAudioConfigurationStrategy LeAudioDeviceGroup::GetGroupSinkStrategy() c
         return types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE;
       }
 
-      log::debug("audio location 0x{:04x}", snk_audio_locations_.to_ulong());
-      if (!(snk_audio_locations_.to_ulong() & codec_spec_conf::kLeAudioLocationAnyLeft) ||
-          !(snk_audio_locations_.to_ulong() & codec_spec_conf::kLeAudioLocationAnyRight) ||
-          snk_audio_locations_.none()) {
+      /* Check supported audio locations */
+      auto const& locations = audio_locations_.get(direction).value();
+
+      log::verbose("audio location 0x{:04x}", locations.to_ulong());
+      if (!(locations.to_ulong() & codec_spec_conf::kLeAudioLocationAnyLeft) ||
+          !(locations.to_ulong() & codec_spec_conf::kLeAudioLocationAnyRight) || locations.none()) {
         return types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE;
       }
 
       auto device = GetFirstDevice();
       /* Note: Currently, the audio channel counts LTV is only mandatory for
        * LC3. */
-      auto channel_count_bitmap =
-              device->GetSupportedAudioChannelCounts(types::kLeAudioDirectionSink);
+      auto channel_count_bitmap = device->GetSupportedAudioChannelCounts(direction);
       log::debug("Supported channel counts for group {} (device {}) is {}", group_id_,
                  device->address_, channel_count_bitmap);
       if (channel_count_bitmap == 1) {
@@ -1146,7 +1434,12 @@ types::LeAudioConfigurationStrategy LeAudioDeviceGroup::GetGroupSinkStrategy() c
       }
 
       return types::LeAudioConfigurationStrategy::STEREO_ONE_CIS_PER_DEVICE;
-    }();
+    };
+    strategy_ = strategy_selector(types::kLeAudioDirectionSink);
+    if (strategy_ == types::LeAudioConfigurationStrategy::RFU) {
+      log::warn("Unable to find the proper remote sink strategy. Trying source direction instead");
+      strategy_ = strategy_selector(types::kLeAudioDirectionSource);
+    }
 
     log::info("Group strategy set to: {}", [](types::LeAudioConfigurationStrategy strategy) {
       switch (strategy) {
@@ -1164,6 +1457,74 @@ types::LeAudioConfigurationStrategy LeAudioDeviceGroup::GetGroupSinkStrategy() c
   return *strategy_;
 }
 
+types::LeAudioConfigurationStrategy LeAudioDeviceGroup::FindGroupStrategyForConfig(
+        const types::AudioSetConfiguration* audio_set_conf) const {
+  auto strategy_selector = [&, this](uint8_t direction) {
+    int expected_group_size = Size();
+
+    if (!audio_locations_.get(direction)) {
+      log::error("No audio locations for direction: {} available in the group {}", +direction,
+                 group_id_);
+      return types::LeAudioConfigurationStrategy::RFU;
+    }
+
+    /* Simple strategy picker */
+    log::debug("Group {} size {}", group_id_, expected_group_size);
+    if (expected_group_size > 1) {
+      return types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE;
+    }
+
+    /* Check supported audio locations */
+    auto const& locations = audio_locations_.get(direction).value();
+
+    log::verbose("audio location 0x{:04x}", locations.to_ulong());
+    if (!(locations.to_ulong() & codec_spec_conf::kLeAudioLocationAnyLeft) ||
+        !(locations.to_ulong() & codec_spec_conf::kLeAudioLocationAnyRight) || locations.none()) {
+      return types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE;
+    }
+
+    // Get the channel count from the provided configuration
+    auto const& configs = audio_set_conf->confs.get(direction);
+    auto config_element = std::max_element(
+            configs.begin(), configs.end(),
+            [](types::AseConfiguration const& a, types::AseConfiguration const& b) {
+              return a.codec.GetChannelCountPerIsoStream() < b.codec.GetChannelCountPerIsoStream();
+            });
+    auto max_channel_count = (config_element != configs.end())
+                                     ? config_element->codec.GetChannelCountPerIsoStream()
+                                     : 1;
+    if (max_channel_count == 1) {
+      return types::LeAudioConfigurationStrategy::STEREO_TWO_CISES_PER_DEVICE;
+    }
+
+    return types::LeAudioConfigurationStrategy::STEREO_ONE_CIS_PER_DEVICE;
+  };
+
+  auto strategy = strategy_selector(types::kLeAudioDirectionSink);
+  if (strategy == types::LeAudioConfigurationStrategy::RFU) {
+    log::warn(
+            "Unable to find the proper remote sink strategy for group {}. Trying source direction "
+            "instead",
+            group_id_);
+    strategy = strategy_selector(types::kLeAudioDirectionSource);
+  }
+
+  log::info("Group strategy set to: {}", [](types::LeAudioConfigurationStrategy strategy) {
+    switch (strategy) {
+      case types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE:
+        return "MONO_ONE_CIS_PER_DEVICE";
+      case types::LeAudioConfigurationStrategy::STEREO_TWO_CISES_PER_DEVICE:
+        return "STEREO_TWO_CISES_PER_DEVICE";
+      case types::LeAudioConfigurationStrategy::STEREO_ONE_CIS_PER_DEVICE:
+        return "STEREO_ONE_CIS_PER_DEVICE";
+      default:
+        return "RFU";
+    }
+  }(strategy));
+
+  return strategy;
+}
+
 int LeAudioDeviceGroup::GetAseCount(uint8_t direction) const {
   int result = 0;
   for (const auto& device_iter : leAudioDevices_) {
@@ -1173,8 +1534,127 @@ int LeAudioDeviceGroup::GetAseCount(uint8_t direction) const {
   return result;
 }
 
+void LeAudioDeviceGroup::CigConfiguration::SetState(CigState state) {
+  log::verbose("{} -> {}", bluetooth::common::ToString(state_), bluetooth::common::ToString(state));
+  state_ = state;
+
+  if (state_ != CigState::NONE) {
+    return;
+  }
+
+  auto leAudioDevice = group_->GetFirstDevice();
+  while (leAudioDevice != nullptr) {
+    leAudioDevice->FreeLinkQualityReports();
+    for (auto& ase : leAudioDevice->ases_) {
+      ase.cis_state = CisState::IDLE;
+      ase.data_path_state = DataPathState::IDLE;
+    }
+    leAudioDevice = group_->GetNextDevice(leAudioDevice);
+  }
+}
+
+/* Calculate the total number of sink, source and bidirectional CISes required by the CIG,
+ * for the given configuration audio context.
+ */
+void LeAudioDeviceGroup::CigConfiguration::GetCisCount(LeAudioContextType context_type,
+                                                       uint8_t& out_cis_count_bidir,
+                                                       uint8_t& out_cis_count_unidir_sink,
+                                                       uint8_t& out_cis_count_unidir_source) const {
+  auto expected_device_cnt = group_->DesiredSize();
+  auto avail_group_ase_snk_cnt = group_->GetAseCount(types::kLeAudioDirectionSink);
+  auto avail_group_ase_src_count = group_->GetAseCount(types::kLeAudioDirectionSource);
+
+  auto directions = group_->GetDirectionSupport(context_type);
+  bool is_bidirectional = directions.sink && directions.source;
+  bool is_source_only = !directions.sink && directions.source;
+
+  auto current_config = group_->IsUsingPreferredAudioSetConfiguration(context_type)
+                                ? group_->GetCachedPreferredConfiguration(context_type)
+                                : group_->GetCachedConfiguration(context_type);
+  if (!current_config) {
+    log::warn("No valid group configuration is currently available, looking into PAC records.");
+  }
+
+  // For non-LC3 codecs like Opus, we should base the strategy calcualation based on the config
+  const bool derive_strategy_from_config =
+          current_config && com_android_bluetooth_flags_leaudio_add_opus_hi_res_codec_type();
+  auto strategy = derive_strategy_from_config
+                          ? group_->FindGroupStrategyForConfig(current_config.get())
+                          : group_->GetGroupSinkStrategy();
+  log::debug(
+          "{} {}, strategy {}, group avail sink ases: {}, "
+          "group avail source ases {} "
+          "expected_device_count {}",
+          bluetooth::common::ToString(context_type),
+          is_bidirectional ? "is bidirectional"
+                           : (is_source_only ? "is source only" : "is sink only"),
+          static_cast<int>(strategy), avail_group_ase_snk_cnt, avail_group_ase_src_count,
+          expected_device_cnt);
+
+  switch (strategy) {
+    case types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE:
+    /* This strategy is for the CSIS topology, e.g. two earbuds which are both
+     * connected with a Phone
+     */
+    case types::LeAudioConfigurationStrategy::STEREO_ONE_CIS_PER_DEVICE:
+      /* This strategy is for e.g. the banded headphones */
+      if (is_bidirectional) {
+        if ((avail_group_ase_snk_cnt > 0) && (avail_group_ase_src_count) > 0) {
+          /* Prepare CIG to enable all microphones */
+          out_cis_count_bidir = expected_device_cnt;
+        } else {
+          if (avail_group_ase_snk_cnt > 0) {
+            out_cis_count_unidir_sink = expected_device_cnt;
+          } else if (avail_group_ase_src_count > 0) {
+            out_cis_count_unidir_source = expected_device_cnt;
+          }
+        }
+      } else if (is_source_only) {
+        out_cis_count_unidir_source = expected_device_cnt;
+      } else {
+        out_cis_count_unidir_sink = expected_device_cnt;
+      }
+
+      break;
+    case types::LeAudioConfigurationStrategy::STEREO_TWO_CISES_PER_DEVICE:
+      /* This strategy is for the old TWS topology. e.g. one earbud connected to
+       * the Phone but each channel is carried in separate CIS
+       */
+      if (is_bidirectional) {
+        if ((avail_group_ase_snk_cnt > 0) && (avail_group_ase_src_count) > 0) {
+          /* Prepare CIG to enable all microphones per device */
+          out_cis_count_bidir = expected_device_cnt;
+          if (avail_group_ase_src_count > 1) {
+            out_cis_count_bidir++;
+          } else {
+            out_cis_count_unidir_sink = expected_device_cnt;
+          }
+        } else {
+          if (avail_group_ase_snk_cnt > 0) {
+            out_cis_count_unidir_sink = 2 * expected_device_cnt;
+          } else if (avail_group_ase_src_count > 0) {
+            out_cis_count_unidir_source = 2 * expected_device_cnt;
+          }
+        }
+      } else if (is_source_only) {
+        out_cis_count_unidir_source = 2 * expected_device_cnt;
+      } else {
+        out_cis_count_unidir_sink = 2 * expected_device_cnt;
+      }
+      break;
+    case types::LeAudioConfigurationStrategy::RFU:
+      log::error("Should not happen;");
+      break;
+  }
+
+  log::info(
+          "Required cis count: Bi-Directional: {}, Uni-Directional Sink: {}, "
+          "Uni-Directional Source: {}",
+          out_cis_count_bidir, out_cis_count_unidir_sink, out_cis_count_unidir_source);
+}
+
 void LeAudioDeviceGroup::CigConfiguration::GenerateCisIds(LeAudioContextType context_type) {
-  log::info("Group {}, group_id: {}, context_type: {}", fmt::ptr(group_), group_->group_id_,
+  log::info("Group {}, group_id: {}, context_type: {}", std::format_ptr(group_), group_->group_id_,
             bluetooth::common::ToString(context_type));
 
   if (cises.size() > 0) {
@@ -1185,13 +1665,7 @@ void LeAudioDeviceGroup::CigConfiguration::GenerateCisIds(LeAudioContextType con
   uint8_t cis_count_bidir = 0;
   uint8_t cis_count_unidir_sink = 0;
   uint8_t cis_count_unidir_source = 0;
-  int group_size = group_->DesiredSize();
-
-  set_configurations::get_cis_count(context_type, group_size, group_->GetGroupSinkStrategy(),
-                                    group_->GetAseCount(types::kLeAudioDirectionSink),
-                                    group_->GetAseCount(types::kLeAudioDirectionSource),
-                                    cis_count_bidir, cis_count_unidir_sink,
-                                    cis_count_unidir_source);
+  GetCisCount(context_type, cis_count_bidir, cis_count_unidir_sink, cis_count_unidir_source);
 
   uint8_t idx = 0;
   while (cis_count_bidir > 0) {
@@ -1304,14 +1778,16 @@ bool LeAudioDeviceGroup::CigConfiguration::AssignCisIds(LeAudioDevice* leAudioDe
          */
         cis_id = GetFirstFreeCisId(CisType::CIS_TYPE_BIDIRECTIONAL);
         if (cis_id == kInvalidCisId) {
-          log::error("Unable to get free Uni-Directional Sink CIS ID");
+          log::error("Unable to get free Bi-Directional CIS ID for Sink ASE");
           return false;
         }
+        log::info("ASE ID: {}, assigned Bi-Directional CIS ID: {} for Sink ASE", ase->id, cis_id);
+      } else {
+        log::info("ASE ID: {}, assigned Uni-Directional CIS ID: {} for Sink ASE", ase->id, cis_id);
       }
 
       ase->cis_id = cis_id;
       cises[cis_id].addr = leAudioDevice->address_;
-      log::info("ASE ID: {}, assigned Uni-Directional Sink CIS ID: {}", ase->id, ase->cis_id);
       continue;
     }
 
@@ -1332,14 +1808,16 @@ bool LeAudioDeviceGroup::CigConfiguration::AssignCisIds(LeAudioDevice* leAudioDe
               "bi-directional available");
       cis_id = GetFirstFreeCisId(CisType::CIS_TYPE_BIDIRECTIONAL);
       if (cis_id == kInvalidCisId) {
-        log::error("Unable to get free Uni-Directional Source CIS ID");
+        log::error("Unable to get free Bi-Directional CIS ID for Source ASE");
         return false;
       }
+      log::info("ASE ID: {}, assigned Bi-Directional CIS ID: {} for Source ASE", ase->id, cis_id);
+    } else {
+      log::info("ASE ID: {}, assigned Uni-Directional CIS ID: {} for Source ASE", ase->id, cis_id);
     }
 
     ase->cis_id = cis_id;
     cises[cis_id].addr = leAudioDevice->address_;
-    log::info("ASE ID: {}, assigned Uni-Directional Source CIS ID: {}", ase->id, ase->cis_id);
   }
 
   return true;
@@ -1356,7 +1834,7 @@ void LeAudioDeviceGroup::CigConfiguration::AssignCisConnHandles(
 
 void LeAudioDeviceGroup::AssignCisConnHandlesToAses(LeAudioDevice* leAudioDevice) {
   log::assert_that(leAudioDevice, "Invalid device");
-  log::info("group: {}, group_id: {}, device: {}", fmt::ptr(this), group_id_,
+  log::info("group: {}, group_id: {}, device: {}", std::format_ptr(this), group_id_,
             leAudioDevice->address_);
 
   /* Assign all CIS connection handles to ases */
@@ -1387,7 +1865,7 @@ void LeAudioDeviceGroup::AssignCisConnHandlesToAses(void) {
   LeAudioDevice* leAudioDevice = GetFirstActiveDevice();
   log::assert_that(leAudioDevice, "Shouldn't be called without an active device.");
 
-  log::info("Group {}, group_id {}", fmt::ptr(this), group_id_);
+  log::info("Group {}, group_id {}", std::format_ptr(this), group_id_);
 
   /* Assign all CIS connection handles to ases */
   for (; leAudioDevice != nullptr; leAudioDevice = GetNextActiveDevice(leAudioDevice)) {
@@ -1399,7 +1877,7 @@ void LeAudioDeviceGroup::CigConfiguration::UnassignCis(LeAudioDevice* leAudioDev
                                                        uint16_t conn_handle) {
   log::assert_that(leAudioDevice, "Invalid device");
 
-  log::info("Group {}, group_id {}, device: {}, conn_handle: {:#x}", fmt::ptr(group_),
+  log::info("Group {}, group_id {}, device: {}, conn_handle: {:#x}", std::format_ptr(group_),
             group_->group_id_, leAudioDevice->address_, conn_handle);
 
   for (struct bluetooth::le_audio::types::cis& cis_entry : cises) {
@@ -1409,17 +1887,55 @@ void LeAudioDeviceGroup::CigConfiguration::UnassignCis(LeAudioDevice* leAudioDev
   }
 }
 
-bool CheckIfStrategySupported(types::LeAudioConfigurationStrategy strategy,
-                              const set_configurations::AseConfiguration& conf, uint8_t direction,
-                              const LeAudioDevice& device) {
+types::BidirectionalPair<bool> LeAudioDeviceGroup::CigConfiguration::GetConnectedCisDirections(
+        void) {
+  types::BidirectionalPair<bool> response = {false, false};
+
+  for (struct bluetooth::le_audio::types::cis& cis_entry : cises) {
+    if (cis_entry.addr.IsEmpty()) {
+      continue;
+    }
+
+    switch (cis_entry.type) {
+      case CisType::CIS_TYPE_UNIDIRECTIONAL_SINK:
+        response.sink = true;
+        break;
+      case CisType::CIS_TYPE_UNIDIRECTIONAL_SOURCE:
+        response.source = true;
+        break;
+      case CisType::CIS_TYPE_BIDIRECTIONAL:
+        response.sink = true;
+        response.source = true;
+        break;
+    }
+
+    if (response.sink && response.source) {
+      return response;
+    }
+  }
+  return response;
+}
+
+static bool CheckIfStrategySupported(types::LeAudioConfigurationStrategy strategy,
+                                     const types::AseConfiguration& conf, uint8_t direction,
+                                     const LeAudioDevice& device) {
+  if (strategy == types::LeAudioConfigurationStrategy::RFU) {
+    log::error("Device {}: No valid strategy for direction: {}", device.address_, +direction);
+    return false;
+  }
+
+  if (!device.audio_locations_.get(direction)) {
+    log::error("Device {}: No valid audio locations for direction: {}", device.address_,
+               +direction);
+    return false;
+  }
+
   /* Check direction and if audio location allows to create more cises to a
    * single device.
    */
-  types::AudioLocations audio_locations = (direction == types::kLeAudioDirectionSink)
-                                                  ? device.snk_audio_locations_
-                                                  : device.src_audio_locations_;
-
-  log::debug("strategy: {}, locations: {}", (int)strategy, audio_locations.to_ulong());
+  auto const& audio_locations = device.audio_locations_.get(direction)->value;
+  log::debug("Device {}: strategy: {}, locations: {}", device.address_, (int)strategy,
+             audio_locations.to_ulong());
 
   switch (strategy) {
     case types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE:
@@ -1461,8 +1977,7 @@ bool CheckIfStrategySupported(types::LeAudioConfigurationStrategy strategy,
  */
 bool LeAudioDeviceGroup::IsAudioSetConfigurationSupported(
         const CodecManager::UnicastConfigurationRequirements& requirements,
-        const set_configurations::AudioSetConfiguration* audio_set_conf,
-        bool use_preference) const {
+        const types::AudioSetConfiguration* audio_set_conf, bool use_preference) const {
   /* TODO For now: set ase if matching with first pac.
    * 1) We assume as well that devices will match requirements in order
    *    e.g. 1 Device - 1 Requirement, 2 Device - 2 Requirement etc.
@@ -1481,20 +1996,16 @@ bool LeAudioDeviceGroup::IsAudioSetConfigurationSupported(
       continue;
     }
 
-    if (com::android::bluetooth::flags::le_audio_support_unidirectional_voice_assistant() ||
-        com::android::bluetooth::flags::leaudio_multicodec_aidl_support()) {
-      // Verify the direction requirements.
-      if (direction == types::kLeAudioDirectionSink &&
-          requirements.sink_requirements->size() == 0) {
-        log::debug("There is no requirement for Sink direction.");
-        return false;
-      }
+    // Verify the direction requirements.
+    if (direction == types::kLeAudioDirectionSink && requirements.sink_requirements->size() == 0) {
+      log::debug("There is no requirement for Sink direction.");
+      return false;
+    }
 
-      if (direction == types::kLeAudioDirectionSource &&
-          requirements.source_requirements->size() == 0) {
-        log::debug("There is no requirement for source direction.");
-        return false;
-      }
+    if (direction == types::kLeAudioDirectionSource &&
+        requirements.source_requirements->size() == 0) {
+      log::debug("There is no requirement for source direction.");
+      return false;
     }
 
     // Match with requirement first if we have
@@ -1537,7 +2048,7 @@ bool LeAudioDeviceGroup::IsAudioSetConfigurationSupported(
     auto const strategy = utils::GetStrategyForAseConfig(ase_confs, device_cnt);
 
     log::debug(
-            "Number of devices: {}, number of ASEs: {},  Max ASE per device: {} "
+            "Number of devices: {}, number of cfg ASEs: {},  Max req ASE per device: {} "
             "config strategy: {}, group strategy: {}",
             device_cnt, ase_cnt, max_required_ase_per_dev, static_cast<int>(strategy),
             (int)required_snk_strategy);
@@ -1634,8 +2145,7 @@ bool LeAudioDeviceGroup::IsAudioSetConfigurationSupported(
  * configuration for codec and qos.
  */
 bool LeAudioDeviceGroup::ConfigureAses(
-        const set_configurations::AudioSetConfiguration* audio_set_conf,
-        LeAudioContextType context_type,
+        const types::AudioSetConfiguration* audio_set_conf, LeAudioContextType context_type,
         const types::BidirectionalPair<AudioContexts>& metadata_context_types,
         const types::BidirectionalPair<std::vector<uint8_t>>& ccid_lists) {
   bool reuse_cis_id = GetState() == AseState::BTA_LE_AUDIO_ASE_STATE_CODEC_CONFIGURED;
@@ -1657,16 +2167,39 @@ bool LeAudioDeviceGroup::ConfigureAses(
     auto direction_str = (direction == types::kLeAudioDirectionSink ? "Sink" : "Source");
     log::debug("{}: Looking for requirements: {}", direction_str, audio_set_conf->name);
 
-    if (audio_set_conf->confs.get(direction).empty()) {
+    // Skip this direction if we have no configurations for it
+    auto should_skip = audio_set_conf->confs.get(direction).empty();
+
+    // Even if we have configurations for this direction, we might still want to skip
+    // configuring these ASEs if the only configurations on this direction are the vendor specific
+    // spatial audio channel (DSA) configurations - for these, we want to create the CISes, but no
+    // ASES will be configured.
+    if (!should_skip && direction == types::kLeAudioDirectionSource) {
+      if (audio_set_conf->countNonDsaBackChannels() == 0) {
+        log::debug("Skip configuring DSA data channel ASEs for group {}", group_id_);
+        should_skip = true;
+      }
+    }
+
+    if (should_skip) {
       log::warn("No {} configuration available.", direction_str);
       continue;
     }
 
     auto const max_required_device_cnt = NumOfAvailableForDirection(direction);
     auto required_device_cnt = max_required_device_cnt;
+    log::debug("Maximum {} device(s) required for {}", max_required_device_cnt, direction_str);
+
     uint8_t active_ase_cnt = 0;
 
-    auto configuration_closure = [&](LeAudioDevice* dev) -> void {
+    log::debug("Required device count: {}", required_device_cnt);
+    if (required_device_cnt == 0) {
+      return false;
+    }
+
+    std::vector<LeAudioDevice*> configuredDevices;
+
+    auto configuration_closure = [&](LeAudioDevice* dev, LeAudioContextType context_type) -> bool {
       /* For the moment, we configure only connected devices and when it is
        * ready to stream i.e. All ASEs are discovered and dev is reported as
        * connected
@@ -1674,60 +2207,84 @@ bool LeAudioDeviceGroup::ConfigureAses(
       if (dev->GetConnectionState() != DeviceConnectState::CONNECTED) {
         log::warn("Device {}, in the state {}", dev->address_,
                   bluetooth::common::ToString(dev->GetConnectionState()));
-        return;
+        return false;
       }
 
-      if (!dev->ConfigureAses(audio_set_conf, max_required_device_cnt, direction, context_type,
-                              &active_ase_cnt, group_audio_locations_memo.get(direction),
-                              metadata_context_types.get(direction), ccid_lists.get(direction),
-                              reuse_cis_id)) {
-        return;
+      if (!dev->GetAvailableContexts().test(context_type)) {
+        log::debug("Device {} not available for context {}", dev->address_,
+                   bluetooth::common::ToString(context_type));
+        return false;
       }
 
-      required_device_cnt--;
+      return dev->ConfigureAses(audio_set_conf, max_required_device_cnt, direction, context_type,
+                                &active_ase_cnt, group_audio_locations_memo.get(direction),
+                                metadata_context_types.get(direction), ccid_lists.get(direction),
+                                reuse_cis_id);
+    };
+
+    auto group_configuration_closure = [&](LeAudioContextType context_type) -> void {
+      for (const auto& dev_iter : leAudioDevices_) {
+        auto dev = dev_iter.lock();
+        if (dev == nullptr) {
+          continue;
+        }
+
+        if (std::find(configuredDevices.begin(), configuredDevices.end(), dev.get()) !=
+            configuredDevices.end()) {
+          continue;
+        }
+
+        if (configuration_closure(dev.get(), context_type)) {
+          configuredDevices.push_back(dev.get());
+          required_device_cnt--;
+        }
+
+        if (required_device_cnt == 0) {
+          break;
+        }
+      }
     };
 
     // First use the devices claiming proper support
-    for (auto* device = GetFirstDeviceWithAvailableContext(context_type);
-         device != nullptr && required_device_cnt > 0;
-         device = GetNextDeviceWithAvailableContext(device, context_type)) {
-      configuration_closure(device);
+    if (required_device_cnt > 0) {
+      group_configuration_closure(context_type);
     }
     // In case some devices do not support this scenario - us them anyway if
     // they are required for the scenario - we will not put this context into
     // their metadata anyway
     if (required_device_cnt > 0) {
-      for (auto* device = GetFirstDevice(); device != nullptr && required_device_cnt > 0;
-           device = GetNextDevice(device)) {
-        configuration_closure(device);
-      }
+      group_configuration_closure(LeAudioContextType::UNSPECIFIED);
     }
 
-    if (required_device_cnt > 0) {
-      /* Don't left any active devices if requirements are not met */
-      log::error("could not configure all the devices");
+    if (configuredDevices.empty()) {
+      log::error("could not configure any device");
       Deactivate();
       return false;
     }
+
+    log::info("Configured {}/{}", configuredDevices.size(), max_required_device_cnt);
   }
 
   log::info("Choosed ASE Configuration for group: {}, configuration: {}", group_id_,
             audio_set_conf->name);
 
-  configuration_context_type_ = context_type;
-  metadata_context_type_ = metadata_context_types;
+  SetConfigurationContextType(context_type);
+  SetMetadataContexts(metadata_context_types);
   return true;
 }
 
-std::shared_ptr<const set_configurations::AudioSetConfiguration>
-LeAudioDeviceGroup::GetCachedConfiguration(LeAudioContextType context_type) const {
+std::shared_ptr<const types::AudioSetConfiguration> LeAudioDeviceGroup::GetCachedConfiguration(
+        LeAudioContextType context_type) const {
   if (context_to_configuration_cache_map_.count(context_type) != 0) {
+    log::verbose("group_id: {} found configuration for {}", group_id_,
+                 common::ToString(context_type));
     return context_to_configuration_cache_map_.at(context_type).second;
   }
+  log::verbose("group_id:  {} NO configuration for {}", group_id_, common::ToString(context_type));
   return nullptr;
 }
 
-std::shared_ptr<const set_configurations::AudioSetConfiguration>
+std::shared_ptr<const types::AudioSetConfiguration>
 LeAudioDeviceGroup::GetCachedPreferredConfiguration(LeAudioContextType context_type) const {
   if (context_to_preferred_configuration_cache_map_.count(context_type) != 0) {
     return context_to_preferred_configuration_cache_map_.at(context_type).second;
@@ -1735,16 +2292,17 @@ LeAudioDeviceGroup::GetCachedPreferredConfiguration(LeAudioContextType context_t
   return nullptr;
 }
 
-std::shared_ptr<const set_configurations::AudioSetConfiguration>
-LeAudioDeviceGroup::GetActiveConfiguration(void) const {
+std::shared_ptr<const types::AudioSetConfiguration> LeAudioDeviceGroup::GetActiveConfiguration(
+        void) const {
   return IsUsingPreferredAudioSetConfiguration(configuration_context_type_)
                  ? GetCachedPreferredConfiguration(configuration_context_type_)
                  : GetCachedConfiguration(configuration_context_type_);
 }
 
-std::shared_ptr<const set_configurations::AudioSetConfiguration>
-LeAudioDeviceGroup::GetConfiguration(LeAudioContextType context_type) const {
+std::shared_ptr<const types::AudioSetConfiguration> LeAudioDeviceGroup::GetConfiguration(
+        LeAudioContextType context_type) const {
   if (context_type == LeAudioContextType::UNINITIALIZED) {
+    log::warn("group_id: {}, called with UNINITIALIZED", group_id_);
     return nullptr;
   }
 
@@ -1753,7 +2311,7 @@ LeAudioDeviceGroup::GetConfiguration(LeAudioContextType context_type) const {
     return GetCachedPreferredConfiguration(context_type);
   }
 
-  const set_configurations::AudioSetConfiguration* conf = nullptr;
+  const types::AudioSetConfiguration* conf = nullptr;
   bool is_valid = false;
 
   /* Refresh the cache if there is no valid configuration */
@@ -1763,19 +2321,21 @@ LeAudioDeviceGroup::GetConfiguration(LeAudioContextType context_type) const {
     conf = valid_config_pair.second.get();
   }
   if (!is_valid || (conf == nullptr)) {
+    log::verbose("group_id: {}, {} - need to update configuration cache.", group_id_,
+                 common::ToString(context_type));
     UpdateAudioSetConfigurationCache(context_type);
   }
 
   return GetCachedConfiguration(context_type);
 }
 
-std::shared_ptr<const set_configurations::AudioSetConfiguration>
-LeAudioDeviceGroup::GetPreferredConfiguration(LeAudioContextType context_type) const {
+std::shared_ptr<const types::AudioSetConfiguration> LeAudioDeviceGroup::GetPreferredConfiguration(
+        LeAudioContextType context_type) const {
   if (context_type == LeAudioContextType::UNINITIALIZED) {
     return nullptr;
   }
 
-  const set_configurations::AudioSetConfiguration* conf = nullptr;
+  const types::AudioSetConfiguration* conf = nullptr;
   bool is_valid = false;
 
   if (context_to_preferred_configuration_cache_map_.count(context_type) != 0) {
@@ -1826,17 +2386,18 @@ bool LeAudioDeviceGroup::IsMetadataChanged(
 }
 
 bool LeAudioDeviceGroup::IsCisPartOfCurrentStream(uint16_t cis_conn_hdl) const {
-  auto& sink_stream_locations = stream_conf.stream_params.sink.stream_locations;
-  auto iter = std::find_if(sink_stream_locations.begin(), sink_stream_locations.end(),
-                           [cis_conn_hdl](auto& pair) { return cis_conn_hdl == pair.first; });
+  auto& sink_stream_locations = stream_conf.stream_params.sink.stream_config.stream_map;
+  auto iter =
+          std::find_if(sink_stream_locations.begin(), sink_stream_locations.end(),
+                       [cis_conn_hdl](auto& info) { return cis_conn_hdl == info.stream_handle; });
 
   if (iter != sink_stream_locations.end()) {
     return true;
   }
 
-  auto& source_stream_locations = stream_conf.stream_params.source.stream_locations;
+  auto& source_stream_locations = stream_conf.stream_params.source.stream_config.stream_map;
   iter = std::find_if(source_stream_locations.begin(), source_stream_locations.end(),
-                      [cis_conn_hdl](auto& pair) { return cis_conn_hdl == pair.first; });
+                      [cis_conn_hdl](auto& info) { return cis_conn_hdl == info.stream_handle; });
 
   return iter != source_stream_locations.end();
 }
@@ -1856,21 +2417,24 @@ void LeAudioDeviceGroup::RemoveCisFromStreamIfNeeded(LeAudioDevice* leAudioDevic
 
   for (auto dir : {types::kLeAudioDirectionSink, types::kLeAudioDirectionSource}) {
     auto& params = stream_conf.stream_params.get(dir);
-    params.stream_locations.erase(
-            std::remove_if(params.stream_locations.begin(), params.stream_locations.end(),
-                           [leAudioDevice, &cis_conn_hdl, &params, dir](auto& pair) {
+    params.stream_config.stream_map.erase(
+            std::remove_if(params.stream_config.stream_map.begin(),
+                           params.stream_config.stream_map.end(),
+                           [leAudioDevice, &cis_conn_hdl, &params, dir](auto& info) {
                              if (!cis_conn_hdl) {
-                               cis_conn_hdl = pair.first;
+                               cis_conn_hdl = info.stream_handle;
                              }
                              auto ases_pair = leAudioDevice->GetAsesByCisConnHdl(cis_conn_hdl);
-                             if (ases_pair.get(dir) && cis_conn_hdl == pair.first) {
+                             if (ases_pair.get(dir) && cis_conn_hdl == info.stream_handle) {
                                params.num_of_devices--;
-                               params.num_of_channels -= ases_pair.get(dir)->channel_count;
-                               params.audio_channel_allocation &= ~pair.second;
+                               params.num_of_channels -=
+                                       ases_pair.get(dir)
+                                               ->codec_config.channel_count_per_iso_stream;
+                               params.audio_channel_allocation &= ~info.audio_channel_allocation;
                              }
-                             return ases_pair.get(dir) && cis_conn_hdl == pair.first;
+                             return ases_pair.get(dir) && cis_conn_hdl == info.stream_handle;
                            }),
-            params.stream_locations.end());
+            params.stream_config.stream_map.end());
   }
 
   log::info(
@@ -1881,29 +2445,29 @@ void LeAudioDeviceGroup::RemoveCisFromStreamIfNeeded(LeAudioDevice* leAudioDevic
           stream_conf.stream_params.source.num_of_devices,
           stream_conf.stream_params.source.num_of_channels);
 
-  if (stream_conf.stream_params.sink.num_of_channels == 0) {
-    ClearSinksFromConfiguration();
-  }
-
-  if (stream_conf.stream_params.source.num_of_channels == 0) {
-    ClearSourcesFromConfiguration();
-  }
-
-  /* Update CodecManager CIS configuration */
-  if (old_sink_channels > stream_conf.stream_params.sink.num_of_channels) {
-    CodecManager::GetInstance()->UpdateCisConfiguration(
-            cig.cises,
-            stream_conf.stream_params.get(bluetooth::le_audio::types::kLeAudioDirectionSink),
-            bluetooth::le_audio::types::kLeAudioDirectionSink);
-  }
-  if (old_source_channels > stream_conf.stream_params.source.num_of_channels) {
-    CodecManager::GetInstance()->UpdateCisConfiguration(
-            cig.cises,
-            stream_conf.stream_params.get(bluetooth::le_audio::types::kLeAudioDirectionSource),
-            bluetooth::le_audio::types::kLeAudioDirectionSource);
-  }
-
   cig.UnassignCis(leAudioDevice, cis_conn_hdl);
+
+  if (old_sink_channels > 0) {
+    if (stream_conf.stream_params.sink.num_of_channels == 0) {
+      ClearSinksFromConfiguration();
+    } else if (old_sink_channels > stream_conf.stream_params.sink.num_of_channels) {
+      CodecManager::GetInstance()->UpdateCisConfiguration(
+              cig.cises,
+              stream_conf.stream_params.get(bluetooth::le_audio::types::kLeAudioDirectionSink),
+              bluetooth::le_audio::types::kLeAudioDirectionSink);
+    }
+  }
+
+  if (old_source_channels > 0) {
+    if (stream_conf.stream_params.source.num_of_channels == 0) {
+      ClearSourcesFromConfiguration();
+    } else if (old_source_channels > stream_conf.stream_params.source.num_of_channels) {
+      CodecManager::GetInstance()->UpdateCisConfiguration(
+              cig.cises,
+              stream_conf.stream_params.get(bluetooth::le_audio::types::kLeAudioDirectionSource),
+              bluetooth::le_audio::types::kLeAudioDirectionSource);
+    }
+  }
 }
 
 bool LeAudioDeviceGroup::IsPendingConfiguration(void) const {
@@ -2023,10 +2587,9 @@ bool LeAudioDeviceGroup::IsConfiguredForContext(LeAudioContextType context_type)
   return stream_conf.conf.get() == GetActiveConfiguration().get();
 }
 
-std::unique_ptr<set_configurations::AudioSetConfiguration>
-LeAudioDeviceGroup::FindFirstSupportedConfiguration(
+std::unique_ptr<types::AudioSetConfiguration> LeAudioDeviceGroup::FindFirstSupportedConfiguration(
         const CodecManager::UnicastConfigurationRequirements& requirements,
-        const set_configurations::AudioSetConfigurations* confs, bool use_preference) const {
+        const types::AudioSetConfigurations* confs, bool use_preference) const {
   log::assert_that(confs != nullptr, "confs should not be null");
 
   log::debug("context type: {},  number of connected devices: {}",
@@ -2037,11 +2600,33 @@ LeAudioDeviceGroup::FindFirstSupportedConfiguration(
     log::assert_that(conf != nullptr, "confs should not be null");
     if (IsAudioSetConfigurationSupported(requirements, conf, use_preference)) {
       log::debug("found: {}", conf->name);
-      return std::make_unique<set_configurations::AudioSetConfiguration>(*conf);
+      return std::make_unique<types::AudioSetConfiguration>(*conf);
     }
   }
 
   return nullptr;
+}
+
+void LeAudioDeviceGroup::StartConnSubrateIfNeeded() {
+  if (!com_android_bluetooth_flags_start_leaudio_subrate_for_active_set_only()) {
+    return;
+  }
+
+  for (auto* leAudioDevice = GetFirstDevice(); leAudioDevice;
+       leAudioDevice = GetNextDevice(leAudioDevice)) {
+    leAudioDevice->StartConnSubrate();
+  }
+}
+
+void LeAudioDeviceGroup::StopConnSubrateIfNeeded() {
+  if (!com_android_bluetooth_flags_start_leaudio_subrate_for_active_set_only()) {
+    return;
+  }
+
+  for (auto* leAudioDevice = GetFirstDevice(); leAudioDevice;
+       leAudioDevice = GetNextDevice(leAudioDevice)) {
+    leAudioDevice->StopConnSubrate();
+  }
 }
 
 /* This method should choose aproperiate ASEs to be active and set a cached
@@ -2053,10 +2638,8 @@ bool LeAudioDeviceGroup::Configure(
         types::BidirectionalPair<std::vector<uint8_t>> ccid_lists) {
   auto conf = GetConfiguration(context_type);
   if (!conf) {
-    log::error(
-            ", requested context type: {} , is in mismatch with cached available "
-            "contexts",
-            bluetooth::common::ToString(context_type));
+    log::error("Requested context type: {} , is in mismatch with cached available contexts",
+               bluetooth::common::ToString(context_type));
     return false;
   }
 
@@ -2074,6 +2657,7 @@ bool LeAudioDeviceGroup::Configure(
    * It might happen it will get unavailable in some point of time
    */
   stream_conf.conf = conf;
+  stream_conf.configuration_hash = utils::GetConfigurationHash(*conf);
   return true;
 }
 
@@ -2091,11 +2675,11 @@ void LeAudioDeviceGroup::PrintDebugState(void) const {
             << bluetooth::common::ToString(GetSupportedContexts())
             << ", \n group available contexts: "
             << bluetooth::common::ToString(GetAvailableContexts())
-            << ", \n group allowed contexts: "
+            << ", \n group user allowed contexts: "
             << bluetooth::common::ToString(GetAllowedContextMask())
             << ", \n configuration context type: "
             << bluetooth::common::ToString(GetConfigurationContextType())
-            << ", \n active configuration name: " << (active_conf ? active_conf->name : " not set");
+            << ", \n active config: \"" << (active_conf ? active_conf->name : " not set") << "\"";
 
   if (cig.cises.size() > 0) {
     log::info("\n Allocated CISes: {}", static_cast<int>(cig.cises.size()));
@@ -2132,69 +2716,78 @@ void LeAudioDeviceGroup::PrintDebugState(void) const {
   }
 }
 
-void LeAudioDeviceGroup::Dump(int fd, int active_group_id) const {
+void LeAudioDeviceGroup::Dump(std::stringstream& stream, int active_group_id) const {
   bool is_active = (group_id_ == active_group_id);
-  std::stringstream stream, stream_pacs;
   auto active_conf = GetActiveConfiguration();
 
-  stream << "\n    == Group id: " << group_id_ << (is_enabled_ ? " enabled" : " disabled")
-         << " == " << (is_active ? ",\tActive\n" : ",\tInactive\n") << "      state: " << GetState()
-         << ",\ttarget state: " << GetTargetState() << ",\tcig state: " << cig.GetState() << "\n"
-         << "      group supported contexts: " << GetSupportedContexts() << "\n"
-         << "      group available contexts: " << GetAvailableContexts() << "\n"
-         << "      group allowed contexts: " << GetAllowedContextMask() << "\n"
-         << "      configuration context type: "
+  stream << "    ■ Group (gID): " << group_id_ << ", " << (is_enabled_ ? "Enabled" : "Disabled")
+         << ", " << (is_active ? "Active (" : "Inactive (")
+         << (active_confirmed_ ? "confirmed)\n" : "not confirmed)\n")
+         << "      Current state: " << GetState() << ",\ttarget state: " << GetTargetState()
+         << ",\tcig state: " << cig.GetState() << "\n"
+         << "      Num of devices:\t" << Size() << " (" << NumOfConnected() << " connected)\n"
+         << "      Num of sinks:\t" << stream_conf.stream_params.sink.num_of_devices << " ("
+         << stream_conf.stream_params.sink.stream_config.stream_map.size() << " connected)\n"
+         << "      Num of sources:\t" << stream_conf.stream_params.source.num_of_devices << " ("
+         << stream_conf.stream_params.source.stream_config.stream_map.size() << " connected)\n"
+         << "      Group sink supported contexts:      "
+         << GetSupportedContexts(types::kLeAudioDirectionSink) << "\n"
+         << "      Group sink available contexts:      "
+         << GetAvailableContexts(types::kLeAudioDirectionSink) << "\n"
+         << "      Group sink user allowed contexts:   "
+         << GetAllowedContextMask(types::kLeAudioDirectionSink) << "\n"
+         << "      Group source supported contexts:    "
+         << GetSupportedContexts(types::kLeAudioDirectionSource) << "\n"
+         << "      Group source available contexts:    "
+         << GetAvailableContexts(types::kLeAudioDirectionSource) << "\n"
+         << "      Group source user allowed contexts: "
+         << GetAllowedContextMask(types::kLeAudioDirectionSource) << "\n"
+         << "      Configuration context type: "
          << bluetooth::common::ToString(GetConfigurationContextType()).c_str() << "\n"
-         << "      active configuration name: " << (active_conf ? active_conf->name : " not set")
-         << "\n"
-         << "      stream configuration: "
-         << (stream_conf.conf != nullptr ? stream_conf.conf->name : " unknown ") << "\n"
-         << "      codec id: " << +(stream_conf.codec_id.coding_format)
-         << ",\tpending_configuration: " << stream_conf.pending_configuration << "\n"
-         << "      num of devices(connected): " << Size() << "(" << NumOfConnected() << ")\n"
-         << ",     num of sinks(connected): " << stream_conf.stream_params.sink.num_of_devices
-         << "(" << stream_conf.stream_params.sink.stream_locations.size() << ")\n"
-         << "      num of sources(connected): " << stream_conf.stream_params.source.num_of_devices
-         << "(" << stream_conf.stream_params.source.stream_locations.size() << ")\n"
-         << "      allocated CISes: " << static_cast<int>(cig.cises.size());
-
-  if (cig.cises.size() > 0) {
-    stream << "\n\t == CISes == ";
-    for (auto cis : cig.cises) {
-      stream << "\n\t cis id: " << static_cast<int>(cis.id)
-             << ",\ttype: " << static_cast<int>(cis.type)
-             << ",\tconn_handle: " << static_cast<int>(cis.conn_handle)
-             << ",\taddr: " << ADDRESS_TO_LOGGABLE_STR(cis.addr);
-    }
-    stream << "\n\t ====";
-  }
+         << "      Current Codec ID: " << +(stream_conf.codec_id.coding_format)
+         << ",\tpending reconfiguration: " << stream_conf.pending_configuration << "\n"
+         << "      Active config: \"" << (active_conf ? active_conf->name : "Not set") << "\"\n"
+         << "      Stream config: \""
+         << (stream_conf.conf != nullptr ? stream_conf.conf->name : "Not set") << "\"\n";
 
   if (GetFirstActiveDevice() != nullptr) {
     uint32_t sink_delay;
     if (GetPresentationDelay(&sink_delay, bluetooth::le_audio::types::kLeAudioDirectionSink)) {
-      stream << "\n      presentation_delay for sink (speaker): " << sink_delay << " us";
+      stream << "      Presentation delay for playback (sink): " << sink_delay << " us\n";
     }
 
     uint32_t source_delay;
     if (GetPresentationDelay(&source_delay, bluetooth::le_audio::types::kLeAudioDirectionSource)) {
-      stream << "\n      presentation_delay for source (microphone): " << source_delay << " us";
+      stream << "      Presentation delay for recording (source): " << source_delay << " us\n";
     }
   }
 
-  stream << "\n      == devices: ==";
+  stream << std::format("      DSA mode: {}{}, is_active: {}\n", common::ToString(dsa_.mode),
+                        (dsa_.mode == DsaMode::DISABLED) ? ""
+                        : com_android_bluetooth_flags_dsa_use_codec_extensibility()
+                                ? " (codec extensibility)"
+                                : " (static)",
+                        dsa_.active);
 
-  dprintf(fd, "%s", stream.str().c_str());
+  stream << "      == CISes (" << static_cast<int>(cig.cises.size()) << "):";
+  if (cig.cises.size() > 0) {
+    for (auto cis : cig.cises) {
+      stream << "\n\t cis id: " << static_cast<int>(cis.id)
+             << ",\ttype: " << static_cast<int>(cis.type)
+             << ",\tconn_handle: " << static_cast<int>(cis.conn_handle)
+             << ",\taddr: " << cis.addr.ToRedactedStringForLogging();
+    }
+  }
+  stream << "\n";
 
   for (const auto& device_iter : leAudioDevices_) {
-    device_iter.lock()->Dump(fd);
+    device_iter.lock()->Dump(stream);
   }
 
   for (const auto& device_iter : leAudioDevices_) {
-    auto device = device_iter.lock();
-    stream_pacs << "\n\taddress: " << device->address_;
-    device->DumpPacsDebugState(stream_pacs);
+    device_iter.lock()->DumpPacsDebugState(stream);
   }
-  dprintf(fd, "%s", stream_pacs.str().c_str());
+  stream << "\n";
 }
 
 LeAudioDeviceGroup* LeAudioDeviceGroups::Add(int group_id) {
@@ -2234,19 +2827,21 @@ void LeAudioDeviceGroups::Cleanup(void) {
   groups_.clear();
 }
 
-void LeAudioDeviceGroups::Dump(int fd, int active_group_id) const {
+void LeAudioDeviceGroups::Dump(std::stringstream& stream, int active_group_id) const {
   /* Dump first active group */
+  stream << "  == Active Groups:\n";
   for (auto& g : groups_) {
     if (g->group_id_ == active_group_id) {
-      g->Dump(fd, active_group_id);
+      g->Dump(stream, active_group_id);
       break;
     }
   }
 
   /* Dump non active group */
+  stream << "  == Inactive Groups:\n";
   for (auto& g : groups_) {
     if (g->group_id_ != active_group_id) {
-      g->Dump(fd, active_group_id);
+      g->Dump(stream, active_group_id);
     }
   }
 }

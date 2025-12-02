@@ -281,7 +281,7 @@ static int out_standby(struct audio_stream* stream) {
   return retval;
 }
 
-static int out_dump(const struct audio_stream* stream, int fd) {
+static int out_dump(const struct audio_stream* stream, int /*fd*/) {
   const auto* out = reinterpret_cast<const BluetoothStreamOut*>(stream);
   LOG(VERBOSE) << __func__ << ": state=" << out->bluetooth_output_->GetState();
   return 0;
@@ -631,7 +631,11 @@ static int out_resume(struct audio_stream_out* stream) {
   LOG(VERBOSE) << __func__ << ": state=" << out->bluetooth_output_->GetState()
                << ", resuming (start)";
   if (out->bluetooth_output_->GetState() == BluetoothStreamState::STANDBY) {
-    retval = (out->bluetooth_output_->Start() ? 0 : -EIO);
+    bool low_latency = out->bt_dev_->support_low_latency_;
+    LOG(INFO) << __func__ << ": low_latency=" << low_latency
+              << ", out->is_low_latency_=" << out->is_low_latency_
+              << ", out->bt_dev_->support_low_latency_=" << out->bt_dev_->support_low_latency_;
+    retval = (out->bluetooth_output_->Start(low_latency) ? 0 : -EIO);
   } else if (out->bluetooth_output_->GetState() == BluetoothStreamState::STARTING ||
              out->bluetooth_output_->GetState() == BluetoothStreamState::SUSPENDING) {
     LOG(WARNING) << __func__ << ": state=" << out->bluetooth_output_->GetState()
@@ -691,7 +695,40 @@ static void out_update_source_metadata_v7(struct audio_stream_out* stream,
   }
 }
 
-int adev_open_output_stream(struct audio_hw_device* dev, audio_io_handle_t handle,
+static int out_set_latency_mode(struct audio_stream_out* stream, audio_latency_mode_t mode) {
+  auto* out = reinterpret_cast<BluetoothStreamOut*>(stream);
+
+  return out->bluetooth_output_->SetLatencyMode(mode) ? 0 : -ENOSYS;
+}
+
+static int out_get_recommended_latency_modes(struct audio_stream_out* stream,
+                                             audio_latency_mode_t* modes, size_t* num_modes) {
+  auto* out = reinterpret_cast<BluetoothStreamOut*>(stream);
+
+  int ret = out->bluetooth_output_->GetRecommendedLatencyModes(modes, num_modes);
+  bool support_low_latency = false;
+  for (int i = 0; i < *num_modes; i++) {
+    if (modes[i] == AUDIO_LATENCY_MODE_LOW) {
+      support_low_latency = true;
+      break;
+    }
+  }
+  {
+    BluetoothAudioDevice* bluetooth_device = out->bt_dev_;
+    std::lock_guard<std::mutex> guard(bluetooth_device->mutex_);
+    bluetooth_device->support_low_latency_ = support_low_latency;
+  }
+  return ret;
+}
+
+static int out_set_latency_mode_callback(struct audio_stream_out* stream,
+                                         stream_latency_mode_callback_t callback, void* cookie) {
+  auto* out = reinterpret_cast<BluetoothStreamOut*>(stream);
+
+  return out->bluetooth_output_->SetLatencyModeCallback(callback, cookie);
+}
+
+int adev_open_output_stream(struct audio_hw_device* dev, audio_io_handle_t /*handle*/,
                             audio_devices_t devices, audio_output_flags_t flags,
                             struct audio_config* config, struct audio_stream_out** stream_out,
                             const char* address __unused) {
@@ -734,6 +771,10 @@ int adev_open_output_stream(struct audio_hw_device* dev, audio_io_handle_t handl
   out->stream_out_.resume = out_resume;
   out->stream_out_.get_presentation_position = out_get_presentation_position;
   out->stream_out_.update_source_metadata_v7 = out_update_source_metadata_v7;
+  out->stream_out_.set_latency_mode = out_set_latency_mode;
+  out->stream_out_.get_recommended_latency_modes = out_get_recommended_latency_modes;
+  out->stream_out_.set_latency_mode_callback = out_set_latency_mode_callback;
+
   /** Fix Coverity Scan Issue @{ */
   out->channel_mask_ = AUDIO_CHANNEL_NONE;
   /** @} */
@@ -771,10 +812,18 @@ int adev_open_output_stream(struct audio_hw_device* dev, audio_io_handle_t handl
               << StringPrintf("%zu", out->preferred_data_interval_us);
   }
 
+  if (flags == AUDIO_OUTPUT_FLAG_SPATIALIZER) {
+    LOG(INFO) << __func__ << ": Designating spatial output stream";
+    out->is_low_latency_ = true;
+  }
+
   out->frames_count_ = FrameCount(out->preferred_data_interval_us, out->sample_rate_);
 
   out->frames_rendered_ = 0;
   out->frames_presented_ = 0;
+  out->last_write_time_us_ = 0;
+
+  out->bt_dev_ = reinterpret_cast<BluetoothAudioDevice*>(dev);
 
   BluetoothStreamOut* out_ptr = out.release();
   {
@@ -789,7 +838,8 @@ int adev_open_output_stream(struct audio_hw_device* dev, audio_io_handle_t handl
             << ", channels=" << StringPrintf("%#x", out_ptr->channel_mask_)
             << ", format=" << out_ptr->format_
             << ", preferred_data_interval_us=" << out_ptr->preferred_data_interval_us
-            << ", frames=" << out_ptr->frames_count_;
+            << ", frames=" << out_ptr->frames_count_
+            << ", is_low_latency=" << out_ptr->is_low_latency_ << ", bt_dev=" << out_ptr->bt_dev_;
   return 0;
 }
 
@@ -811,8 +861,8 @@ void adev_close_output_stream(struct audio_hw_device* dev, struct audio_stream_o
   delete out;
 }
 
-size_t adev_get_input_buffer_size(const struct audio_hw_device* dev,
-                                  const struct audio_config* config) {
+size_t adev_get_input_buffer_size(const struct audio_hw_device* /*dev*/,
+                                  const struct audio_config* /*config*/) {
   /* TODO: Adjust this value */
   LOG(VERBOSE) << __func__;
   return 320;
@@ -931,7 +981,7 @@ static int in_standby(struct audio_stream* stream) {
   return retval;
 }
 
-static int in_dump(const struct audio_stream* stream, int fd) {
+static int in_dump(const struct audio_stream* stream, int /*fd*/) {
   const auto* in = reinterpret_cast<const BluetoothStreamIn*>(stream);
   LOG(VERBOSE) << __func__ << ": state=" << in->bluetooth_input_->GetState();
 
@@ -1004,7 +1054,7 @@ static int in_remove_audio_effect(const struct audio_stream* stream, effect_hand
   return 0;
 }
 
-static int in_set_gain(struct audio_stream_in* stream, float gain) {
+static int in_set_gain(struct audio_stream_in* stream, float /*gain*/) {
   const auto* in = reinterpret_cast<const BluetoothStreamIn*>(stream);
   LOG(VERBOSE) << __func__ << ": NOT HANDLED! state=" << in->bluetooth_input_->GetState();
 
@@ -1104,8 +1154,8 @@ static int in_stop(const struct audio_stream_in* stream) {
   return 0;
 }
 
-static int in_create_mmap_buffer(const struct audio_stream_in* stream, int32_t min_size_frames,
-                                 struct audio_mmap_buffer_info* info) {
+static int in_create_mmap_buffer(const struct audio_stream_in* stream, int32_t /*min_size_frames*/,
+                                 struct audio_mmap_buffer_info* /*info*/) {
   const auto* in = reinterpret_cast<const BluetoothStreamIn*>(stream);
   LOG(VERBOSE) << __func__ << ": NOT HANDLED! state=" << in->bluetooth_input_->GetState();
 
@@ -1113,7 +1163,7 @@ static int in_create_mmap_buffer(const struct audio_stream_in* stream, int32_t m
 }
 
 static int in_get_mmap_position(const struct audio_stream_in* stream,
-                                struct audio_mmap_position* position) {
+                                struct audio_mmap_position* /*position*/) {
   const auto* in = reinterpret_cast<const BluetoothStreamIn*>(stream);
   LOG(VERBOSE) << __func__ << ": NOT HANDLED! state=" << in->bluetooth_input_->GetState();
 
@@ -1121,8 +1171,8 @@ static int in_get_mmap_position(const struct audio_stream_in* stream,
 }
 
 static int in_get_active_microphones(const struct audio_stream_in* stream,
-                                     struct audio_microphone_characteristic_t* mic_array,
-                                     size_t* mic_count) {
+                                     struct audio_microphone_characteristic_t* /*mic_array*/,
+                                     size_t* /*mic_count*/) {
   const auto* in = reinterpret_cast<const BluetoothStreamIn*>(stream);
   LOG(VERBOSE) << __func__ << ": NOT HANDLED! state=" << in->bluetooth_input_->GetState();
 
@@ -1130,14 +1180,14 @@ static int in_get_active_microphones(const struct audio_stream_in* stream,
 }
 
 static int in_set_microphone_direction(const struct audio_stream_in* stream,
-                                       audio_microphone_direction_t direction) {
+                                       audio_microphone_direction_t /*direction*/) {
   const auto* in = reinterpret_cast<const BluetoothStreamIn*>(stream);
   LOG(VERBOSE) << __func__ << ": NOT HANDLED! state=" << in->bluetooth_input_->GetState();
 
   return -ENOSYS;
 }
 
-static int in_set_microphone_field_dimension(const struct audio_stream_in* stream, float zoom) {
+static int in_set_microphone_field_dimension(const struct audio_stream_in* stream, float /*zoom*/) {
   const auto* in = reinterpret_cast<const BluetoothStreamIn*>(stream);
   LOG(VERBOSE) << __func__ << ": NOT HANDLED! state=" << in->bluetooth_input_->GetState();
 
@@ -1164,7 +1214,7 @@ static void in_update_sink_metadata_v7(struct audio_stream_in* stream,
           ->UpdateSinkMetadata(sink_metadata);
 }
 
-int adev_open_input_stream(struct audio_hw_device* dev, audio_io_handle_t handle,
+int adev_open_input_stream(struct audio_hw_device* /*dev*/, audio_io_handle_t /*handle*/,
                            audio_devices_t devices, struct audio_config* config,
                            struct audio_stream_in** stream_in, audio_input_flags_t flags __unused,
                            const char* address __unused, audio_source_t source __unused) {
@@ -1246,7 +1296,7 @@ int adev_open_input_stream(struct audio_hw_device* dev, audio_io_handle_t handle
   return 0;
 }
 
-void adev_close_input_stream(struct audio_hw_device* dev, struct audio_stream_in* stream) {
+void adev_close_input_stream(struct audio_hw_device* /*dev*/, struct audio_stream_in* stream) {
   auto* in = reinterpret_cast<BluetoothStreamIn*>(stream);
 
   if (in->bluetooth_input_->GetState() != BluetoothStreamState::DISABLED) {

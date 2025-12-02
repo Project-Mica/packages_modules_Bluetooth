@@ -29,14 +29,18 @@
 #include <base/functional/bind.h>
 #include <base/location.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "bta/ag/bta_ag_int.h"
+#include "bta_api.h"
+#include "bta_api_data_types.h"
+#include "bta_sys.h"
 #include "stack/include/main_thread.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
@@ -230,6 +234,10 @@ void BTA_AgSetScoOffloadEnabled(bool value) {
 
 void BTA_AgSetScoAllowed(bool value) {
   do_in_main_thread(base::BindOnce(&bta_ag_set_sco_allowed, value));
+}
+
+void BTA_AgSetIsScoManagedByAudio(bool value) {
+  do_in_main_thread(base::BindOnce(&bta_ag_set_is_sco_managed_by_audio, value));
 }
 
 void BTA_AgSetActiveDevice(const RawAddress& active_device_addr) {

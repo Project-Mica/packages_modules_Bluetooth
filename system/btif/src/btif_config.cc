@@ -21,6 +21,9 @@
 #include "btif_config.h"
 
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/metric_id_api.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/address.h>
 #include <openssl/rand.h>
 #include <unistd.h>
 
@@ -32,12 +35,9 @@
 #include <unordered_map>
 
 #include "btif_keystore.h"
-#include "btif_metrics_logging.h"
 #include "common/address_obfuscator.h"
-#include "common/metric_id_allocator.h"
 #include "main/shim/config.h"
 #include "main/shim/shim.h"
-#include "raw_address.h"
 #include "storage/config_keys.h"
 
 #define TEMPORARY_SECTION_CAPACITY 10000
@@ -48,18 +48,10 @@
 #define TIME_STRING_LENGTH sizeof("YYYY-MM-DD HH:MM:SS")
 #define DISABLED "disabled"
 
-using bluetooth::bluetooth_keystore::BluetoothKeystoreInterface;
 using bluetooth::common::AddressObfuscator;
-using bluetooth::common::MetricIdAllocator;
 using namespace bluetooth;
 
 // Key attestation
-static const std::string ENCRYPTED_STR = "encrypted";
-static const std::string CONFIG_FILE_PREFIX = "bt_config-origin";
-static const std::string CONFIG_FILE_HASH = "hash";
-static const std::string encrypt_key_name_list[] = {"LinkKey",     "LE_KEY_PENC",  "LE_KEY_PID",
-                                                    "LE_KEY_LID",  "LE_KEY_PCSRK", "LE_KEY_LENC",
-                                                    "LE_KEY_LCSRK"};
 
 /**
  * Read metrics salt from config file, if salt is invalid or does not exist,
@@ -113,7 +105,7 @@ static void init_metric_id_allocator() {
       // there is one metric id under this mac_address
       int id = 0;
       btif_config_get_int(addr_str, BTIF_STORAGE_KEY_METRICS_ID_KEY, &id);
-      if (is_valid_id_from_metric_id_allocator(id)) {
+      if (bluetooth::metrics::IsValidIdFromMetricIdAllocator(id)) {
         paired_device_map[mac_address] = id;
         is_valid_id_found = true;
       }
@@ -124,22 +116,21 @@ static void init_metric_id_allocator() {
   }
 
   // Initialize MetricIdAllocator
-  MetricIdAllocator::Callback save_device_callback = [](const RawAddress& address, const int id) {
+  auto save_device_callback = [](const RawAddress& address, const int id) {
     return btif_config_set_int(address.ToString(), BTIF_STORAGE_KEY_METRICS_ID_KEY, id);
   };
-  MetricIdAllocator::Callback forget_device_callback = [](const RawAddress& address,
-                                                          const int /* id */) {
+  auto forget_device_callback = [](const RawAddress& address, const int /* id */) {
     return btif_config_remove(address.ToString(), BTIF_STORAGE_KEY_METRICS_ID_KEY);
   };
-  if (!init_metric_id_allocator(paired_device_map, std::move(save_device_callback),
-                                std::move(forget_device_callback))) {
+  if (!bluetooth::metrics::InitMetricIdAllocator(paired_device_map, std::move(save_device_callback),
+                                                 std::move(forget_device_callback))) {
     log::fatal("Failed to initialize MetricIdAllocator");
   }
 
   // Add device_without_id
   for (auto& address : addresses_without_id) {
-    allocate_metric_id_from_metric_id_allocator(address);
-    save_metric_id_from_metric_id_allocator(address);
+    bluetooth::metrics::AllocateIdFromMetricIdAllocator(address);
+    bluetooth::metrics::SaveDeviceOnMetricIdAllocator(address);
   }
 }
 
@@ -163,7 +154,7 @@ static future_t* clean_up(void) {
                    "assert failed: bluetooth::shim::is_gd_stack_started_up()");
   // GD storage module cleanup by itself
   std::unique_lock<std::recursive_mutex> lock(config_lock);
-  close_metric_id_allocator();
+  bluetooth::metrics::CloseMetricIdAllocator();
   return future_new_immediate(FUTURE_SUCCESS);
 }
 
@@ -293,10 +284,10 @@ std::vector<RawAddress> btif_config_get_paired_devices() {
   std::vector<RawAddress> result;
   result.reserve(names.size());
   for (const auto& name : names) {
-    RawAddress addr = {};
+    auto addr = RawAddress::FromString(name);
     // Gather up known devices from configuration section names
-    if (RawAddress::FromString(name, addr)) {
-      result.emplace_back(addr);
+    if (addr.has_value()) {
+      result.emplace_back(addr.value());
     }
   }
   return result;
@@ -312,6 +303,12 @@ void btif_config_remove_device(const std::string& section) {
   log::assert_that(bluetooth::shim::is_gd_stack_started_up(),
                    "assert failed: bluetooth::shim::is_gd_stack_started_up()");
   bluetooth::shim::BtifConfigInterface::RemoveSection(section);
+}
+
+void btif_config_remove_device_with_key(const std::string& key) {
+  log::assert_that(bluetooth::shim::is_gd_stack_started_up(),
+                   "assert failed: bluetooth::shim::is_gd_stack_started_up()");
+  bluetooth::shim::BtifConfigInterface::RemoveSectionWithProperty(key);
 }
 
 bool btif_config_clear(void) {

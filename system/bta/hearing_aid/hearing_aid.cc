@@ -22,26 +22,54 @@
 #include <base/functional/callback.h>
 #include <base/strings/string_number_conversions.h>  // HexEncode
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/bt_transport.h>
+#include <bluetooth/types/uuid.h>
 #include <com_android_bluetooth_flags.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <functional>
+#include <list>
+#include <memory>
 #include <mutex>
+#include <ostream>
+#include <sstream>
+#include <utility>
 #include <vector>
 
 #include "audio/asrc/asrc_resampler.h"
 #include "bta/include/bta_gatt_api.h"
 #include "bta/include/bta_gatt_queue.h"
 #include "bta/include/bta_hearing_aid_api.h"
+#include "btif/include/btif_profile_storage.h"
+#include "btm_api_types.h"
+#include "btm_ble_api_types.h"
 #include "btm_iso_api.h"
+#include "btm_sec_api_types.h"
 #include "embdrv/g722/g722_enc_dec.h"
-#include "hal/link_clocker.h"
+#include "gap_api.h"
+#include "gatt/database.h"
+#include "gatt_api.h"
+#include "gattdefs.h"
 #include "hardware/bt_gatt_types.h"
-#include "hci/controller_interface.h"
+#include "hardware/bt_hearing_aid.h"
+#include "hci/controller.h"
 #include "internal_include/bt_trace.h"
+#include "l2cap_types.h"
 #include "main/shim/entry.h"
 #include "osi/include/allocator.h"
 #include "osi/include/properties.h"
+#include "profiles_api.h"
 #include "stack/btm/btm_sec.h"
 #include "stack/include/acl_api_types.h"  // tBTM_RSSI_RESULT
 #include "stack/include/bt_hdr.h"
@@ -49,17 +77,13 @@
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/btm_status.h"
-#include "stack/include/l2c_api.h"  // L2CAP_MIN_OFFSET
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/main_thread.h"
-#include "types/bluetooth/uuid.h"
-#include "types/bt_transport.h"
-#include "types/raw_address.h"
+
+namespace bluetooth::asha {
 
 using base::Closure;
-using bluetooth::Uuid;
-using bluetooth::hci::IsoManager;
-using bluetooth::hearing_aid::ConnectionState;
-using namespace bluetooth;
+using hci::IsoManager;
 
 // The MIN_CE_LEN parameter for Connection Parameters based on the current
 // Connection Interval
@@ -69,11 +93,6 @@ constexpr uint16_t MAX_CE_LEN_20MS_CI = 0x000C;
 constexpr uint16_t CE_LEN_20MS_CI_ISO_RUNNING = 0x0000;
 constexpr uint16_t CONNECTION_INTERVAL_10MS_PARAM = 0x0008;
 constexpr uint16_t CONNECTION_INTERVAL_20MS_PARAM = 0x0010;
-
-void btif_storage_add_hearing_aid(const HearingDevice& dev_info);
-bool btif_storage_get_hearing_aid_prop(const RawAddress& address, uint8_t* capabilities,
-                                       uint64_t* hi_sync_id, uint16_t* render_delay,
-                                       uint16_t* preparation_delay, uint16_t* codecs);
 
 constexpr uint8_t CODEC_G722_16KHZ = 0x01;
 constexpr uint8_t CODEC_G722_24KHZ = 0x02;
@@ -105,6 +124,8 @@ constexpr uint8_t OTHER_SIDE_IS_STREAMING = 0x01;
 // connnection intervals.
 constexpr uint16_t ADD_RENDER_DELAY_INTERVALS = 4;
 
+constexpr tCONN_ID INVALID_CONN_ID = 0;
+
 namespace {
 
 // clang-format off
@@ -128,7 +149,7 @@ inline BT_HDR* malloc_l2cap_buf(uint16_t len) {
   return msg;
 }
 
-inline uint8_t* get_l2cap_sdu_start_ptr(BT_HDR* msg) {
+static uint8_t* get_l2cap_sdu_start_ptr(BT_HDR* msg) {
   return (uint8_t*)(msg) + BT_HDR_SIZE + L2CAP_MIN_OFFSET;
 }
 
@@ -169,13 +190,14 @@ public:
 
   HearingDevice* FindOtherConnectedDeviceFromSet(const HearingDevice& device) {
     auto iter = std::find_if(devices.begin(), devices.end(), [&device](const HearingDevice& other) {
-      return &device != &other && device.hi_sync_id == other.hi_sync_id && other.conn_id != 0;
+      return &device != &other && device.hi_sync_id == other.hi_sync_id &&
+             other.conn_id != INVALID_CONN_ID;
     });
 
     return (iter == devices.end()) ? nullptr : &(*iter);
   }
 
-  HearingDevice* FindByConnId(uint16_t conn_id) {
+  HearingDevice* FindByConnId(tCONN_ID conn_id) {
     auto iter = std::find_if(
             devices.begin(), devices.end(),
             [&conn_id](const HearingDevice& device) { return device.conn_id == conn_id; });
@@ -220,8 +242,8 @@ public:
   std::vector<HearingDevice> devices;
 };
 
-static void write_rpt_ctl_cfg_cb(uint16_t conn_id, tGATT_STATUS status, uint16_t handle,
-                                 uint16_t len, const uint8_t* value, void* data) {
+static void write_rpt_ctl_cfg_cb(tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle,
+                                 uint16_t len, const uint8_t* /*value*/, void* /*data*/) {
   if (status != GATT_SUCCESS) {
     log::error("handle= {}, conn_id={}, status= 0x{:x}, length={}", handle, conn_id,
                static_cast<uint8_t>(status), len);
@@ -276,7 +298,7 @@ private:
 public:
   ~HearingAidImpl() override = default;
 
-  HearingAidImpl(bluetooth::hearing_aid::HearingAidCallbacks* callbacks, Closure initCb)
+  HearingAidImpl(HearingAidCallbacks* callbacks, Closure initCb)
       : audio_running(false),
         overwrite_min_ce_len(-1),
         overwrite_max_ce_len(-1),
@@ -301,7 +323,7 @@ public:
               default_data_interval_ms, overwrite_min_ce_len, overwrite_max_ce_len);
 
     BTA_GATTC_AppRegister(
-            hearingaid_gattc_callback,
+            "asha", hearingaid_gattc_callback,
             base::Bind(
                     [](Closure initCb, uint8_t client_id, uint8_t status) {
                       if (status != GATT_SUCCESS) {
@@ -336,7 +358,7 @@ public:
 
     if (needs_parameter_update) {
       for (auto& device : hearingDevices.devices) {
-        if (device.conn_id != 0) {
+        if (device.conn_id != INVALID_CONN_ID) {
           device.connection_update_status = STARTED;
           device.requested_connection_interval = UpdateBleConnParams(device.address);
         }
@@ -347,11 +369,6 @@ public:
   // Reset and configure the ASHA resampling context using the input device
   // devices as reference for the BT clock estimation.
   void ConfigureAsrc() {
-    if (!com::android::bluetooth::flags::asha_asrc()) {
-      log::info("Asha resampling disabled: feature flag off");
-      return;
-    }
-
     // Create a new ASRC context if required.
     if (asrc == nullptr) {
       log::info("Configuring Asha resampler");
@@ -420,8 +437,9 @@ public:
 
     log::info("L2CA_UpdateBleConnParams for device {} min_ce_len:{} max_ce_len:{}", address,
               min_ce_len, max_ce_len);
-    if (!L2CA_UpdateBleConnParams(address, connection_interval, connection_interval, 0x000A,
-                                  0x0064 /*1s*/, min_ce_len, max_ce_len)) {
+    if (!stack::l2cap::get_interface().L2CA_UpdateBleConnParams(
+                address, connection_interval, connection_interval, 0x000A, 0x0064 /*1s*/,
+                min_ce_len, max_ce_len)) {
       log::warn("Unable to update L2CAP ble connection parameters peer:{}", address);
     }
     return connection_interval;
@@ -466,8 +484,8 @@ public:
 
   int GetDeviceCount() { return hearingDevices.size(); }
 
-  void OnGattConnected(tGATT_STATUS status, uint16_t conn_id, tGATT_IF client_if,
-                       RawAddress address, tBT_TRANSPORT transport, uint16_t mtu) {
+  void OnGattConnected(tGATT_STATUS status, tCONN_ID conn_id, tGATT_IF /*client_if*/,
+                       RawAddress address, tBT_TRANSPORT /*transport*/, uint16_t /*mtu*/) {
     HearingDevice* hearingDevice = hearingDevices.FindByAddress(address);
     if (!hearingDevice) {
       /* When Hearing Aid is quickly disabled and enabled in settings, this case
@@ -500,13 +518,17 @@ public:
 
     hearingDevice->conn_id = conn_id;
 
+    log::info("[gatt] Clean conn_id={:#x}", conn_id);
+    BtaGattQueue::Clean(conn_id);
+
     uint64_t hi_sync_id = hearingDevice->hi_sync_id;
 
     // If there a background connection to the other device of a pair, promote
     // it to a direct connection to scan more aggressively for it
     if (hi_sync_id != 0) {
       for (auto& device : hearingDevices.devices) {
-        if (device.hi_sync_id == hi_sync_id && device.conn_id == 0 && !device.connecting_actively) {
+        if (device.hi_sync_id == hi_sync_id && device.conn_id == INVALID_CONN_ID &&
+            !device.connecting_actively) {
           log::info("Promoting device from the set from background to direct connection, bda={}",
                     device.address);
           device.connecting_actively = true;
@@ -525,13 +547,13 @@ public:
     }
 
     // Set data length
-    // TODO(jpawlowski: for 16khz only 87 is required, optimize
-    if (get_btm_client_interface().ble.BTM_SetBleDataLength(address, 167) !=
-        tBTM_STATUS::BTM_SUCCESS) {
+    // TODO(jpawlowski) for 16khz only 87 is required, optimize
+    if (get_btm_client_interface().ble.BTM_SetBleDataLength(
+                address, 167, /*is_privileged_client*/ true) != tBTM_STATUS::BTM_SUCCESS) {
       log::warn("Unable to set BLE data length peer:{} size:{}", address, 167);
     }
 
-    if (BTM_SecIsSecurityPending(address)) {
+    if (BTM_SecIsLeSecurityPending(address)) {
       /* if security collision happened, wait for encryption done
        * (BTA_GATTC_ENC_CMPL_CB_EVT) */
       return;
@@ -544,7 +566,7 @@ public:
       return;
     }
 
-    if (BTM_IsLinkKeyKnown(address, BT_TRANSPORT_LE)) {
+    if (BTM_IsBonded(address, BT_TRANSPORT_LE)) {
       /* if bonded and link not encrypted */
       BTM_SetEncryption(address, BT_TRANSPORT_LE, encryption_callback, nullptr,
                         BTM_BLE_SEC_ENCRYPT);
@@ -555,7 +577,7 @@ public:
     OnEncryptionComplete(address, true);
   }
 
-  void OnConnectionUpdateComplete(uint16_t conn_id, tBTA_GATTC* p_data) {
+  void OnConnectionUpdateComplete(tCONN_ID conn_id, tBTA_GATTC* p_data) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
       log::error("unknown device: conn_id=0x{:x}", conn_id);
@@ -625,7 +647,7 @@ public:
     }
 
     for (auto& device : hearingDevices.devices) {
-      if (device.conn_id && (device.connection_update_status == AWAITING)) {
+      if (device.conn_id != INVALID_CONN_ID && (device.connection_update_status == AWAITING)) {
         device.connection_update_status = STARTED;
         device.requested_connection_interval = UpdateBleConnParams(device.address);
         return;
@@ -670,41 +692,45 @@ public:
     if (!success) {
       log::error("encryption failed: bd_addr={}", address);
       BTA_GATTC_Close(hearingDevice->conn_id);
-      if (hearingDevice->first_connection) {
+      if (hearingDevice->first_connection ||
+          com_android_bluetooth_flags_continue_queued_command_after_discovery()) {
         callbacks->OnConnectionState(ConnectionState::DISCONNECTED, address);
       }
       return;
     }
 
     log::info("encryption successful: bd_addr={}", address);
-
-    if (hearingDevice->audio_control_point_handle && hearingDevice->audio_status_handle &&
-        hearingDevice->audio_status_ccc_handle && hearingDevice->volume_handle &&
-        hearingDevice->read_psm_handle) {
-      // Use cached data, jump to read PSM
-      ReadPSM(hearingDevice);
+    if (!com_android_bluetooth_flags_continue_queued_command_after_discovery()) {
+      if (hearingDevice->audio_control_point_handle && hearingDevice->audio_status_handle &&
+          hearingDevice->audio_status_ccc_handle && hearingDevice->volume_handle &&
+          hearingDevice->read_psm_handle) {
+        // Use cached data, jump to read PSM
+        ReadPSM(hearingDevice);
+      } else {
+        log::info("starting service search request for ASHA: bd_addr={}", address);
+        hearingDevice->first_connection = true;
+        BTA_GATTC_ServiceSearchRequest(hearingDevice->conn_id, HEARING_AID_UUID);
+      }
     } else {
       log::info("starting service search request for ASHA: bd_addr={}", address);
-      hearingDevice->first_connection = true;
       BTA_GATTC_ServiceSearchRequest(hearingDevice->conn_id, HEARING_AID_UUID);
     }
   }
 
-  // Just take care phy update successful case to avoid loop executing.
-  void OnPhyUpdateEvent(uint16_t conn_id, uint8_t tx_phys, uint8_t rx_phys, tGATT_STATUS status) {
+  void OnPhyUpdateEvent(tCONN_ID conn_id, uint8_t tx_phys, uint8_t rx_phys, tGATT_STATUS status) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
-      log::error("unknown device: conn_id=0x{:x}", conn_id);
+      log::warn("unknown device: conn_id={:#x}", conn_id);
       return;
     }
 
     if (status != GATT_SUCCESS) {
-      log::warn("phy update failed: bd_addr={} status={}", hearingDevice->address, status);
+      log::warn("phy update failed: conn_id={:#x} status={}", conn_id, status);
       return;
     }
 
     if (tx_phys == PHY_LE_2M && rx_phys == PHY_LE_2M) {
-      log::info("phy update to 2M successful: bd_addr={}", hearingDevice->address);
+      log::info("phy update to 2M successful: conn_id={:#x}", conn_id);
       hearingDevice->phy_update_retry_remain = kPhyUpdateRetryLimit;
       return;
     }
@@ -712,29 +738,29 @@ public:
     if (hearingDevice->phy_update_retry_remain > 0) {
       log::info(
               "phy update successful with unexpected phys, retrying:"
-              " bd_addr={} tx_phy=0x{:x} rx_phy=0x{:x}",
-              hearingDevice->address, tx_phys, rx_phys);
+              " conn_id={:#x} tx_phy=0x{:x} rx_phy=0x{:x}",
+              conn_id, tx_phys, rx_phys);
       get_btm_client_interface().ble.BTM_BleSetPhy(hearingDevice->address, PHY_LE_2M, PHY_LE_2M, 0);
       hearingDevice->phy_update_retry_remain--;
     } else {
       log::warn(
               "phy update successful with unexpected phys, exceeded retry count:"
-              " bd_addr={} tx_phy=0x{:x} rx_phy=0x{:x}",
-              hearingDevice->address, tx_phys, rx_phys);
+              " conn_id={:#x} tx_phy=0x{:x} rx_phy=0x{:x}",
+              conn_id, tx_phys, rx_phys);
     }
   }
 
   void OnServiceChangeEvent(const RawAddress& address) {
     HearingDevice* hearingDevice = hearingDevices.FindByAddress(address);
     if (!hearingDevice) {
-      log::error("unknown device: bd_addr={}", address);
+      log::warn("unknown device: bd_addr={}", address);
       return;
     }
 
-    log::info("bd_addr={}", address);
-
     hearingDevice->first_connection = true;
     hearingDevice->service_changed_rcvd = true;
+
+    log::info("[gatt] Clean connd_id={:#x}", hearingDevice->conn_id);
     BtaGattQueue::Clean(hearingDevice->conn_id);
 
     if (hearingDevice->gap_handle != GAP_INVALID_HANDLE) {
@@ -746,7 +772,7 @@ public:
   void OnServiceDiscDoneEvent(const RawAddress& address) {
     HearingDevice* hearingDevice = hearingDevices.FindByAddress(address);
     if (!hearingDevice) {
-      log::error("unknown device: bd_addr={}", address);
+      log::warn("unknown device: bd_addr={}", address);
       return;
     }
 
@@ -761,15 +787,15 @@ public:
     }
   }
 
-  void OnServiceSearchComplete(uint16_t conn_id, tGATT_STATUS status) {
+  void OnServiceSearchComplete(tCONN_ID conn_id, tGATT_STATUS status) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
-      log::error("unknown device: conn_id=0x{:x}", conn_id);
+      log::warn("unknown device: conn_id=0x{:x}", conn_id);
       return;
     }
 
-    // Known device, nothing to do.
-    if (!hearingDevice->first_connection) {
+    if (!com_android_bluetooth_flags_continue_queued_command_after_discovery() &&
+        !hearingDevice->first_connection) {
       log::info("service discovery result ignored: bd_addr={}", hearingDevice->address);
       return;
     }
@@ -777,8 +803,8 @@ public:
     if (status != GATT_SUCCESS) {
       /* close connection and report service discovery complete with error */
       log::error("service discovery failed: bd_addr={} status={}", hearingDevice->address, status);
-
-      if (hearingDevice->first_connection) {
+      if (com_android_bluetooth_flags_continue_queued_command_after_discovery() ||
+          hearingDevice->first_connection) {
         callbacks->OnConnectionState(ConnectionState::DISCONNECTED, hearingDevice->address);
       }
       return;
@@ -812,7 +838,8 @@ public:
                     hearingDevice->address, &hearingDevice->capabilities,
                     &hearingDevice->hi_sync_id, &hearingDevice->render_delay,
                     &hearingDevice->preparation_delay, &hearingDevice->codecs)) {
-          log::debug("Reading read only properties 0x{:x}", charac.value_handle);
+          log::info("[gatt] ReadCharacteristic conn_id={:#x} handle=ReadOnlyProperties({:#x})",
+                    conn_id, charac.value_handle);
           BtaGattQueue::ReadCharacteristic(conn_id, charac.value_handle,
                                            HearingAidImpl::OnReadOnlyPropertiesReadStatic, nullptr);
         }
@@ -848,13 +875,27 @@ public:
 
   void ReadPSM(HearingDevice* hearingDevice) {
     if (hearingDevice->read_psm_handle) {
-      log::info("bd_addr={} handle=0x{:x}", hearingDevice->address, hearingDevice->read_psm_handle);
+      /* This should not happen, as GAP is disconnected when service change is received.
+       * Just in case, log such occurrence, letting us know we may use the old handle.
+       */
+      if (hearingDevice->service_changed_rcvd) {
+        if (com_android_bluetooth_flags_asha_omit_gatt_after_svc_changed()) {
+          log::error("Service change received before PSM read. Read omitted.");
+          return;
+        } else {
+          log::error(
+                  "Service change received before PSM read."
+                  "Attempting to read PSM using old handle");
+        }
+      }
+      log::info("[gatt] ReadCharacteristic conn_id={:#x} handle=PSM({:#x})", hearingDevice->conn_id,
+                hearingDevice->read_psm_handle);
       BtaGattQueue::ReadCharacteristic(hearingDevice->conn_id, hearingDevice->read_psm_handle,
                                        HearingAidImpl::OnPsmReadStatic, nullptr);
     }
   }
 
-  void OnNotificationEvent(uint16_t conn_id, uint16_t handle, uint16_t len, uint8_t* value) {
+  void OnNotificationEvent(tCONN_ID conn_id, uint16_t handle, uint16_t len, uint8_t* value) {
     HearingDevice* device = hearingDevices.FindByConnId(conn_id);
     if (!device) {
       log::error("unknown device: conn_id=0x{:x}", conn_id);
@@ -882,8 +923,8 @@ public:
     device->command_acked = true;
   }
 
-  void OnReadOnlyPropertiesRead(uint16_t conn_id, tGATT_STATUS status, uint16_t handle,
-                                uint16_t len, uint8_t* value, void* data) {
+  void OnReadOnlyPropertiesRead(tCONN_ID conn_id, tGATT_STATUS /*status*/, uint16_t /*handle*/,
+                                uint16_t len, uint8_t* value, void* /*data*/) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
       log::error("unknown device: conn_id=0x{:x}", conn_id);
@@ -905,6 +946,10 @@ public:
       log::warn("invalid data length (expected 17+ bytes): bd_addr={} len={}",
                 hearingDevice->address, len);
       return;
+    }
+
+    if (com_android_bluetooth_flags_continue_queued_command_after_discovery()) {
+      hearingDevice->first_connection = true;
     }
 
     uint8_t capabilities;
@@ -989,13 +1034,13 @@ public:
     }
   }
 
-  void OnAudioStatus(uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
-                     uint8_t* value, void* data) {
+  void OnAudioStatus(tCONN_ID /*conn_id*/, tGATT_STATUS /*status*/, uint16_t /*handle*/,
+                     uint16_t len, uint8_t* value, void* /*data*/) {
     log::info("{}", base::HexEncode(value, len));
   }
 
-  void OnPsmRead(uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
-                 uint8_t* value, void* data) {
+  void OnPsmRead(tCONN_ID conn_id, tGATT_STATUS status, uint16_t /*handle*/, uint16_t len,
+                 uint8_t* value, void* /*data*/) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
       log::error("unknown device: conn_id=0x{:x}", conn_id);
@@ -1041,10 +1086,8 @@ public:
             /// The L2CAP will automatically reconnect the LE-ACL link on
             /// disconnection when there is a pending channel request,
             /// which invalidates all encryption checks performed here.
-            com::android::bluetooth::flags::asha_encrypted_l2c_coc()
-                    ? BTM_SEC_IN_ENCRYPT | BTM_SEC_OUT_ENCRYPT
-                    : BTM_SEC_NONE,
-            HearingAidImpl::GapCallbackStatic, BT_TRANSPORT_LE);
+            BTM_SEC_IN_ENCRYPT | BTM_SEC_OUT_ENCRYPT, HearingAidImpl::GapCallbackStatic,
+            BT_TRANSPORT_LE);
 
     if (gap_handle == GAP_INVALID_HANDLE) {
       log::error("failed to open socket: bd_addr={}", hearingDevice->address);
@@ -1055,21 +1098,21 @@ public:
     }
   }
 
-  static void OnReadOnlyPropertiesReadStatic(uint16_t conn_id, tGATT_STATUS status, uint16_t handle,
+  static void OnReadOnlyPropertiesReadStatic(tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle,
                                              uint16_t len, uint8_t* value, void* data) {
     if (instance) {
       instance->OnReadOnlyPropertiesRead(conn_id, status, handle, len, value, data);
     }
   }
 
-  static void OnAudioStatusStatic(uint16_t conn_id, tGATT_STATUS status, uint16_t handle,
+  static void OnAudioStatusStatic(tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle,
                                   uint16_t len, uint8_t* value, void* data) {
     if (instance) {
       instance->OnAudioStatus(conn_id, status, handle, len, value, data);
     }
   }
 
-  static void OnPsmReadStatic(uint16_t conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
+  static void OnPsmReadStatic(tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle, uint16_t len,
                               uint8_t* value, void* data) {
     if (instance) {
       instance->OnPsmRead(conn_id, status, handle, len, value, data);
@@ -1106,6 +1149,24 @@ public:
     uint8_t* ptr = value.data();
     UINT16_TO_STREAM(ptr, GATT_CHAR_CLIENT_CONFIG_NOTIFICATION);
 
+    /* This should not happen, as GAP is disconnected when service change is received.
+     * Just in case, log such occurrence, letting us know we may use the old handle.
+     */
+    if (hearingDevice->service_changed_rcvd) {
+      if (com_android_bluetooth_flags_asha_omit_gatt_after_svc_changed()) {
+        log::error("Stream is starting, but service change received. Aborting.");
+        return;
+      } else {
+        log::error(
+                "Service change received, but stream is starting."
+                "Attempting to subscribe Audio Status using old handle");
+      }
+    }
+
+    log::info(
+            "[gatt] WriteDescriptor conn_id={:#x} handle=AudioStatusCCC({:#x}) value=[{:#x}, "
+            "{:#x}]",
+            hearingDevice->conn_id, hearingDevice->audio_status_ccc_handle, value[0], value[1]);
     BtaGattQueue::WriteDescriptor(hearingDevice->conn_id, hearingDevice->audio_status_ccc_handle,
                                   std::move(value), GATT_WRITE, write_rpt_ctl_cfg_cb, nullptr);
 
@@ -1180,6 +1241,26 @@ public:
         log::info("send Stop cmd, bd_addr={}", device.address);
         device.playback_started = false;
         device.command_acked = false;
+
+        /* This should not happen, as GAP is disconnected when service change is received.
+         * Just in case, log such occurrence, letting us know we may use the old handle.
+         */
+        if (device.service_changed_rcvd) {
+          if (com_android_bluetooth_flags_asha_omit_gatt_after_svc_changed()) {
+            log::error(
+                    "Service change received during active stream."
+                    "Omit write to Audio Control Point");
+            return;
+          }
+          log::error(
+                  "Service change received, but stream is active."
+                  "Attempting to write using old Audio Control Point handle");
+        }
+
+        log::info(
+                "[gatt] WriteCharacteristic conn_id={:#x} handle=AudioControlPoint({:#x}) "
+                "value=[{:#x}]",
+                device.conn_id, device.audio_control_point_handle, stop[0]);
         BtaGattQueue::WriteCharacteristic(device.conn_id, device.audio_control_point_handle, stop,
                                           GATT_WRITE, nullptr, nullptr);
       }
@@ -1225,7 +1306,7 @@ public:
           (device.hi_sync_id != this_side_device->hi_sync_id)) {
         continue;
       }
-      if (audio_running && (device.conn_id != 0)) {
+      if (audio_running && (device.conn_id != INVALID_CONN_ID)) {
         return OTHER_SIDE_IS_STREAMING;
       } else {
         return OTHER_SIDE_NOT_STREAMING;
@@ -1241,6 +1322,25 @@ public:
     uint8_t* ptr = value.data();
     UINT16_TO_STREAM(ptr, GATT_CHAR_CLIENT_CONFIG_INDICTION);
 
+    /* This should not happen, as GAP is disconnected when service change is received.
+     * Just in case, log such occurrence, letting us know we may use the old handle.
+     */
+    if (device->service_changed_rcvd) {
+      if (com_android_bluetooth_flags_asha_omit_gatt_after_svc_changed()) {
+        log::error(
+                "Service change received, but stream is starting."
+                "Omit write to Service Changed CCC");
+        return;
+      }
+      log::error(
+              "Service change received, but stream is starting."
+              "Attempting to subscribe Service Changed using old handle");
+    }
+
+    log::info(
+            "[gatt] WriteDescriptor conn_id={:#x} handle=ServiceChangedCCC({:#x}) value=[{:#x}, "
+            "{:#x}]",
+            device->conn_id, device->service_changed_ccc_handle, value[0], value[1]);
     BtaGattQueue::WriteDescriptor(device->conn_id, device->service_changed_ccc_handle,
                                   std::move(value), GATT_WRITE, nullptr, nullptr);
   }
@@ -1271,14 +1371,35 @@ public:
               "side streaming=0x{:x}",
               start[3], start[2], device->address, start[4]);
       device->command_acked = false;
+      /* This should not happen, as GAP is disconnected when service change is received.
+       * Just in case, log such occurrence, letting us know we may use the old handle.
+       */
+      if (device->service_changed_rcvd) {
+        if (com_android_bluetooth_flags_asha_omit_gatt_after_svc_changed()) {
+          log::error(
+                  "Service change received, but stream is starting."
+                  "Omit write using to Audio Control Point");
+          return;
+        }
+        log::error(
+                "Service change received, but stream is starting."
+                "Attempting to write using old Audio Control Point handle");
+      }
+
+      log::info(
+              "[gatt] WriteCharacteristic conn_id={:#x} handle=AudioControlPoint({:#x}) "
+              "value=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
+              device->conn_id, device->audio_control_point_handle, start[0], start[1], start[2],
+              start[3], start[4]);
       BtaGattQueue::WriteCharacteristic(device->conn_id, device->audio_control_point_handle, start,
                                         GATT_WRITE, HearingAidImpl::StartAudioCtrlCallbackStatic,
                                         nullptr);
     }
   }
 
-  static void StartAudioCtrlCallbackStatic(uint16_t conn_id, tGATT_STATUS status, uint16_t handle,
-                                           uint16_t len, const uint8_t* value, void* data) {
+  static void StartAudioCtrlCallbackStatic(tCONN_ID conn_id, tGATT_STATUS status, uint16_t handle,
+                                           uint16_t /*len*/, const uint8_t* /*value*/,
+                                           void* /*data*/) {
     if (status != GATT_SUCCESS) {
       log::error("handle={}, conn_id={}, status=0x{:x}", handle, conn_id,
                  static_cast<uint8_t>(status));
@@ -1291,7 +1412,7 @@ public:
     instance->StartAudioCtrlCallback(conn_id);
   }
 
-  void StartAudioCtrlCallback(uint16_t conn_id) {
+  void StartAudioCtrlCallback(tCONN_ID conn_id) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
       log::error("Skipping unknown device, conn_id=0x{:x}", conn_id);
@@ -1318,14 +1439,14 @@ public:
 
     uint16_t diff_credit = 0;
 
-    uint16_t target_current_credit = L2CA_GetPeerLECocCredit(
+    uint16_t target_current_credit = stack::l2cap::get_interface().L2CA_GetPeerLECocCredit(
             target_side->address, GAP_ConnGetL2CAPCid(target_side->gap_handle));
     if (target_current_credit == L2CAP_LE_CREDIT_MAX) {
       log::error("Get target side credit value fail.");
       return true;
     }
 
-    uint16_t other_current_credit = L2CA_GetPeerLECocCredit(
+    uint16_t other_current_credit = stack::l2cap::get_interface().L2CA_GetPeerLECocCredit(
             other_side->address, GAP_ConnGetL2CAPCid(other_side->gap_handle));
     if (other_current_credit == L2CAP_LE_CREDIT_MAX) {
       log::error("Get other side credit value fail.");
@@ -1412,19 +1533,11 @@ public:
       }
     }
 
-    uint16_t l2cap_flush_threshold = 0;
-
     // Skipping packets completely messes up the resampler context.
-    // The condition for skipping packets seems to be easily triggered,
-    // causing dropouts that could have been avoided.
-    //
-    // When the resampler is enabled, the flush threshold is set
-    // to the number of credits specified for the ASHA l2cap streaming
-    // channel. This will ensure it is only triggered in case of
-    // critical failure.
-    if (com::android::bluetooth::flags::asha_asrc()) {
-      l2cap_flush_threshold = 8;
-    }
+    // The flush threshold is set to the number of credits specified for the
+    // ASHA l2cap streaming channel. This will ensure it is only triggered in
+    // case of critical failure.
+    uint16_t l2cap_flush_threshold = 8;
 
     // TODO: monural, binarual check
 
@@ -1444,7 +1557,8 @@ public:
       encoded_data_left.resize(encoded_size);
 
       uint16_t cid = GAP_ConnGetL2CAPCid(left->gap_handle);
-      uint16_t packets_in_chans = L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_GET);
+      uint16_t packets_in_chans =
+              stack::l2cap::get_interface().L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_GET);
       if (packets_in_chans > l2cap_flush_threshold) {
         // Compare the two sides LE CoC credit value to confirm need to drop or
         // skip audio packet.
@@ -1456,7 +1570,8 @@ public:
           log::info("{} skipping {} packets", left->address, packets_in_chans);
           left->audio_stats.packet_flush_count += packets_in_chans;
           left->audio_stats.frame_flush_count++;
-          const uint16_t buffers_left = L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_ALL);
+          const uint16_t buffers_left =
+                  stack::l2cap::get_interface().L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_ALL);
           if (buffers_left) {
             log::warn("Unable to flush L2CAP ALL (left HA) channel peer:{} cid:{} buffers_left:{}",
                       left->address, cid, buffers_left);
@@ -1477,7 +1592,8 @@ public:
       encoded_data_right.resize(encoded_size);
 
       uint16_t cid = GAP_ConnGetL2CAPCid(right->gap_handle);
-      uint16_t packets_in_chans = L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_GET);
+      uint16_t packets_in_chans =
+              stack::l2cap::get_interface().L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_GET);
       if (packets_in_chans > l2cap_flush_threshold) {
         // Compare the two sides LE CoC credit value to confirm need to drop or
         // skip audio packet.
@@ -1490,7 +1606,8 @@ public:
           log::info("{} skipping {} packets", right->address, packets_in_chans);
           right->audio_stats.packet_flush_count += packets_in_chans;
           right->audio_stats.frame_flush_count++;
-          const uint16_t buffers_left = L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_ALL);
+          const uint16_t buffers_left =
+                  stack::l2cap::get_interface().L2CA_FlushChannel(cid, L2CAP_FLUSH_CHANS_ALL);
           if (buffers_left) {
             log::warn("Unable to flush L2CAP ALL (right HA) channel peer:{} cid:{} buffers_left:{}",
                       right->address, cid, buffers_left);
@@ -1557,7 +1674,7 @@ public:
     }
   }
 
-  void GapCallback(uint16_t gap_handle, uint16_t event, tGAP_CB_DATA* data) {
+  void GapCallback(uint16_t gap_handle, uint16_t event, tGAP_CB_DATA* /*data*/) {
     HearingDevice* hearingDevice = hearingDevices.FindByGapHandle(gap_handle);
     if (!hearingDevice) {
       log::error("unknown device: gap_handle={} event=0x{:x}", gap_handle, event);
@@ -1569,7 +1686,8 @@ public:
         RawAddress address = *GAP_ConnGetRemoteAddr(gap_handle);
         uint16_t tx_mtu = GAP_ConnGetRemMtuSize(gap_handle);
 
-        init_credit = L2CA_GetPeerLECocCredit(address, GAP_ConnGetL2CAPCid(gap_handle));
+        init_credit = stack::l2cap::get_interface().L2CA_GetPeerLECocCredit(
+                address, GAP_ConnGetL2CAPCid(gap_handle));
 
         log::info("GAP_EVT_CONN_OPENED: bd_addr={} tx_mtu={} init_credit={}", address, tx_mtu,
                   init_credit);
@@ -1614,7 +1732,7 @@ public:
         std::vector<uint8_t> buffer(bytes_to_read);
 
         uint16_t bytes_read = 0;
-        // TODO:GAP_ConnReadData should accept uint32_t for length!
+        // TODO GAP_ConnReadData should accept uint32_t for length!
         GAP_ConnReadData(gap_handle, buffer.data(), buffer.size(), &bytes_read);
 
         if (bytes_read < 4) {
@@ -1665,10 +1783,11 @@ public:
     const struct AudioStats* stats = &device.audio_stats;
 
     if (stats->rssi_history.size() <= 0) {
-      dprintf(fd, "  No RSSI history for %s:\n", ADDRESS_TO_LOGGABLE_CSTR(device.address));
+      dprintf(fd, "  No RSSI history for %s:\n",
+              device.address.ToRedactedStringForLogging().c_str());
       return;
     }
-    dprintf(fd, "  RSSI history for %s:\n", ADDRESS_TO_LOGGABLE_CSTR(device.address));
+    dprintf(fd, "  RSSI history for %s:\n", device.address.ToRedactedStringForLogging().c_str());
 
     dprintf(fd, "    Time of RSSI    0.0  0.1  0.2  0.3  0.4  0.5  0.6  0.7  0.8  0.9\n");
     for (auto& rssi_logs : stats->rssi_history) {
@@ -1682,7 +1801,7 @@ public:
       if (!strftime(temptime, sizeof(temptime), "%H:%M:%S", tstamp)) {
         log::error("strftime fails. tm_sec={}, tm_min={}, tm_hour={}", tstamp->tm_sec,
                    tstamp->tm_min, tstamp->tm_hour);
-        strlcpy(temptime, "UNKNOWN TIME", sizeof(temptime));
+        osi_strlcpy(temptime, "UNKNOWN TIME", sizeof(temptime));
       }
       snprintf(eventtime, sizeof(eventtime), "%s.%03ld", temptime,
                rssi_logs.timestamp.tv_nsec / 1000000);
@@ -1771,7 +1890,7 @@ public:
     DoDisconnectAudioStop();
   }
 
-  void OnGattDisconnected(uint16_t conn_id, tGATT_IF client_if, RawAddress remote_bda) {
+  void OnGattDisconnected(tCONN_ID conn_id, tGATT_IF /*client_if*/, RawAddress remote_bda) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
       log::error("unknown device: conn_id=0x{:x} bd_addr={}", conn_id, remote_bda);
@@ -1835,10 +1954,11 @@ public:
     hearingDevice->connection_update_status = NONE;
     hearingDevice->gap_opened = false;
 
-    if (hearingDevice->conn_id) {
+    if (hearingDevice->conn_id != INVALID_CONN_ID) {
+      log::info("[gatt] Clean conn_id={:#x}", hearingDevice->conn_id);
       BtaGattQueue::Clean(hearingDevice->conn_id);
       BTA_GATTC_Close(hearingDevice->conn_id);
-      hearingDevice->conn_id = 0;
+      hearingDevice->conn_id = INVALID_CONN_ID;
     }
 
     if (hearingDevice->gap_handle != GAP_INVALID_HANDLE) {
@@ -1870,6 +1990,19 @@ public:
       }
 
       std::vector<uint8_t> volume_value({static_cast<unsigned char>(volume)});
+      if (device.volume_handle == 0 || device.service_changed_rcvd) {
+        if (com_android_bluetooth_flags_asha_omit_gatt_after_svc_changed()) {
+          log::error(
+                  "Volume handle not set or service changed received: bd_addr={}"
+                  "Write to Volume omitted",
+                  device.address);
+          return;
+        }
+        log::error("Volume handle not set or service changed received: bd_addr={}", device.address);
+      }
+
+      log::info("[gatt] WriteCharacteristic conn_id={:#x} handle=Volume({:#x}) value=[{:#x}]",
+                device.conn_id, device.volume_handle, volume);
       BtaGattQueue::WriteCharacteristic(device.conn_id, device.volume_handle, volume_value,
                                         GATT_WRITE_NO_RSP, nullptr, nullptr);
     }
@@ -1891,7 +2024,7 @@ private:
   uint8_t seq_counter;
   /* current volume gain for the hearing aids*/
   int8_t current_volume;
-  bluetooth::hearing_aid::HearingAidCallbacks* callbacks;
+  HearingAidCallbacks* callbacks;
 
   /* currently used codec */
   uint8_t codec_in_use;
@@ -1902,7 +2035,7 @@ private:
 
   HearingDevices hearingDevices;
 
-  void find_server_changed_ccc_handle(uint16_t conn_id, const gatt::Service* service) {
+  void find_server_changed_ccc_handle(tCONN_ID conn_id, const gatt::Service* service) {
     HearingDevice* hearingDevice = hearingDevices.FindByConnId(conn_id);
     if (!hearingDevice) {
       log::error("unknown device: conn_id=0x{:x}", conn_id);
@@ -1926,7 +2059,7 @@ private:
 
   // Find the handle for the client characteristics configuration of a given
   // characteristics
-  uint16_t find_ccc_handle(uint16_t conn_id, uint16_t char_handle) {
+  uint16_t find_ccc_handle(tCONN_ID conn_id, uint16_t char_handle) {
     const gatt::Characteristic* p_char = BTA_GATTC_GetCharacteristic(conn_id, char_handle);
 
     if (!p_char) {
@@ -1944,13 +2077,16 @@ private:
   }
 
   void send_state_change(HearingDevice* device, std::vector<uint8_t> payload) {
-    if (device->conn_id != 0) {
+    if (device->conn_id != INVALID_CONN_ID) {
       if (device->service_changed_rcvd) {
         log::info("service discover is in progress, skip send State Change cmd.");
         return;
       }
       // Send the data packet
-      log::info("Send State Change: bd_addr={} status=0x{:x}", device->address, payload[1]);
+      log::info(
+              "[gatt] WriteCharacteristic conn_id={:#x} handle=AudioControlPoint({:#x}) "
+              "value=[{:#x} ..]",
+              device->conn_id, device->audio_control_point_handle, payload[0]);
       BtaGattQueue::WriteCharacteristic(device->conn_id, device->audio_control_point_handle,
                                         payload, GATT_WRITE_NO_RSP, nullptr, nullptr);
     }
@@ -2112,9 +2248,9 @@ HearingAidAudioReceiverImpl audioReceiverImpl;
 
 }  // namespace
 
-void HearingAid::Initialize(bluetooth::hearing_aid::HearingAidCallbacks* callbacks,
-                            Closure initCb) {
+void HearingAid::Initialize(HearingAidCallbacks* callbacks, Closure initCb) {
   std::scoped_lock<std::mutex> lock(instance_mutex);
+
   if (instance) {
     log::error("Already initialized!");
     return;
@@ -2200,3 +2336,5 @@ void HearingAid::DebugDump(int fd) {
   HearingAidAudioSource::DebugDump(fd);
   dprintf(fd, "\n");
 }
+
+}  // namespace bluetooth::asha

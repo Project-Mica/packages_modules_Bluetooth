@@ -26,6 +26,7 @@
 #define BTA_AG_API_H
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <string>
 #include <vector>
@@ -34,7 +35,6 @@
 #include "bta_api.h"
 #include "internal_include/bt_target.h"
 #include "macros.h"
-#include "types/raw_address.h"
 
 /*****************************************************************************
  *  Constants and data types
@@ -293,14 +293,23 @@ typedef uint16_t tBTA_AG_PEER_CODEC;
 #define BTA_AG_AT_MAX_LEN 256
 #endif
 
-// Define hfp offload config structure
 namespace hfp {
 
+// Define hfp offload config structure
 struct offload_config {
   tBTA_AG_UUID_CODEC sco_codec;
   int32_t connection_handle;
   bool is_controller_codec;
   bool is_nrec;
+};
+
+// Define hfp pcm config structure
+struct pcm_config {
+  int sample_rate_hz;
+  // The below fields are always fixed
+  // int channel_mode = ChannelMode::MONO;
+  // uint8_t bits_per_sample = 16;
+  // int data_interval_us = 7500;
 };
 
 struct sco_config {
@@ -365,6 +374,7 @@ typedef enum : uint8_t {
   BTA_AG_AT_BIND_EVT = 28, /* HF indicator */
   BTA_AG_AT_BIEV_EVT = 29, /* HF indicator updates from peer */
   BTA_AG_AT_BIA_EVT = 32,  /* AG indicator activation event from peer */
+  BTA_AG_AT_BCC_EVT = 33,  /* Audio connection setup by HF */
 } tBTA_AG_EVT;
 
 /* data associated with most non-AT events */
@@ -638,9 +648,11 @@ void BTA_AgSetScoAllowed(bool value);
 
 void BTA_AgSetActiveDevice(const RawAddress& active_device_addr);
 
-namespace fmt {
+void BTA_AgSetIsScoManagedByAudio(bool value);
+
+namespace std {
 template <>
 struct formatter<tBTA_AG_RES> : enum_formatter<tBTA_AG_RES> {};
-}  // namespace fmt
+}  // namespace std
 
 #endif /* BTA_AG_API_H */

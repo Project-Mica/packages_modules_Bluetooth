@@ -25,8 +25,25 @@
 #include <base/strings/string_number_conversions.h>
 #include <bluetooth/log.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <sstream>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 #include "audio_hal_client/audio_hal_client.h"
 #include "common/strings.h"
+#include "hardware/bt_le_audio.h"
 #include "internal_include/bt_trace.h"
 #include "le_audio_utils.h"
 #include "stack/include/bt_types.h"
@@ -35,82 +52,10 @@ namespace bluetooth::le_audio {
 using types::acs_ac_record;
 using types::LeAudioContextType;
 
-namespace set_configurations {
-using set_configurations::CodecConfigSetting;
-using types::CodecLocation;
+namespace types {
+using types::CodecConfigSetting;
 using types::kLeAudioCodingFormatLC3;
-using types::kLeAudioDirectionSink;
-using types::kLeAudioDirectionSource;
 using types::LeAudioCoreCodecConfig;
-
-void get_cis_count(LeAudioContextType context_type, int expected_device_cnt,
-                   types::LeAudioConfigurationStrategy strategy, int avail_group_ase_snk_cnt,
-                   int avail_group_ase_src_count, uint8_t& out_cis_count_bidir,
-                   uint8_t& out_cis_count_unidir_sink, uint8_t& out_cis_count_unidir_source) {
-  log::info(
-          "{} strategy {}, group avail sink ases: {}, group avail source ases {} "
-          "expected_device_count {}",
-          bluetooth::common::ToString(context_type), static_cast<int>(strategy),
-          avail_group_ase_snk_cnt, avail_group_ase_src_count, expected_device_cnt);
-
-  bool is_bidirectional = types::kLeAudioContextAllBidir.test(context_type);
-
-  switch (strategy) {
-    case types::LeAudioConfigurationStrategy::MONO_ONE_CIS_PER_DEVICE:
-    /* This strategy is for the CSIS topology, e.g. two earbuds which are both
-     * connected with a Phone
-     */
-    case types::LeAudioConfigurationStrategy::STEREO_ONE_CIS_PER_DEVICE:
-      /* This strategy is for e.g. the banded headphones */
-      if (is_bidirectional) {
-        if ((avail_group_ase_snk_cnt > 0) && (avail_group_ase_src_count) > 0) {
-          /* Prepare CIG to enable all microphones */
-          out_cis_count_bidir = expected_device_cnt;
-        } else {
-          if (avail_group_ase_snk_cnt > 0) {
-            out_cis_count_unidir_sink = expected_device_cnt;
-          } else if (avail_group_ase_src_count > 0) {
-            out_cis_count_unidir_source = expected_device_cnt;
-          }
-        }
-      } else {
-        out_cis_count_unidir_sink = expected_device_cnt;
-      }
-
-      break;
-    case types::LeAudioConfigurationStrategy::STEREO_TWO_CISES_PER_DEVICE:
-      /* This strategy is for the old TWS topology. e.g. one earbud connected to
-       * the Phone but each channel is carried in separate CIS
-       */
-      if (is_bidirectional) {
-        if ((avail_group_ase_snk_cnt > 0) && (avail_group_ase_src_count) > 0) {
-          /* Prepare CIG to enable all microphones per device */
-          /* TODO: Support TWS style device with two source ASEs - two
-           * bidirectional CISes
-           */
-          out_cis_count_bidir = expected_device_cnt;
-          out_cis_count_unidir_sink = expected_device_cnt;
-        } else {
-          if (avail_group_ase_snk_cnt > 0) {
-            out_cis_count_unidir_sink = 2 * expected_device_cnt;
-          } else if (avail_group_ase_src_count > 0) {
-            out_cis_count_unidir_source = 2 * expected_device_cnt;
-          }
-        }
-      } else {
-        out_cis_count_unidir_sink = 2 * expected_device_cnt;
-      }
-      break;
-    case types::LeAudioConfigurationStrategy::RFU:
-      log::error("Should not happen;");
-      break;
-  }
-
-  log::info(
-          "Required cis count: Bi-Directional: {}, Uni-Directional Sink: {}, "
-          "Uni-Directional Source: {}",
-          out_cis_count_bidir, out_cis_count_unidir_sink, out_cis_count_unidir_source);
-}
 
 uint16_t CodecConfigSetting::GetOctetsPerFrame() const {
   switch (id.coding_format) {
@@ -201,27 +146,44 @@ std::ostream& operator<<(std::ostream& os, const CodecConfigSetting& config) {
   return os;
 }
 
-}  // namespace set_configurations
-
-namespace types {
 /* Helper map for matching various frequency notations */
 const std::map<uint8_t, uint32_t> LeAudioCoreCodecConfig::sampling_freq_map = {
         {codec_spec_conf::kLeAudioSamplingFreq8000Hz, LeAudioCodecConfiguration::kSampleRate8000},
+        {codec_spec_conf::kLeAudioSamplingFreq11025Hz, LeAudioCodecConfiguration::kSampleRate11025},
         {codec_spec_conf::kLeAudioSamplingFreq16000Hz, LeAudioCodecConfiguration::kSampleRate16000},
+        {codec_spec_conf::kLeAudioSamplingFreq22050Hz, LeAudioCodecConfiguration::kSampleRate22050},
         {codec_spec_conf::kLeAudioSamplingFreq24000Hz, LeAudioCodecConfiguration::kSampleRate24000},
         {codec_spec_conf::kLeAudioSamplingFreq32000Hz, LeAudioCodecConfiguration::kSampleRate32000},
         {codec_spec_conf::kLeAudioSamplingFreq44100Hz, LeAudioCodecConfiguration::kSampleRate44100},
-        {codec_spec_conf::kLeAudioSamplingFreq48000Hz,
-         LeAudioCodecConfiguration::kSampleRate48000}};
+        {codec_spec_conf::kLeAudioSamplingFreq48000Hz, LeAudioCodecConfiguration::kSampleRate48000},
+        {codec_spec_conf::kLeAudioSamplingFreq88200Hz, LeAudioCodecConfiguration::kSampleRate88200},
+        {codec_spec_conf::kLeAudioSamplingFreq96000Hz, LeAudioCodecConfiguration::kSampleRate96000},
+        {codec_spec_conf::kLeAudioSamplingFreq176400Hz,
+         LeAudioCodecConfiguration::kSampleRate176400},
+        {codec_spec_conf::kLeAudioSamplingFreq192000Hz,
+         LeAudioCodecConfiguration::kSampleRate192000},
+        {codec_spec_conf::kLeAudioSamplingFreq384000Hz,
+         LeAudioCodecConfiguration::kSampleRate384000},
+};
 
 /* Helper map for matching various frequency notations */
 const std::map<uint32_t, uint8_t> LeAudioCoreCodecConfig::sample_rate_map = {
         {LeAudioCodecConfiguration::kSampleRate8000, codec_spec_conf::kLeAudioSamplingFreq8000Hz},
+        {LeAudioCodecConfiguration::kSampleRate11025, codec_spec_conf::kLeAudioSamplingFreq11025Hz},
         {LeAudioCodecConfiguration::kSampleRate16000, codec_spec_conf::kLeAudioSamplingFreq16000Hz},
+        {LeAudioCodecConfiguration::kSampleRate22050, codec_spec_conf::kLeAudioSamplingFreq22050Hz},
         {LeAudioCodecConfiguration::kSampleRate24000, codec_spec_conf::kLeAudioSamplingFreq24000Hz},
         {LeAudioCodecConfiguration::kSampleRate32000, codec_spec_conf::kLeAudioSamplingFreq32000Hz},
         {LeAudioCodecConfiguration::kSampleRate44100, codec_spec_conf::kLeAudioSamplingFreq44100Hz},
         {LeAudioCodecConfiguration::kSampleRate48000, codec_spec_conf::kLeAudioSamplingFreq48000Hz},
+        {LeAudioCodecConfiguration::kSampleRate88200, codec_spec_conf::kLeAudioSamplingFreq88200Hz},
+        {LeAudioCodecConfiguration::kSampleRate96000, codec_spec_conf::kLeAudioSamplingFreq96000Hz},
+        {LeAudioCodecConfiguration::kSampleRate176400,
+         codec_spec_conf::kLeAudioSamplingFreq176400Hz},
+        {LeAudioCodecConfiguration::kSampleRate192000,
+         codec_spec_conf::kLeAudioSamplingFreq192000Hz},
+        {LeAudioCodecConfiguration::kSampleRate384000,
+         codec_spec_conf::kLeAudioSamplingFreq384000Hz},
 };
 
 /* Helper map for matching various frame durations notations */
@@ -237,7 +199,7 @@ const std::map<uint32_t, uint8_t> LeAudioCoreCodecConfig::data_interval_map = {
          codec_spec_conf::kLeAudioCodecFrameDur10000us},
 };
 
-std::string CapabilityTypeToStr(const uint8_t& type) {
+static std::string CapabilityTypeToStr(const uint8_t& type) {
   switch (type) {
     case codec_spec_caps::kLeAudioLtvTypeSupportedSamplingFrequencies:
       return "Supported Sampling Frequencies";
@@ -254,7 +216,7 @@ std::string CapabilityTypeToStr(const uint8_t& type) {
   }
 }
 
-std::string CapabilityValueToStr(const uint8_t& type, const std::vector<uint8_t>& value) {
+static std::string CapabilityValueToStr(const uint8_t& type, const std::vector<uint8_t>& value) {
   std::string string = "";
 
   switch (type) {
@@ -631,7 +593,8 @@ std::ostream& operator<<(std::ostream& os, const DataPathState& state) {
   return os;
 }
 std::ostream& operator<<(std::ostream& os, const types::CigState& state) {
-  static const char* char_value_[5] = {"NONE", "CREATING", "CREATED", "REMOVING", "RECOVERING"};
+  static const char* char_value_[6] = {"NONE",     "CREATING",   "CREATED",
+                                       "REMOVING", "RECOVERING", "RECONFIGURING"};
 
   os << char_value_[static_cast<uint8_t>(state)] << " (" << "0x" << std::setfill('0')
      << std::setw(2) << static_cast<int>(state) << ")";
@@ -667,31 +630,31 @@ std::ostream& operator<<(std::ostream& os, const types::LeAudioCoreCodecConfig& 
 std::string contextTypeToStr(const LeAudioContextType& context) {
   switch (context) {
     case LeAudioContextType::UNINITIALIZED:
-      return "UNINITIALIZED";
+      return "UNINIT";
     case LeAudioContextType::UNSPECIFIED:
-      return "UNSPECIFIED";
+      return "UNSPEC";
     case LeAudioContextType::CONVERSATIONAL:
-      return "CONVERSATIONAL";
+      return "CONV";
     case LeAudioContextType::MEDIA:
       return "MEDIA";
     case LeAudioContextType::GAME:
       return "GAME";
     case LeAudioContextType::INSTRUCTIONAL:
-      return "INSTRUCTIONAL";
+      return "INSTR";
     case LeAudioContextType::VOICEASSISTANTS:
-      return "VOICEASSISTANTS";
+      return "VOICEA";
     case LeAudioContextType::LIVE:
       return "LIVE";
     case LeAudioContextType::SOUNDEFFECTS:
-      return "SOUNDEFFECTS";
+      return "SFX";
     case LeAudioContextType::NOTIFICATIONS:
-      return "NOTIFICATIONS";
+      return "NOTIF";
     case LeAudioContextType::RINGTONE:
-      return "RINGTONE";
+      return "RING";
     case LeAudioContextType::ALERTS:
       return "ALERTS";
     case LeAudioContextType::EMERGENCYALARM:
-      return "EMERGENCYALARM";
+      return "EMERG";
     default:
       return "UNKNOWN";
   }
@@ -725,37 +688,26 @@ std::string ToHexString(const LeAudioContextType& value) {
 
 std::string AudioContexts::to_string() const {
   std::stringstream s;
-  for (auto ctx : bluetooth::le_audio::types::kLeAudioContextAllTypesArray) {
-    if (test(ctx)) {
-      if (s.tellp() != 0) {
-        s << " | ";
+  s << bluetooth::common::ToHexString(mValue);
+  if (mValue != 0) {
+    s << " [";
+    auto initial_pos = s.tellp();
+    for (auto ctx : bluetooth::le_audio::types::kLeAudioContextAllTypesArray) {
+      if (test(ctx)) {
+        if (s.tellp() != initial_pos) {
+          s << "|";
+        }
+        s << ctx;
       }
-      s << ctx;
     }
+    s << "]";
   }
-  s << " (" << bluetooth::common::ToHexString(mValue) << ")";
   return s.str();
 }
 
 std::ostream& operator<<(std::ostream& os, const AudioContexts& contexts) {
   os << contexts.to_string();
   return os;
-}
-
-template <typename T>
-const T& BidirectionalPair<T>::get(uint8_t direction) const {
-  log::assert_that(direction < types::kLeAudioDirectionBoth,
-                   "Unsupported complex direction. Consider using "
-                   "get_bidirectional<>() instead.");
-  return (direction == types::kLeAudioDirectionSink) ? sink : source;
-}
-
-template <typename T>
-T& BidirectionalPair<T>::get(uint8_t direction) {
-  log::assert_that(direction < types::kLeAudioDirectionBoth,
-                   "Unsupported complex direction. Reference to a single "
-                   "complex direction value is not supported.");
-  return (direction == types::kLeAudioDirectionSink) ? sink : source;
 }
 
 /* Bidirectional getter trait for AudioContexts bidirectional pair */
@@ -843,23 +795,27 @@ std::ostream& operator<<(std::ostream& os, const LeAudioMetadata& config) {
   return os;
 }
 
-template struct BidirectionalPair<AudioContexts>;
-template struct BidirectionalPair<AudioLocations>;
-template struct BidirectionalPair<CisType>;
-template struct BidirectionalPair<LeAudioConfigurationStrategy>;
-template struct BidirectionalPair<ase*>;
-template struct BidirectionalPair<std::string>;
-template struct BidirectionalPair<std::vector<uint8_t>>;
-template struct BidirectionalPair<stream_configuration>;
-template struct BidirectionalPair<stream_parameters>;
-template struct BidirectionalPair<uint16_t>;
-template struct BidirectionalPair<uint8_t>;
-template struct BidirectionalPair<bool>;
-template struct BidirectionalPair<int>;
-template struct BidirectionalPair<std::vector<set_configurations::AseConfiguration>>;
-template struct BidirectionalPair<set_configurations::QosConfigSetting>;
-template struct BidirectionalPair<
-        std::unique_ptr<const bluetooth::le_audio::btle_audio_codec_config_t>>;
-
 }  // namespace types
+
+std::ostream& operator<<(std::ostream& os, const DsaMode& mode) {
+  switch (mode) {
+    case DsaMode::DISABLED:
+      os << "DISABLED";
+      break;
+    case DsaMode::ACL:
+      os << "ACL";
+      break;
+    case DsaMode::ISO_SW:
+      os << "ISO_SW";
+      break;
+    case DsaMode::ISO_HW:
+      os << "ISO_HW";
+      break;
+    default:
+      os << "INVALID";
+      break;
+  }
+  return os;
+}
+
 }  // namespace bluetooth::le_audio

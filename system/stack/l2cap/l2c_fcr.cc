@@ -24,6 +24,7 @@
  ******************************************************************************/
 
 #include <bluetooth/log.h>
+#include <com_android_bluetooth_flags.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,8 +32,8 @@
 #include "osi/include/allocator.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_types.h"
-#include "stack/include/l2c_api.h"
 #include "stack/include/l2cdefs.h"
+#include "stack/l2cap/internal/l2c_api.h"
 #include "stack/l2cap/l2c_int.h"
 
 /* Flag passed to retransmit_i_frames() when all packets should be retransmitted
@@ -48,7 +49,7 @@ static const char* SAR_types[] = {"Unsegmented", "Start", "End", "Continuation"}
 static const char* SUP_types[] = {"RR", "REJ", "RNR", "SREJ"};
 
 /* Look-up table for the CRC calculation */
-static const unsigned short crctab[256] = {
+static const uint16_t crctab[256] = {
         0x0000, 0xc0c1, 0xc181, 0x0140, 0xc301, 0x03c0, 0x0280, 0xc241, 0xc601, 0x06c0, 0x0780,
         0xc741, 0x0500, 0xc5c1, 0xc481, 0x0440, 0xcc01, 0x0cc0, 0x0d80, 0xcd41, 0x0f00, 0xcfc1,
         0xce81, 0x0e40, 0x0a00, 0xcac1, 0xcb81, 0x0b40, 0xc901, 0x09c0, 0x0880, 0xc841, 0xd801,
@@ -94,8 +95,8 @@ static bool do_sar_reassembly(tL2C_CCB* p_ccb, BT_HDR* p_buf, uint16_t ctrl_word
  * Returns          CRC
  *
  ******************************************************************************/
-static unsigned short l2c_fcr_updcrc(unsigned short icrc, unsigned char* icp, int icnt) {
-  unsigned short crc = icrc;
+static uint16_t l2c_fcr_updcrc(uint16_t icrc, unsigned char* icp, int icnt) {
+  uint16_t crc = icrc;
   unsigned char* cp = icp;
   int cnt = icnt;
 
@@ -280,6 +281,8 @@ static void prepare_I_frame(tL2C_CCB* p_ccb, BT_HDR* p_buf, bool is_retransmissi
   uint16_t ctrl_word;
   bool set_f_bit = p_fcrb->send_f_rsp;
 
+  uint8_t fcs_len = l2cu_get_fcs_len(p_ccb);
+
   p_fcrb->send_f_rsp = false;
 
   if (is_retransmission) {
@@ -317,21 +320,23 @@ static void prepare_I_frame(tL2C_CCB* p_ccb, BT_HDR* p_buf, bool is_retransmissi
   /* Compute the FCS and add to the end of the buffer if not bypassed */
   /* length field in l2cap header has to include FCS length */
   p = ((uint8_t*)(p_buf + 1)) + p_buf->offset;
-  UINT16_TO_STREAM(p, p_buf->len + L2CAP_FCS_LEN - L2CAP_PKT_OVERHEAD);
+  UINT16_TO_STREAM(p, p_buf->len + fcs_len - L2CAP_PKT_OVERHEAD);
 
-  /* Calculate the FCS */
-  fcs = l2c_fcr_tx_get_fcs(p_buf);
+  if (fcs_len != 0) {
+    /* Calculate the FCS */
+    fcs = l2c_fcr_tx_get_fcs(p_buf);
 
-  /* Point to the end of the buffer and put the FCS there */
-  /*
-   * NOTE: Here we assume the allocated buffer is large enough
-   * to include extra L2CAP_FCS_LEN octets at the end.
-   */
-  p = ((uint8_t*)(p_buf + 1)) + p_buf->offset + p_buf->len;
+    /* Point to the end of the buffer and put the FCS there */
+    /*
+     * NOTE: Here we assume the allocated buffer is large enough
+     * to include extra L2CAP_FCS_LEN octets at the end.
+     */
+    p = ((uint8_t*)(p_buf + 1)) + p_buf->offset + p_buf->len;
 
-  UINT16_TO_STREAM(p, fcs);
+    UINT16_TO_STREAM(p, fcs);
 
-  p_buf->len += L2CAP_FCS_LEN;
+    p_buf->len += fcs_len;
+  }
 
   if (is_retransmission) {
     log::verbose(
@@ -397,16 +402,20 @@ void l2c_fcr_send_S_frame(tL2C_CCB* p_ccb, uint16_t function_code, uint16_t pf_b
   /* Set the pointer to the beginning of the data */
   p = (uint8_t*)(p_buf + 1) + p_buf->offset;
 
+  uint8_t fcs_len = l2cu_get_fcs_len(p_ccb);
+
   /* Put in the L2CAP header */
-  UINT16_TO_STREAM(p, L2CAP_FCR_OVERHEAD + L2CAP_FCS_LEN);
+  UINT16_TO_STREAM(p, L2CAP_FCR_OVERHEAD + fcs_len);
   UINT16_TO_STREAM(p, p_ccb->remote_cid);
   UINT16_TO_STREAM(p, ctrl_word);
 
-  /* Compute the FCS and add to the end of the buffer if not bypassed */
-  fcs = l2c_fcr_tx_get_fcs(p_buf);
+  if (fcs_len != 0) {
+    /* Compute the FCS and add to the end of the buffer if not bypassed */
+    fcs = l2c_fcr_tx_get_fcs(p_buf);
 
-  UINT16_TO_STREAM(p, fcs);
-  p_buf->len += L2CAP_FCS_LEN;
+    UINT16_TO_STREAM(p, fcs);
+    p_buf->len += fcs_len;
+  }
 
   /* Now, the HCI transport header */
   p_buf->layer_specific = L2CAP_NON_FLUSHABLE_PKT;
@@ -462,7 +471,9 @@ void l2c_fcr_proc_pdu(tL2C_CCB* p_ccb, BT_HDR* p_buf) {
   uint16_t ctrl_word;
 
   /* Check the length */
-  min_pdu_len = (uint16_t)(L2CAP_FCS_LEN + L2CAP_FCR_OVERHEAD);
+  uint8_t fcs_len = l2cu_get_fcs_len(p_ccb);
+
+  min_pdu_len = (uint16_t)(fcs_len + L2CAP_FCR_OVERHEAD);
 
   if (p_buf->len < min_pdu_len) {
     log::warn("Rx L2CAP PDU: CID: 0x{:04x}  Len too short: {}", p_ccb->local_cid, p_buf->len);
@@ -514,17 +525,19 @@ void l2c_fcr_proc_pdu(tL2C_CCB* p_ccb, BT_HDR* p_buf) {
           p_ccb->fcrb.last_ack_sent, fixed_queue_length(p_ccb->fcrb.waiting_for_ack_q),
           p_ccb->fcrb.num_tries);
 
-  /* Verify FCS if using */
-  p = ((uint8_t*)(p_buf + 1)) + p_buf->offset + p_buf->len - L2CAP_FCS_LEN;
+  if (fcs_len != 0) {
+    /* Verify FCS if using */
+    p = ((uint8_t*)(p_buf + 1)) + p_buf->offset + p_buf->len - fcs_len;
 
-  /* Extract and drop the FCS from the packet */
-  STREAM_TO_UINT16(fcs, p);
-  p_buf->len -= L2CAP_FCS_LEN;
+    /* Extract and drop the FCS from the packet */
+    STREAM_TO_UINT16(fcs, p);
+    p_buf->len -= fcs_len;
 
-  if (l2c_fcr_rx_get_fcs(p_buf) != fcs) {
-    log::warn("Rx L2CAP PDU: CID: 0x{:04x}  BAD FCS", p_ccb->local_cid);
-    osi_free(p_buf);
-    return;
+    if (l2c_fcr_rx_get_fcs(p_buf) != fcs) {
+      log::warn("Rx L2CAP PDU: CID: 0x{:04x}  BAD FCS", p_ccb->local_cid);
+      osi_free(p_buf);
+      return;
+    }
   }
 
   /* Get the control word */
@@ -671,10 +684,19 @@ void l2c_lcc_proc_pdu(tL2C_CCB* p_ccb, BT_HDR* p_buf) {
   uint16_t sdu_length;
   BT_HDR* p_data = NULL;
 
+  uint16_t local_mps = p_ccb->local_conn_cfg.mps;
+  if (com_android_bluetooth_flags_fix_buf_len_check_for_first_k_frame()) {
+    if (p_ccb->is_first_seg) {
+      // for the first k-frame, donot consider sdu_length
+      // as part of the information payload
+      local_mps = p_ccb->local_conn_cfg.mps + sizeof(sdu_length);
+    }
+  }
+
   /* Buffer length should not exceed local mps */
-  if (p_buf->len > p_ccb->local_conn_cfg.mps) {
+  if (p_buf->len > local_mps) {
     log::error("buffer length={} exceeds local mps={}. Drop and disconnect.", p_buf->len,
-               p_ccb->local_conn_cfg.mps);
+               local_mps);
 
     /* Discard the buffer and disconnect*/
     osi_free(p_buf);
@@ -1395,6 +1417,8 @@ BT_HDR* l2c_fcr_get_next_xmit_sdu_seg(tL2C_CCB* p_ccb, uint16_t max_packet_lengt
     if (p_buf->event == 0) {
       first_seg = true;
       sdu_len = p_buf->len;
+      // Need to send the SDU length in "Start of L2CAP SDU" packet.
+      max_pdu -= L2CAP_SDU_LEN_OVERHEAD;
     } else {
       mid_seg = true;
     }
@@ -1411,14 +1435,13 @@ BT_HDR* l2c_fcr_get_next_xmit_sdu_seg(tL2C_CCB* p_ccb, uint16_t max_packet_lengt
 
       /* copy PBF setting */
       p_xmit->layer_specific = p_buf->layer_specific;
-    } else /* Should never happen if the application has configured buffers
-              correctly */
-    {
+    } else {
+      /* Should never happen if the application has configured buffers correctly */
       log::error("L2CAP - cannot get buffer for segmentation, max_pdu: {}", max_pdu);
       return NULL;
     }
-  } else /* Use the original buffer if no segmentation, or the last segment */
-  {
+  } else {
+    /* Use the original buffer if no segmentation, or the last segment */
     p_xmit = (BT_HDR*)fixed_queue_try_dequeue(p_ccb->xmit_hold_q);
 
     if (p_xmit->event != 0) {
@@ -1466,6 +1489,7 @@ BT_HDR* l2c_fcr_get_next_xmit_sdu_seg(tL2C_CCB* p_ccb, uint16_t max_packet_lengt
   }
 
   prepare_I_frame(p_ccb, p_xmit, false);
+  uint8_t fcs_len = l2cu_get_fcs_len(p_ccb);
 
   if (p_ccb->peer_cfg.fcr.mode == L2CAP_FCR_ERTM_MODE) {
     BT_HDR* p_wack = l2c_fcr_clone_buf(p_xmit, HCI_DATA_PREAMBLE_SIZE, p_xmit->len);
@@ -1475,14 +1499,14 @@ BT_HDR* l2c_fcr_get_next_xmit_sdu_seg(tL2C_CCB* p_ccb, uint16_t max_packet_lengt
                  p_xmit->len);
 
       /* We will not save the FCS in case we reconfigure and change options */
-      p_xmit->len -= L2CAP_FCS_LEN;
+      p_xmit->len -= fcs_len;
 
       /* Pretend we sent it and it got lost */
       fixed_queue_enqueue(p_ccb->fcrb.waiting_for_ack_q, p_xmit);
       return NULL;
     } else {
       /* We will not save the FCS in case we reconfigure and change options */
-      p_wack->len -= L2CAP_FCS_LEN;
+      p_wack->len -= fcs_len;
 
       p_wack->layer_specific = p_xmit->layer_specific;
       fixed_queue_enqueue(p_ccb->fcrb.waiting_for_ack_q, p_wack);
@@ -1680,12 +1704,12 @@ bool l2c_fcr_renegotiate_chan(tL2C_CCB* p_ccb, tL2CAP_CFG_INFO* p_cfg) {
   }
 
   /* Only retry if there are more channel options to try */
-  if (p_cfg->result == L2CAP_CFG_UNACCEPTABLE_PARAMS) {
+  if (p_cfg->result == tL2CAP_CFG_RESULT::L2CAP_CFG_UNACCEPTABLE_PARAMS) {
     peer_mode = (p_cfg->fcr_present) ? p_cfg->fcr.mode : L2CAP_FCR_BASIC_MODE;
 
     if (p_ccb->our_cfg.fcr.mode != peer_mode) {
       if ((--p_ccb->fcr_cfg_tries) == 0) {
-        p_cfg->result = L2CAP_CFG_FAILED_NO_REASON;
+        p_cfg->result = tL2CAP_CFG_RESULT::L2CAP_CFG_FAILED_NO_REASON;
         log::warn("l2c_fcr_renegotiate_chan (Max retries exceeded)");
       }
 
@@ -1781,10 +1805,8 @@ uint8_t l2c_fcr_process_peer_cfg_req(tL2C_CCB* p_ccb, tL2CAP_CFG_INFO* p_cfg) {
       p_cfg->fcr.tx_win_sz = p_ccb->our_cfg.fcr.tx_win_sz;
       p_cfg->fcr.max_transmit = p_ccb->our_cfg.fcr.max_transmit;
       fcr_ok = L2CAP_PEER_CFG_UNACCEPTABLE;
-    }
-
-    /* If we wanted basic, then try to renegotiate it */
-    else if (p_ccb->p_rcb->ertm_info.preferred_mode == L2CAP_FCR_BASIC_MODE) {
+    } else if (p_ccb->p_rcb->ertm_info.preferred_mode == L2CAP_FCR_BASIC_MODE) {
+      /* If we wanted basic, then try to renegotiate it */
       p_cfg->fcr.mode = L2CAP_FCR_BASIC_MODE;
       p_cfg->fcr.max_transmit = p_cfg->fcr.tx_win_sz = 0;
       p_cfg->fcr.rtrans_tout = p_cfg->fcr.mon_tout = p_cfg->fcr.mps = 0;
@@ -1792,6 +1814,8 @@ uint8_t l2c_fcr_process_peer_cfg_req(tL2C_CCB* p_ccb, tL2CAP_CFG_INFO* p_cfg) {
       fcr_ok = L2CAP_PEER_CFG_UNACCEPTABLE;
     }
   }
+
+  uint8_t fcs_len = l2cu_get_fcs_len(p_ccb);
 
   /* Configuration for FCR channels so make any adjustments and fwd to upper
    * layer */
@@ -1806,8 +1830,14 @@ uint8_t l2c_fcr_process_peer_cfg_req(tL2C_CCB* p_ccb, tL2CAP_CFG_INFO* p_cfg) {
         p_ccb->peer_cfg.fcs = p_cfg->fcs;
       }
 
-      max_retrans_size = BT_DEFAULT_BUFFER_SIZE - sizeof(BT_HDR) - L2CAP_MIN_OFFSET -
-                         L2CAP_SDU_LEN_OFFSET - L2CAP_FCS_LEN;
+      if (com_android_bluetooth_flags_l2cap_improve_segmented_sdu() &&
+          p_cfg->fcr.mode == L2CAP_FCR_ERTM_MODE) {
+        max_retrans_size = BT_ERTM_BUFFER_SIZE - sizeof(BT_HDR) - L2CAP_MIN_OFFSET -
+                           L2CAP_SDU_LEN_OFFSET - fcs_len;
+      } else {
+        max_retrans_size = BT_DEFAULT_BUFFER_SIZE - sizeof(BT_HDR) - L2CAP_MIN_OFFSET -
+                           L2CAP_SDU_LEN_OFFSET - fcs_len;
+      }
 
       /* Ensure the MPS is not bigger than the MTU */
       if ((p_cfg->fcr.mps == 0) || (p_cfg->fcr.mps > p_ccb->peer_cfg.mtu)) {

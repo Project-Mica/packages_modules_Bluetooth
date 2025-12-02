@@ -21,13 +21,13 @@
 #define BTIF_A2DP_SINK_H
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <cstdint>
 #include <future>
 
 #include "bta/include/bta_av_api.h"
 #include "stack/include/bt_hdr.h"
-#include "types/raw_address.h"
 
 //
 // Audio focus state for audio track.
@@ -133,9 +133,9 @@ void btif_a2dp_sink_set_audio_track_gain(float gain);
 // Get audio track handle
 void* btif_a2dp_sink_get_audio_track(void);
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<btif_a2dp_sink_focus_state_t> : enum_formatter<btif_a2dp_sink_focus_state_t> {};
-}  // namespace fmt
+}  // namespace std
 
 #endif /* BTIF_A2DP_SINK_H */

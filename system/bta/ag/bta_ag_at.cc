@@ -30,11 +30,10 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #include "bta/ag/bta_ag_int.h"
 #include "bta/include/utl.h"
-#include "internal_include/bt_target.h"
-#include "os/log.h"
 #include "osi/include/allocator.h"
 
 using namespace bluetooth;
@@ -87,7 +86,7 @@ void bta_ag_at_reinit(tBTA_AG_AT_CB* p_cb) {
  * Returns          void
  *
  *****************************************************************************/
-void bta_ag_process_at(tBTA_AG_AT_CB* p_cb, char* p_end) {
+static void bta_ag_process_at(tBTA_AG_AT_CB* p_cb, char* p_end) {
   uint16_t idx;
   uint8_t arg_type;
   char* p_arg;
@@ -111,14 +110,12 @@ void bta_ag_process_at(tBTA_AG_AT_CB* p_cb, char* p_end) {
     /* if no argument */
     if (p_arg[0] == 0) {
       arg_type = BTA_AG_AT_NONE;
-    }
-    /* else if arg is '?' and it is last character */
-    else if (p_arg[0] == '?' && p_arg[1] == 0) {
+    } else if (p_arg[0] == '?' && p_arg[1] == 0) {
+      /* else if arg is '?' and it is last character */
       /* we have a read */
       arg_type = BTA_AG_AT_READ;
-    }
-    /* else if arg is '=' */
-    else if (p_arg[0] == '=' && p_arg[1] != 0) {
+    } else if (p_arg[0] == '=' && p_arg[1] != 0) {
+      /* else if arg is '=' */
       if (p_arg[1] == '?' && p_arg[2] == 0) {
         /* we have a test */
         arg_type = BTA_AG_AT_TEST;
@@ -139,28 +136,25 @@ void bta_ag_process_at(tBTA_AG_AT_CB* p_cb, char* p_end) {
     if ((arg_type & p_cb->p_at_tbl[idx].arg_type) != 0) {
       /* if it's a set integer check max, min range */
       if (arg_type == BTA_AG_AT_SET && p_cb->p_at_tbl[idx].fmt == BTA_AG_AT_INT) {
-        if (com::android::bluetooth::flags::bta_ag_cmd_brsf_allow_uint32()) {
-          if (p_cb->p_at_tbl[idx].command_id == BTA_AG_LOCAL_EVT_BRSF) {
-            // Per HFP v1.9 BRSF could be 32-bit integer and we should ignore
-            // all reserved bits rather than responding ERROR.
-            long long int_arg_ll = std::atoll(p_arg);
-            if (int_arg_ll >= (1ll << 32) || int_arg_ll < 0) {
-              int_arg_ll = -1;
-            }
-
-            // Ignore reserved bits. 0xfff because there are 12 defined bits.
-            if (int_arg_ll > 0 && (int_arg_ll & (~0xfffll))) {
-              log::warn("BRSF: reserved bit is set: 0x{:x}", int_arg_ll);
-              int_arg_ll &= 0xfffll;
-            }
-
-            int_arg = static_cast<int16_t>(int_arg_ll);
-          } else {
-            int_arg = utl_str2int(p_arg);
+        if (p_cb->p_at_tbl[idx].command_id == BTA_AG_LOCAL_EVT_BRSF) {
+          // Per HFP v1.9 BRSF could be 32-bit integer and we should ignore
+          // all reserved bits rather than responding ERROR.
+          long long int_arg_ll = std::atoll(p_arg);
+          if (int_arg_ll >= (1ll << 32) || int_arg_ll < 0) {
+            int_arg_ll = -1;
           }
+
+          // Ignore reserved bits. 0xfff because there are 12 defined bits.
+          if (int_arg_ll > 0 && (int_arg_ll & (~0xfffll))) {
+            log::warn("BRSF: reserved bit is set: 0x{:x}", int_arg_ll);
+            int_arg_ll &= 0xfffll;
+          }
+
+          int_arg = static_cast<int16_t>(int_arg_ll);
         } else {
           int_arg = utl_str2int(p_arg);
         }
+
         if (int_arg < (int16_t)p_cb->p_at_tbl[idx].min ||
             int_arg > (int16_t)p_cb->p_at_tbl[idx].max) {
           /* arg out of range; error */

@@ -19,8 +19,8 @@
 #include "bta/dm/bta_dm_device_search.h"
 
 #include <base/functional/bind.h>
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 #include <stddef.h>
 
@@ -30,12 +30,11 @@
 #include <vector>
 
 #include "bta/dm/bta_dm_device_search_int.h"
-#include "bta/dm/bta_dm_disc_legacy.h"
+#include "bta/dm/bta_dm_disc_int.h"
 #include "common/circular_buffer.h"
 #include "common/strings.h"
 #include "device/include/interop.h"
 #include "main/shim/dumpsys.h"
-#include "os/logging/log_adapter.h"
 #include "stack/btm/neighbor_inquiry.h"
 #include "stack/include/bt_dev_class.h"
 #include "stack/include/bt_name.h"
@@ -45,8 +44,7 @@
 #include "stack/include/btm_log_history.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/main_thread.h"
-#include "stack/rnr/remote_name_request.h"
-#include "types/raw_address.h"
+#include "stack/include/rnr_interface.h"
 
 using namespace bluetooth;
 
@@ -67,7 +65,6 @@ static bool bta_dm_read_remote_device_name(const RawAddress& bd_addr, tBT_TRANSP
 static void bta_dm_discover_name(const RawAddress& remote_bd_addr);
 static void bta_dm_execute_queued_search_request();
 static void bta_dm_search_cancel_notify();
-static void bta_dm_disable_search();
 
 static void bta_dm_search_sm_execute(tBTA_DM_DEV_SEARCH_EVT event,
                                      std::unique_ptr<tBTA_DM_SEARCH_MSG> msg);
@@ -87,14 +84,6 @@ static void post_search_evt(tBTA_DM_DEV_SEARCH_EVT event, std::unique_ptr<tBTA_D
       BT_STATUS_SUCCESS) {
     log::error("post_search_evt failed");
   }
-}
-
-void bta_dm_disc_disable_search() {
-  if (!com::android::bluetooth::flags::separate_service_and_device_discovery()) {
-    log::info("no-op when flag is disabled");
-    return;
-  }
-  bta_dm_disable_search();
 }
 
 /*******************************************************************************
@@ -144,19 +133,15 @@ static void bta_dm_search_cancel() {
     BTM_CancelInquiry();
     bta_dm_search_cancel_notify();
     bta_dm_search_cmpl();
-  }
-  /* If no Service Search going on then issue cancel remote name in case it is
-     active */
-  else if (!bta_dm_search_cb.name_discover_done) {
-    if (get_btm_client_interface().peer.BTM_CancelRemoteDeviceName() !=
-        tBTM_STATUS::BTM_CMD_STARTED) {
+  } else if (!bta_dm_search_cb.name_discover_done) {
+    /* If no Service Search going on then issue cancel remote name in case it is active */
+    if (get_stack_rnr_interface().BTM_CancelRemoteDeviceName() != tBTM_STATUS::BTM_CMD_STARTED) {
       log::warn("Unable to cancel RNR");
+      if (com_android_bluetooth_flags_complete_disc_if_no_rnr()) {
+        bta_dm_search_cmpl();
+      }
     }
     /* bta_dm_search_cmpl is called when receiving the remote name cancel evt */
-    if (!com::android::bluetooth::flags::
-                bta_dm_defer_device_discovery_state_change_until_rnr_complete()) {
-      bta_dm_search_cmpl();
-    }
   } else {
     bta_dm_inq_cmpl();
   }
@@ -193,7 +178,7 @@ static void bta_dm_inq_results_cb(tBTM_INQ_RESULTS* p_inq, const uint8_t* p_eir,
 
   result.inq_res.bd_addr = p_inq->remote_bd_addr;
 
-  // Pass the original address to GattService#onScanResult
+  // Pass the original address to ScanController#onScanResult
   result.inq_res.original_bda = p_inq->original_bda;
 
   result.inq_res.dev_class = p_inq->dev_class;
@@ -203,6 +188,7 @@ static void bta_dm_inq_results_cb(tBTM_INQ_RESULTS* p_inq, const uint8_t* p_eir,
 
   result.inq_res.ble_addr_type = p_inq->ble_addr_type;
   result.inq_res.inq_result_type = p_inq->inq_result_type;
+  result.inq_res.last_inq_result_transport = p_inq->last_inq_result_transport;
   result.inq_res.device_type = p_inq->device_type;
   result.inq_res.flag = p_inq->flag;
   result.inq_res.include_rsi = p_inq->include_rsi;
@@ -222,6 +208,8 @@ static void bta_dm_inq_results_cb(tBTM_INQ_RESULTS* p_inq, const uint8_t* p_eir,
   }
 
   if (bta_dm_search_cb.p_device_search_cback) {
+    log::debug("Inquiry results callback from BTM, bda={}, original_bda={}", result.inq_res.bd_addr,
+               result.inq_res.original_bda);
     bta_dm_search_cb.p_device_search_cback(BTA_DM_INQ_RES_EVT, &result);
   }
 
@@ -248,7 +236,7 @@ static void bta_dm_remname_cback(const tBTM_REMOTE_DEV_NAME* p_remote_name) {
 
   log::info(
           "Remote name request complete peer:{} btm_status:{} hci_status:{} "
-          "name[0]:{:c} length:{}",
+          "name[0]:0x{:x} length:{}",
           p_remote_name->bd_addr, btm_status_text(p_remote_name->btm_status),
           hci_error_code_text(p_remote_name->hci_status), p_remote_name->remote_bd_name[0],
           strnlen((const char*)p_remote_name->remote_bd_name, BD_NAME_LEN));
@@ -297,8 +285,8 @@ static bool bta_dm_read_remote_device_name(const RawAddress& bd_addr, tBT_TRANSP
   bta_dm_search_cb.peer_bdaddr = bd_addr;
   bta_dm_search_cb.peer_name[0] = 0;
 
-  btm_status = get_btm_client_interface().peer.BTM_ReadRemoteDeviceName(
-          bta_dm_search_cb.peer_bdaddr, bta_dm_remname_cback, transport);
+  btm_status = get_stack_rnr_interface().BTM_ReadRemoteDeviceName(bta_dm_search_cb.peer_bdaddr,
+                                                                  bta_dm_remname_cback, transport);
 
   if (btm_status == tBTM_STATUS::BTM_CMD_STARTED) {
     log::verbose("BTM_ReadRemoteDeviceName is started");
@@ -351,10 +339,10 @@ static void bta_dm_inq_cmpl() {
 
 static void bta_dm_remote_name_cmpl(const tBTA_DM_REMOTE_NAME& remote_name_msg) {
   BTM_LogHistory(kBtmLogTag, remote_name_msg.bd_addr, "Remote name completed",
-                 base::StringPrintf("status:%s state:%s name:\"%s\"",
-                                    hci_status_code_text(remote_name_msg.hci_status).c_str(),
-                                    bta_dm_state_text(bta_dm_search_get_state()).c_str(),
-                                    PRIVATE_NAME(remote_name_msg.bd_name)));
+                 std::format("status:{} state:{} name:\"{}\"",
+                             hci_status_code_text(remote_name_msg.hci_status),
+                             bta_dm_state_text(bta_dm_search_get_state()),
+                             reinterpret_cast<char const*>(remote_name_msg.bd_name)));
 
   tBTM_INQ_INFO* p_btm_inq_info =
           get_btm_client_interface().db.BTM_InqDbRead(remote_name_msg.bd_addr);
@@ -435,7 +423,7 @@ static void bta_dm_search_cancel_notify() {
     case BTA_DM_SEARCH_ACTIVE:
     case BTA_DM_SEARCH_CANCELLING:
       if (!bta_dm_search_cb.name_discover_done) {
-        if (get_btm_client_interface().peer.BTM_CancelRemoteDeviceName() !=
+        if (get_stack_rnr_interface().BTM_CancelRemoteDeviceName() !=
             tBTM_STATUS::BTM_CMD_STARTED) {
           log::warn("Unable to cancel RNR");
         }
@@ -499,14 +487,15 @@ static void bta_dm_discover_name(const RawAddress& remote_bd_addr) {
   bta_dm_search_cb.peer_bdaddr = remote_bd_addr;
 
   log::verbose("name_discover_done = {} p_btm_inq_info 0x{} state = {}, transport={}",
-               bta_dm_search_cb.name_discover_done, fmt::ptr(bta_dm_search_cb.p_btm_inq_info),
-               bta_dm_search_get_state(), transport);
+               bta_dm_search_cb.name_discover_done,
+               std::format_ptr(bta_dm_search_cb.p_btm_inq_info), bta_dm_search_get_state(),
+               transport);
 
   if (bta_dm_search_cb.p_btm_inq_info) {
     log::verbose("appl_knows_rem_name {}", bta_dm_search_cb.p_btm_inq_info->appl_knows_rem_name);
   }
   if (((bta_dm_search_cb.p_btm_inq_info) &&
-       (bta_dm_search_cb.p_btm_inq_info->results.device_type == BT_DEVICE_TYPE_BLE) &&
+       (bta_dm_search_cb.p_btm_inq_info->results.inq_result_type == BT_DEVICE_TYPE_BLE) &&
        (bta_dm_search_get_state() == BTA_DM_SEARCH_ACTIVE)) ||
       (transport == BT_TRANSPORT_LE &&
        interop_match_addr(INTEROP_DISABLE_NAME_REQUEST, &bta_dm_search_cb.peer_bdaddr))) {
@@ -514,7 +503,7 @@ static void bta_dm_discover_name(const RawAddress& remote_bd_addr) {
     bta_dm_search_cb.name_discover_done = true;
   }
   // If we already have the name we can skip getting the name
-  if (BTM_IsRemoteNameKnown(remote_bd_addr, transport)) {
+  if (get_stack_rnr_interface().BTM_IsRemoteNameKnown(remote_bd_addr, transport)) {
     log::debug("Security record already known skipping read remote name peer:{}", remote_bd_addr);
     bta_dm_search_cb.name_discover_done = true;
   }
@@ -526,7 +515,7 @@ static void bta_dm_discover_name(const RawAddress& remote_bd_addr) {
         (!bta_dm_search_cb.p_btm_inq_info->appl_knows_rem_name)))) {
     if (bta_dm_read_remote_device_name(bta_dm_search_cb.peer_bdaddr, transport)) {
       BTM_LogHistory(kBtmLogTag, bta_dm_search_cb.peer_bdaddr, "Read remote name",
-                     base::StringPrintf("Transport:%s", bt_transport_text(transport).c_str()));
+                     std::format("Transport:{}", bt_transport_text(transport)));
       return;
     } else {
       log::error("Unable to start read remote device name");
@@ -560,12 +549,7 @@ static void bta_dm_discover_name(const RawAddress& remote_bd_addr) {
  * Returns          bool
  *
  ******************************************************************************/
-bool bta_dm_is_search_request_queued() {
-  if (!com::android::bluetooth::flags::separate_service_and_device_discovery()) {
-    return bta_dm_disc_legacy::bta_dm_is_search_request_queued();
-  }
-  return bta_dm_search_cb.p_pending_search != NULL;
-}
+bool bta_dm_is_search_request_queued() { return bta_dm_search_cb.p_pending_search != NULL; }
 
 /*******************************************************************************
  *
@@ -605,6 +589,7 @@ static void bta_dm_observe_results_cb(tBTM_INQ_RESULTS* p_inq, const uint8_t* p_
   result.inq_res.rssi = p_inq->rssi;
   result.inq_res.ble_addr_type = p_inq->ble_addr_type;
   result.inq_res.inq_result_type = p_inq->inq_result_type;
+  result.inq_res.last_inq_result_transport = p_inq->last_inq_result_transport;
   result.inq_res.device_type = p_inq->device_type;
   result.inq_res.flag = p_inq->flag;
   result.inq_res.ble_evt_type = p_inq->ble_evt_type;
@@ -653,6 +638,7 @@ static void bta_dm_opportunistic_observe_results_cb(tBTM_INQ_RESULTS* p_inq, con
   result.inq_res.rssi = p_inq->rssi;
   result.inq_res.ble_addr_type = p_inq->ble_addr_type;
   result.inq_res.inq_result_type = p_inq->inq_result_type;
+  result.inq_res.last_inq_result_transport = p_inq->last_inq_result_transport;
   result.inq_res.device_type = p_inq->device_type;
   result.inq_res.flag = p_inq->flag;
   result.inq_res.ble_evt_type = p_inq->ble_evt_type;
@@ -762,13 +748,12 @@ constexpr size_t kSearchStateHistorySize = 50;
 constexpr char kTimeFormatString[] = "%Y-%m-%d %H:%M:%S";
 
 constexpr unsigned MillisPerSecond = 1000;
-std::string EpochMillisToString(long long time_ms) {
+std::string EpochMillisToString(uint64_t time_ms) {
   time_t time_sec = time_ms / MillisPerSecond;
   struct tm tm;
   localtime_r(&time_sec, &tm);
   std::string s = bluetooth::common::StringFormatTime(kTimeFormatString, tm);
-  return base::StringPrintf("%s.%03u", s.c_str(),
-                            static_cast<unsigned int>(time_ms % MillisPerSecond));
+  return std::format("{}.{:03}", s, time_ms % MillisPerSecond);
 }
 
 }  // namespace
@@ -777,12 +762,11 @@ struct tSEARCH_STATE_HISTORY {
   const tBTA_DM_DEVICE_SEARCH_STATE state;
   const tBTA_DM_DEV_SEARCH_EVT event;
   std::string ToString() const {
-    return base::StringPrintf("state:%25s event:%s", bta_dm_state_text(state).c_str(),
-                              bta_dm_event_text(event).c_str());
+    return std::format("state:{:25s} event:{}", bta_dm_state_text(state), bta_dm_event_text(event));
   }
 };
 
-bluetooth::common::TimestampedCircularBuffer<tSEARCH_STATE_HISTORY> search_state_history_(
+static bluetooth::common::TimestampedCircularBuffer<tSEARCH_STATE_HISTORY> search_state_history_(
         kSearchStateHistorySize);
 
 /*******************************************************************************
@@ -870,7 +854,7 @@ static void bta_dm_search_sm_execute(tBTA_DM_DEV_SEARCH_EVT event,
   }
 }
 
-static void bta_dm_disable_search(void) {
+void bta_dm_disc_disable_search(void) {
   switch (bta_dm_search_get_state()) {
     case BTA_DM_SEARCH_IDLE:
       break;
@@ -886,19 +870,11 @@ static void bta_dm_disable_search(void) {
 }
 
 void bta_dm_disc_start_device_discovery(tBTA_DM_SEARCH_CBACK* p_cback) {
-  if (!com::android::bluetooth::flags::separate_service_and_device_discovery()) {
-    bta_dm_disc_legacy::bta_dm_disc_start_device_discovery(p_cback);
-    return;
-  }
   bta_dm_search_sm_execute(BTA_DM_API_SEARCH_EVT, std::make_unique<tBTA_DM_SEARCH_MSG>(
                                                           tBTA_DM_API_SEARCH{.p_cback = p_cback}));
 }
 
 void bta_dm_disc_stop_device_discovery() {
-  if (!com::android::bluetooth::flags::separate_service_and_device_discovery()) {
-    bta_dm_disc_legacy::bta_dm_disc_stop_device_discovery();
-    return;
-  }
   bta_dm_search_sm_execute(BTA_DM_API_SEARCH_CANCEL_EVT, nullptr);
 }
 
@@ -912,28 +888,10 @@ static void bta_dm_search_reset() {
   bta_dm_disc_init_search_cb(::bta_dm_search_cb);
 }
 
-void bta_dm_search_stop() {
-  if (!com::android::bluetooth::flags::separate_service_and_device_discovery()) {
-    log::info("no-op when flag is disabled");
-    return;
-  }
-  bta_dm_search_reset();
-}
-
-void bta_dm_disc_discover_next_device() {
-  if (!com::android::bluetooth::flags::separate_service_and_device_discovery()) {
-    bta_dm_disc_legacy::bta_dm_disc_discover_next_device();
-    return;
-  }
-  bta_dm_discover_next_device();
-}
+void bta_dm_search_stop() { bta_dm_search_reset(); }
 
 #define DUMPSYS_TAG "shim::legacy::bta::dm"
 void DumpsysBtaDmSearch(int fd) {
-  if (!com::android::bluetooth::flags::separate_service_and_device_discovery()) {
-    log::info("no-op when flag is disabled");
-    return;
-  }
   auto copy = search_state_history_.Pull();
   LOG_DUMPSYS(fd, " last %zu search state transitions", copy.size());
   for (const auto& it : copy) {
@@ -954,11 +912,6 @@ void bta_dm_disc_init_search_cb(tBTA_DM_SEARCH_CB& bta_dm_search_cb) {
 }
 void bta_dm_discover_next_device() { ::bta_dm_discover_next_device(); }
 
-tBTA_DM_SEARCH_CB bta_dm_disc_get_search_cb() {
-  tBTA_DM_SEARCH_CB search_cb = {};
-  ::bta_dm_disc_init_search_cb(search_cb);
-  return search_cb;
-}
 tBTA_DM_SEARCH_CB& bta_dm_disc_search_cb() { return ::bta_dm_search_cb; }
 bool bta_dm_read_remote_device_name(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
   return ::bta_dm_read_remote_device_name(bd_addr, transport);

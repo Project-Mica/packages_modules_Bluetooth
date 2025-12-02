@@ -19,10 +19,10 @@
 #include "main/shim/btm_api.h"
 
 #include <base/functional/callback.h>
+#include <bluetooth/types/address.h>
 
+#include "hci/acl_manager/acl_manager_le.h"
 #include "hci/controller.h"
-#include "hci/controller_interface.h"
-#include "hci/le_advertising_manager.h"
 #include "main/shim/acl.h"
 #include "main/shim/entry.h"
 #include "main/shim/helpers.h"
@@ -30,7 +30,6 @@
 #include "stack/btm/btm_ble_sec.h"
 #include "stack/btm/btm_dev.h"
 #include "stack/include/btm_status.h"
-#include "types/raw_address.h"
 
 tBTM_STATUS bluetooth::shim::BTM_ClearEventFilter() {
   GetController()->SetEventFilterClearAll();
@@ -70,21 +69,15 @@ tBTM_STATUS bluetooth::shim::BTM_AllowWakeByHid(
   // Allow classic HID wake.
   auto controller = GetController();
   for (auto device : classic_hid_devices) {
-    controller->SetEventFilterConnectionSetupAddress(bluetooth::ToGdAddress(device),
-                                                     hci::AutoAcceptFlag::AUTO_ACCEPT_OFF);
+    controller->SetEventFilterConnectionSetupAddress(device, hci::AutoAcceptFlag::AUTO_ACCEPT_OFF);
   }
 
   // Allow BLE HID
   for (auto hid_address : le_hid_devices) {
-    std::promise<bool> accept_promise;
-    auto accept_future = accept_promise.get_future();
-
-    tBLE_BD_ADDR bdadr = BTM_Sec_GetAddressWithType(hid_address.first);
-    Stack::GetInstance()->GetAcl()->AcceptLeConnectionFrom(ToAddressWithType(bdadr.bda, bdadr.type),
+    tBLE_BD_ADDR bdaddr = BTM_Sec_GetAddressWithType(hid_address.first);
+    bluetooth::shim::GetAclManagerLe()->CreateLeConnection(ToAddressWithTypeFromLegacy(bdaddr),
                                                            /*is_direct=*/false,
-                                                           std::move(accept_promise));
-
-    accept_future.wait();
+                                                           /*prefer_relax_mode=*/false);
   }
 
   return tBTM_STATUS::BTM_SUCCESS;
@@ -98,15 +91,10 @@ tBTM_STATUS bluetooth::shim::BTM_RestoreFilterAcceptList(
   // Next, Allow BLE connection from all devices that need to be restored.
   // This will also re-arm the LE connection.
   for (auto address_pair : le_devices) {
-    std::promise<bool> accept_promise;
-    auto accept_future = accept_promise.get_future();
-
-    tBLE_BD_ADDR bdadr = BTM_Sec_GetAddressWithType(address_pair.first);
-    Stack::GetInstance()->GetAcl()->AcceptLeConnectionFrom(ToAddressWithType(bdadr.bda, bdadr.type),
+    tBLE_BD_ADDR bdaddr = BTM_Sec_GetAddressWithType(address_pair.first);
+    bluetooth::shim::GetAclManagerLe()->CreateLeConnection(ToAddressWithTypeFromLegacy(bdaddr),
                                                            /*is_direct=*/false,
-                                                           std::move(accept_promise));
-
-    accept_future.wait();
+                                                           /*prefer_relax_mode=*/false);
   }
 
   return tBTM_STATUS::BTM_SUCCESS;

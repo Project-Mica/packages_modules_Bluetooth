@@ -28,8 +28,13 @@
 #include "btif/include/bta_av_co.h"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
+#include <stdio.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -37,21 +42,21 @@
 #include "audio_hal_interface/a2dp_encoding.h"
 #include "bta/include/bta_av_api.h"
 #include "bta/include/bta_av_ci.h"
+#include "bta/include/bta_av_co.h"
 #include "btif/include/bta_av_co_peer.h"
 #include "btif/include/btif_a2dp_source.h"
 #include "btif/include/btif_av.h"
+#include "btif/include/btif_av_co.h"
+#include "device/include/device_iot_conf_defs.h"
 #include "device/include/device_iot_config.h"
 #include "include/hardware/bt_av.h"
-#include "internal_include/bt_trace.h"
 #include "osi/include/allocator.h"
 #include "stack/include/a2dp_codec_api.h"
 #include "stack/include/a2dp_constants.h"
 #include "stack/include/a2dp_ext.h"
 #include "stack/include/avdt_api.h"
 #include "stack/include/bt_hdr.h"
-#include "stack/include/bt_types.h"
 #include "stack/include/bt_uuid16.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
@@ -89,21 +94,20 @@ void BtaAvCo::Init(const std::vector<btav_a2dp_codec_config_t>& codec_priorities
 
   // Reset the control block
   Reset();
-  peer_cache_->Init(codec_priorities, supported_codecs);
+  peer_cache_->Init(codec_priorities);
 
   // Gather the supported codecs from the first peer context;
   // all contexes should be identical.
   supported_codecs->clear();
   for (auto* codec_config : peer_cache_->peers_[0].GetCodecs()->orderedSourceCodecs()) {
     auto& codec_info = supported_codecs->emplace_back();
-    codec_info.codec_type = codec_config->codecIndex();
+    codec_info.codec_capabilities.codec_type = codec_config->codecIndex();
     codec_info.codec_id = codec_config->codecId();
-    codec_info.codec_name = codec_config->name();
+    codec_info.name = codec_config->name();
   }
 }
 
 void BtaAvCo::Reset() {
-  bta_av_legacy_state_.Reset();
   bta_av_source_state_.Reset();
   bta_av_sink_state_.Reset();
   content_protect_flag_ = 0;
@@ -131,14 +135,13 @@ bool BtaAvCo::IsSupportedCodec(btav_a2dp_codec_index_t codec_index) {
 A2dpCodecConfig* BtaAvCo::GetActivePeerCurrentCodec() {
   std::lock_guard<std::recursive_mutex> lock(peer_cache_->codec_lock_);
 
-  BtaAvCoState* reference_state = nullptr;
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    reference_state = &bta_av_source_state_;
-  } else {
-    reference_state = &bta_av_legacy_state_;
+  BtaAvCoPeer* active_peer = bta_av_source_state_.getActivePeer();
+  if (active_peer == nullptr) {
+    log::error("active_peer is null");
+    return nullptr;
   }
-  BtaAvCoPeer* active_peer = reference_state->getActivePeer();
-  if (active_peer == nullptr || active_peer->GetCodecs() == nullptr) {
+  if (active_peer->GetCodecs() == nullptr) {
+    log::error("active_peer codecs are null");
     return nullptr;
   }
   return active_peer->GetCodecs()->getCurrentCodecConfig();
@@ -148,10 +151,23 @@ A2dpCodecConfig* BtaAvCo::GetPeerCurrentCodec(const RawAddress& peer_address) {
   std::lock_guard<std::recursive_mutex> lock(peer_cache_->codec_lock_);
 
   BtaAvCoPeer* peer = peer_cache_->FindPeer(peer_address);
-  if (peer == nullptr || peer->GetCodecs() == nullptr) {
+  if (peer == nullptr) {
+    log::error("peer {} not found", peer_address);
+    return nullptr;
+  }
+  if (peer->GetCodecs() == nullptr) {
+    log::error("peer {} codecs are null", peer_address);
     return nullptr;
   }
   return peer->GetCodecs()->getCurrentCodecConfig();
+}
+
+bool BtaAvCo::ProcessAudioInit(btav_a2dp_codec_index_t codec_index, AvdtpSepConfig* p_cfg) {
+  if (::bluetooth::audio::a2dp::provider::supports_codec(codec_index)) {
+    return ::bluetooth::audio::a2dp::provider::codec_info(codec_index, nullptr, p_cfg->codec_info,
+                                                          nullptr);
+  }
+  return A2DP_InitCodecConfig(codec_index, p_cfg);
 }
 
 void BtaAvCo::ProcessDiscoveryResult(tBTA_AV_HNDL bta_av_handle, const RawAddress& peer_address,
@@ -248,6 +264,7 @@ tA2DP_STATUS BtaAvCo::ProcessSourceGetConfig(tBTA_AV_HNDL bta_av_handle,
       (p_peer->num_sup_sinks != BTA_AV_CO_NUM_ELEMENTS(p_peer->sinks))) {
     return A2DP_FAIL;
   }
+
   log::verbose("last Sink codec reached for peer {} (local {})", p_peer->addr,
                p_peer->acceptor ? "acceptor" : "initiator");
 
@@ -618,13 +635,7 @@ BT_HDR* BtaAvCo::GetNextSourceDataPacket(const uint8_t* p_codec_info, uint32_t* 
     return nullptr;
   }
 
-  BtaAvCoState* reference_state = nullptr;
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    reference_state = &bta_av_source_state_;
-  } else {
-    reference_state = &bta_av_legacy_state_;
-  }
-  BtaAvCoPeer* active_peer = reference_state->getActivePeer();
+  BtaAvCoPeer* active_peer = bta_av_source_state_.getActivePeer();
   // if offset is 0, the decremental operation may result in
   // underflow and OOB access
   if (ContentProtectEnabled() && (active_peer != nullptr) && active_peer->ContentProtectActive() &&
@@ -676,9 +687,6 @@ bool BtaAvCo::SetActivePeer(const RawAddress& peer_address, const uint8_t t_loca
   if (peer_address.IsEmpty()) {
     // Reset the active peer;
     reference_state->setActivePeer(nullptr);
-    if (!com::android::bluetooth::flags::bta_av_use_peer_codec()) {
-      reference_state->clearCodecConfig();
-    }
     return true;
   }
 
@@ -689,54 +697,36 @@ bool BtaAvCo::SetActivePeer(const RawAddress& peer_address, const uint8_t t_loca
   }
 
   reference_state->setActivePeer(p_peer);
-  if (com::android::bluetooth::flags::bta_av_use_peer_codec()) {
-    log::info("codec = {}", A2DP_CodecInfoString(p_peer->getCodecConfig()));
-  } else {
-    reference_state->setCodecConfig(p_peer->codec_config);
-    log::info("codec = {}", A2DP_CodecInfoString(reference_state->getCodecConfig()));
-  }
+  log::info("codec = {}", A2DP_CodecInfoString(p_peer->getCodecConfig()));
   // report the selected codec configuration of this new active peer.
   ReportSourceCodecState(p_peer);
   return true;
 }
 
 BtaAvCoState* BtaAvCo::getStateFromLocalProfile(const uint8_t t_local_sep) {
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    if (t_local_sep == AVDT_TSEP_SRC) {
-      return &bta_av_source_state_;
-    } else if (t_local_sep == AVDT_TSEP_SNK) {
-      return &bta_av_sink_state_;
-    } else {
-      log::warn("Invalid bta av state for local sep type {}", t_local_sep);
-      return nullptr;
-    }
+  if (t_local_sep == AVDT_TSEP_SRC) {
+    return &bta_av_source_state_;
+  } else if (t_local_sep == AVDT_TSEP_SNK) {
+    return &bta_av_sink_state_;
   } else {
-    return &bta_av_legacy_state_;
+    log::warn("Invalid bta av state for local sep type {}", t_local_sep);
+    return nullptr;
   }
 }
 
 void BtaAvCo::SaveCodec(const RawAddress& peer_address, const uint8_t* new_codec_config) {
-  if (com::android::bluetooth::flags::bta_av_use_peer_codec()) {
-    BtaAvCoPeer* p_peer = peer_cache_->FindPeer(peer_address);
-    if (p_peer != nullptr) {
-      p_peer->setCodecConfig(new_codec_config);
-    } else {
-      log::error("Unable to find the peer address {}", peer_address);
-    }
-    return;
-  }
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    bta_av_sink_state_.setCodecConfig(new_codec_config);
+  BtaAvCoPeer* p_peer = peer_cache_->FindPeer(peer_address);
+  if (p_peer != nullptr) {
+    p_peer->setCodecConfig(new_codec_config);
   } else {
-    bta_av_legacy_state_.setCodecConfig(new_codec_config);
+    log::error("Unable to find the peer address {}", peer_address);
   }
 }
 
 void BtaAvCo::GetPeerEncoderParameters(const RawAddress& peer_address,
                                        tA2DP_ENCODER_INIT_PEER_PARAMS* p_peer_params) {
   uint16_t min_mtu = 0xFFFF;
-  log::assert_that(p_peer_params != nullptr, "Peer address {}",
-                   ADDRESS_TO_LOGGABLE_STR(peer_address));
+  log::assert_that(p_peer_params != nullptr, "Peer address {}", peer_address);
 
   std::lock_guard<std::recursive_mutex> lock(peer_cache_->codec_lock_);
 
@@ -763,19 +753,13 @@ void BtaAvCo::GetPeerEncoderParameters(const RawAddress& peer_address,
 
 const tA2DP_ENCODER_INTERFACE* BtaAvCo::GetSourceEncoderInterface(const RawAddress& peer_address) {
   std::lock_guard<std::recursive_mutex> lock(peer_cache_->codec_lock_);
-  if (com::android::bluetooth::flags::bta_av_use_peer_codec()) {
-    BtaAvCoPeer* p_peer = peer_cache_->FindPeer(peer_address);
-    if (p_peer != nullptr) {
-      return A2DP_GetEncoderInterface(p_peer->getCodecConfig());
-    } else {
-      log::error("Unable to find the peer address {}", peer_address);
-    }
-    return nullptr;
+  BtaAvCoPeer* p_peer = peer_cache_->FindPeer(peer_address);
+  if (p_peer != nullptr) {
+    return A2DP_GetEncoderInterface(p_peer->getCodecConfig());
+  } else {
+    log::error("Unable to find the peer address {}", peer_address);
   }
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    return A2DP_GetEncoderInterface(bta_av_source_state_.getCodecConfig());
-  }
-  return A2DP_GetEncoderInterface(bta_av_legacy_state_.getCodecConfig());
+  return nullptr;
 }
 
 bool BtaAvCo::SetCodecUserConfig(const RawAddress& peer_address,
@@ -862,12 +846,7 @@ done:
   // and informing the Media Framework about the change.
 
   // Find the peer that is currently open
-  BtaAvCoPeer* active_peer;
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    active_peer = bta_av_source_state_.getActivePeer();
-  } else {
-    active_peer = bta_av_legacy_state_.getActivePeer();
-  }
+  BtaAvCoPeer* active_peer = bta_av_source_state_.getActivePeer();
   if (p_peer != nullptr && (!restart_output || !success || p_peer != active_peer)) {
     return ReportSourceCodecState(p_peer);
   }
@@ -883,12 +862,7 @@ bool BtaAvCo::SetCodecAudioConfig(const btav_a2dp_codec_config_t& codec_audio_co
   log::verbose("codec_audio_config: {}", codec_audio_config.ToString());
 
   // Find the peer that is currently open
-  BtaAvCoPeer* p_peer;
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    p_peer = bta_av_source_state_.getActivePeer();
-  } else {
-    p_peer = bta_av_legacy_state_.getActivePeer();
-  }
+  BtaAvCoPeer* p_peer = bta_av_source_state_.getActivePeer();
   if (p_peer == nullptr) {
     log::error("no active peer to configure");
     return false;
@@ -943,7 +917,6 @@ bool BtaAvCo::SetCodecAudioConfig(const btav_a2dp_codec_config_t& codec_audio_co
 int BtaAvCo::GetSourceEncoderEffectiveFrameSize(const RawAddress& peer_address) {
   std::lock_guard<std::recursive_mutex> lock(peer_cache_->codec_lock_);
 
-  if (com::android::bluetooth::flags::bta_av_use_peer_codec()) {
     BtaAvCoPeer* p_peer = peer_cache_->FindPeer(peer_address);
     if (p_peer != nullptr) {
       return A2DP_GetEecoderEffectiveFrameSize(p_peer->getCodecConfig());
@@ -951,11 +924,6 @@ int BtaAvCo::GetSourceEncoderEffectiveFrameSize(const RawAddress& peer_address) 
       log::error("Unable to find the peer address {}", peer_address);
     }
     return 0;
-  }
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    return A2DP_GetEecoderEffectiveFrameSize(bta_av_source_state_.getCodecConfig());
-  }
-  return A2DP_GetEecoderEffectiveFrameSize(bta_av_legacy_state_.getCodecConfig());
 }
 
 int BtaAvCo::GetSourceEncoderPreferredIntervalUs() {
@@ -1016,12 +984,6 @@ void BtaAvCo::DebugDump(int fd) {
   //
   // Active peer codec-specific stats
   //
-  if (bta_av_legacy_state_.getActivePeer() != nullptr) {
-    A2dpCodecs* a2dp_codecs = bta_av_legacy_state_.getActivePeer()->GetCodecs();
-    if (a2dp_codecs != nullptr) {
-      a2dp_codecs->debug_codec_dump(fd);
-    }
-  }
   if (bta_av_source_state_.getActivePeer() != nullptr) {
     A2dpCodecs* a2dp_codecs = bta_av_source_state_.getActivePeer()->GetCodecs();
     if (a2dp_codecs != nullptr) {
@@ -1036,17 +998,13 @@ void BtaAvCo::DebugDump(int fd) {
   }
 
   dprintf(fd, "\nA2DP Peers State:\n");
-  dprintf(fd, "  Active peer: %s\n",
-          (bta_av_legacy_state_.getActivePeer() != nullptr)
-                  ? ADDRESS_TO_LOGGABLE_CSTR(bta_av_legacy_state_.getActivePeer()->addr)
-                  : "null");
   dprintf(fd, "  Source: active peer: %s\n",
           (bta_av_source_state_.getActivePeer() != nullptr)
-                  ? ADDRESS_TO_LOGGABLE_CSTR(bta_av_source_state_.getActivePeer()->addr)
+                  ? bta_av_source_state_.getActivePeer()->addr.ToRedactedStringForLogging().c_str()
                   : "null");
   dprintf(fd, "  Sink: active peer: %s\n",
           (bta_av_sink_state_.getActivePeer() != nullptr)
-                  ? ADDRESS_TO_LOGGABLE_CSTR(bta_av_sink_state_.getActivePeer()->addr)
+                  ? bta_av_sink_state_.getActivePeer()->addr.ToRedactedStringForLogging().c_str()
                   : "null");
 
   for (size_t i = 0; i < BTA_AV_CO_NUM_ELEMENTS(peer_cache_->peers_); i++) {
@@ -1054,7 +1012,7 @@ void BtaAvCo::DebugDump(int fd) {
     if (peer.addr.IsEmpty()) {
       continue;
     }
-    dprintf(fd, "  Peer: %s\n", ADDRESS_TO_LOGGABLE_CSTR(peer.addr));
+    dprintf(fd, "  Peer: %s\n", peer.addr.ToRedactedStringForLogging().c_str());
     dprintf(fd, "    Number of sinks: %u\n", peer.num_sinks);
     dprintf(fd, "    Number of sources: %u\n", peer.num_sources);
     dprintf(fd, "    Number of SEPs: %u\n", peer.num_seps);
@@ -1083,12 +1041,18 @@ BtaAvCo::GetProviderCodecConfiguration(BtaAvCoPeer* p_peer) {
   }
 
   // Get the configuration of the preferred codec as codec hint.
-  btav_a2dp_codec_config_t codec_config =
-          p_peer->GetCodecs()->orderedSourceCodecs().front()->getCodecUserConfig();
+  auto a2dp_codec_config = p_peer->GetCodecs()->orderedSourceCodecs().front();
+
+  auto a2dp_codec_user_config = a2dp_codec_config->getCodecUserConfig();
+  if (!::bluetooth::audio::a2dp::provider::supports_codec(a2dp_codec_config->codecIndex())) {
+    log::debug("User preferred codec not supported by the provider: {}",
+               a2dp_codec_user_config.codec_type);
+    return std::nullopt;
+  }
 
   // Pass all gathered codec capabilities to the provider
-  return ::bluetooth::audio::a2dp::provider::get_a2dp_configuration(p_peer->addr, a2dp_remote_caps,
-                                                                    codec_config);
+  return ::bluetooth::audio::a2dp::provider::get_a2dp_configuration(
+          p_peer->addr, a2dp_remote_caps, a2dp_codec_user_config, a2dp_codec_config->codecId());
 }
 
 BtaAvCoSep* BtaAvCo::SelectProviderCodecConfiguration(
@@ -1107,9 +1071,8 @@ BtaAvCoSep* BtaAvCo::SelectProviderCodecConfiguration(
   log::assert_that(p_sink != nullptr, "Unable to find the selected codec config");
 
   // Identify the selected codec.
-  auto* codec_config =
-          reinterpret_cast<A2dpCodecConfigExt*>(p_peer->GetCodecs()->findSourceCodecConfig(
-                  provider_codec_config.codec_parameters.codec_type));
+  auto* codec_config = reinterpret_cast<A2dpCodecConfigExt*>(
+          p_peer->GetCodecs()->findSourceCodecConfig(provider_codec_config.codec_config));
   log::assert_that(codec_config != nullptr, "Unable to find the selected codec config");
 
   // Update the vendor codec parameters and codec configuration.
@@ -1138,7 +1101,7 @@ const BtaAvCoSep* BtaAvCo::SelectSourceCodec(BtaAvCoPeer* p_peer) {
   // Query the preferred codec configuration for software codecs.
   A2dpCodecConfig* software_codec_config = nullptr;
   for (const auto& iter : p_peer->GetCodecs()->orderedSourceCodecs()) {
-    if (::bluetooth::audio::a2dp::provider::supports_codec(iter->codecIndex())) {
+    if (iter->isHardwareProviderCodec()) {
       continue;
     }
 
@@ -1332,12 +1295,8 @@ void BtaAvCo::SaveNewCodecConfig(BtaAvCoPeer* p_peer, const uint8_t* new_codec_c
               t_local_sep);
     return;
   }
-  if (com::android::bluetooth::flags::bta_av_use_peer_codec()) {
-    p_peer->setCodecConfig(new_codec_config);
-  } else {
-    reference_state->setCodecConfig(new_codec_config);
-    memcpy(p_peer->codec_config, new_codec_config, AVDT_CODEC_SIZE);
-  }
+
+  p_peer->setCodecConfig(new_codec_config);
 
   if (ContentProtectEnabled()) {
     // Check if this Sink supports SCMS
@@ -1347,18 +1306,14 @@ void BtaAvCo::SaveNewCodecConfig(BtaAvCoPeer* p_peer, const uint8_t* new_codec_c
 }
 
 BtaAvCoState* BtaAvCo::getStateFromPeer(const BtaAvCoPeer* p_peer) {
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    if (p_peer->uuid_to_connect == UUID_SERVCLASS_AUDIO_SINK) {
-      return &bta_av_source_state_;
-    } else if (p_peer->uuid_to_connect == UUID_SERVCLASS_AUDIO_SOURCE) {
-      return &bta_av_sink_state_;
-    } else {
-      log::warn("Invalid bta av state for peer_address : {} with uuid as :{}", p_peer->addr,
-                p_peer->uuid_to_connect);
-      return nullptr;
-    }
+  if (p_peer->uuid_to_connect == UUID_SERVCLASS_AUDIO_SINK) {
+    return &bta_av_source_state_;
+  } else if (p_peer->uuid_to_connect == UUID_SERVCLASS_AUDIO_SOURCE) {
+    return &bta_av_sink_state_;
   } else {
-    return &bta_av_legacy_state_;
+    log::warn("Invalid bta av state for peer_address : {} with uuid as :{}", p_peer->addr,
+              p_peer->uuid_to_connect);
+    return nullptr;
   }
 }
 
@@ -1380,12 +1335,25 @@ tA2DP_STATUS BtaAvCo::SetCodecOtaConfig(BtaAvCoPeer* p_peer, const uint8_t* p_ot
   // Find the peer SEP codec to use
   const BtaAvCoSep* p_sink = peer_cache_->FindPeerSink(
           p_peer, A2DP_SourceCodecIndex(p_ota_codec_config), ContentProtectFlag());
-  if ((p_peer->num_sup_sinks > 0) && (p_sink == nullptr)) {
-    // There are no peer SEPs if we didn't do the discovery procedure yet.
-    // We have all the information we need from the peer, so we can
-    // proceed with the OTA codec configuration.
-    log::error("peer {} : cannot find peer SEP to configure", p_peer->addr);
-    return AVDTP_UNSUPPORTED_CONFIGURATION;
+
+  if (!com_android_bluetooth_flags_a2dp_set_configuration_during_discovery()) {
+    if ((p_peer->num_sup_sinks > 0) && (p_sink == nullptr)) {
+      // There are no peer SEPs if we didn't do the discovery procedure yet.
+      // We have all the information we need from the peer, so we can
+      // proceed with the OTA codec configuration.
+      log::error("peer {} : cannot find peer SEP to configure", p_peer->addr);
+      return AVDTP_UNSUPPORTED_CONFIGURATION;
+    }
+  } else {
+    bool is_discovery_completed =
+            p_peer->num_sinks > 0 && p_peer->num_sinks == p_peer->num_rx_sinks;
+    if (is_discovery_completed && p_sink == nullptr) {
+      // There are no peer SEPs if we didn't do the discovery procedure yet.
+      // We have all the information we need from the peer, so we can
+      // proceed with the OTA codec configuration.
+      log::error("peer {} : cannot find peer SEP to configure", p_peer->addr);
+      return AVDTP_UNSUPPORTED_CONFIGURATION;
+    }
   }
 
   tA2DP_ENCODER_INIT_PEER_PARAMS peer_params;
@@ -1432,7 +1400,7 @@ A2dpCodecConfig* bta_av_get_a2dp_peer_current_codec(const RawAddress& peer_addre
 }
 
 bool bta_av_co_audio_init(btav_a2dp_codec_index_t codec_index, AvdtpSepConfig* p_cfg) {
-  return A2DP_InitCodecConfig(codec_index, p_cfg);
+  return bta_av_co_cb.ProcessAudioInit(codec_index, p_cfg);
 }
 
 void bta_av_co_audio_disc_res(tBTA_AV_HNDL bta_av_handle, const RawAddress& peer_address,
@@ -1563,10 +1531,6 @@ void bta_av_co_audio_delay(tBTA_AV_HNDL bta_av_handle, const RawAddress& peer_ad
 void bta_av_co_audio_update_mtu(tBTA_AV_HNDL bta_av_handle, const RawAddress& peer_address,
                                 uint16_t mtu) {
   bta_av_co_cb.UpdateMtu(bta_av_handle, peer_address, mtu);
-}
-
-bool bta_av_co_set_active_peer(const RawAddress& peer_address) {
-  return bta_av_co_cb.SetActivePeer(peer_address, AVDT_TSEP_INVALID);
 }
 
 bool bta_av_co_set_active_sink_peer(const RawAddress& peer_address) {

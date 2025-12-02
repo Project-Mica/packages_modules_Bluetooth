@@ -25,35 +25,33 @@
 #define LOG_TAG "bluetooth"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
 #include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 #include <unordered_set>
 
 #include "bta/include/bta_jv_co.h"
+#include "bta/include/bta_rfcomm_metrics.h"
 #include "bta/include/bta_rfcomm_scn.h"
 #include "bta/jv/bta_jv_int.h"
 #include "bta/sys/bta_sys.h"
 #include "internal_include/bt_target.h"
-#include "internal_include/bt_trace.h"
-#include "os/logging/log_adapter.h"
 #include "osi/include/allocator.h"
 #include "osi/include/properties.h"
 #include "stack/btm/btm_sec.h"
-#include "stack/include/avct_api.h"  // AVCT_PSM
-#include "stack/include/avdt_api.h"  // AVDT_PSM
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_psm_types.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/gap_api.h"
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/l2cdefs.h"
 #include "stack/include/port_api.h"
 #include "stack/include/rfcdefs.h"
 #include "stack/include/sdp_api.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth::legacy::stack::sdp;
 using namespace bluetooth;
@@ -80,7 +78,7 @@ static uint8_t bta_jv_sdp_raw_data[BTA_JV_SDP_RAW_DATA_SIZE];
 static tSDP_DISCOVERY_DB bta_jv_sdp_db_data[BTA_JV_SDP_DB_SIZE / sizeof(tSDP_DISCOVERY_DB)];
 
 /* JV configuration structure */
-struct tBTA_JV_CFG {
+static struct tBTA_JV_CFG {
   uint16_t sdp_raw_size;       /* The size of p_sdp_raw_data */
   uint16_t sdp_db_size;        /* The size of p_sdp_db */
   uint8_t* p_sdp_raw_data;     /* The data buffer to keep raw data */
@@ -93,7 +91,7 @@ struct tBTA_JV_CFG {
         bta_jv_sdp_db_data                 /* The data buffer to keep SDP database */
 };
 
-tBTA_JV_CFG* p_bta_jv_cfg = &bta_jv_cfg;
+static tBTA_JV_CFG* p_bta_jv_cfg = &bta_jv_cfg;
 
 /*******************************************************************************
  *
@@ -104,7 +102,7 @@ tBTA_JV_CFG* p_bta_jv_cfg = &bta_jv_cfg;
  * Returns
  *
  ******************************************************************************/
-uint8_t bta_jv_alloc_sec_id(void) {
+static uint8_t bta_jv_alloc_sec_id(void) {
   uint8_t ret = 0;
   int i;
   for (i = 0; i < BTA_JV_NUM_SERVICE_ID; i++) {
@@ -174,33 +172,33 @@ static void bta_jv_free_sec_id(uint8_t* p_sec_id) {
  *             or BTA_JV_L2CAP_REASON_UNKNOWN if reason isn't defined yet.
  *
  ******************************************************************************/
-static tBTA_JV_L2CAP_REASON bta_jv_from_gap_l2cap_err(uint16_t l2cap_result) {
+static tBTA_JV_L2CAP_REASON bta_jv_from_gap_l2cap_err(const tL2CAP_CONN& l2cap_result) {
   switch (l2cap_result) {
-    case L2CAP_CONN_ACL_CONNECTION_FAILED:
+    case tL2CAP_CONN::L2CAP_CONN_ACL_CONNECTION_FAILED:
       return BTA_JV_L2CAP_REASON_ACL_FAILURE;
-    case L2CAP_CONN_CLIENT_SECURITY_CLEARANCE_FAILED:
+    case tL2CAP_CONN::L2CAP_CONN_CLIENT_SECURITY_CLEARANCE_FAILED:
       return BTA_JV_L2CAP_REASON_CL_SEC_FAILURE;
-    case L2CAP_CONN_INSUFFICIENT_AUTHENTICATION:
+    case tL2CAP_CONN::L2CAP_CONN_INSUFFICIENT_AUTHENTICATION:
       return BTA_JV_L2CAP_REASON_INSUFFICIENT_AUTHENTICATION;
-    case L2CAP_CONN_INSUFFICIENT_AUTHORIZATION:
+    case tL2CAP_CONN::L2CAP_CONN_INSUFFICIENT_AUTHORIZATION:
       return BTA_JV_L2CAP_REASON_INSUFFICIENT_AUTHORIZATION;
-    case L2CAP_CONN_INSUFFICIENT_ENCRYP_KEY_SIZE:
+    case tL2CAP_CONN::L2CAP_CONN_INSUFFICIENT_ENCRYP_KEY_SIZE:
       return BTA_JV_L2CAP_REASON_INSUFFICIENT_ENCRYP_KEY_SIZE;
-    case L2CAP_CONN_INSUFFICIENT_ENCRYP:
+    case tL2CAP_CONN::L2CAP_CONN_INSUFFICIENT_ENCRYP:
       return BTA_JV_L2CAP_REASON_INSUFFICIENT_ENCRYP;
-    case L2CAP_CONN_INVALID_SOURCE_CID:
+    case tL2CAP_CONN::L2CAP_CONN_INVALID_SOURCE_CID:
       return BTA_JV_L2CAP_REASON_INVALID_SOURCE_CID;
-    case L2CAP_CONN_SOURCE_CID_ALREADY_ALLOCATED:
+    case tL2CAP_CONN::L2CAP_CONN_SOURCE_CID_ALREADY_ALLOCATED:
       return BTA_JV_L2CAP_REASON_SOURCE_CID_ALREADY_ALLOCATED;
-    case L2CAP_CONN_UNACCEPTABLE_PARAMETERS:
+    case tL2CAP_CONN::L2CAP_CONN_UNACCEPTABLE_PARAMETERS:
       return BTA_JV_L2CAP_REASON_UNACCEPTABLE_PARAMETERS;
-    case L2CAP_CONN_INVALID_PARAMETERS:
+    case tL2CAP_CONN::L2CAP_CONN_INVALID_PARAMETERS:
       return BTA_JV_L2CAP_REASON_INVALID_PARAMETERS;
-    case L2CAP_CONN_NO_RESOURCES:
+    case tL2CAP_CONN::L2CAP_CONN_NO_RESOURCES:
       return BTA_JV_L2CAP_REASON_NO_RESOURCES;
-    case L2CAP_CONN_NO_PSM:
+    case tL2CAP_CONN::L2CAP_CONN_NO_PSM:
       return BTA_JV_L2CAP_REASON_NO_PSM;
-    case L2CAP_CONN_TIMEOUT:
+    case tL2CAP_CONN::L2CAP_CONN_TIMEOUT:
       return BTA_JV_L2CAP_REASON_TIMEOUT;
     default:
       return BTA_JV_L2CAP_REASON_UNKNOWN;
@@ -217,7 +215,7 @@ static tBTA_JV_L2CAP_REASON bta_jv_from_gap_l2cap_err(uint16_t l2cap_result) {
  * Returns
  *
  ******************************************************************************/
-tBTA_JV_RFC_CB* bta_jv_alloc_rfc_cb(uint16_t port_handle, tBTA_JV_PCB** pp_pcb) {
+static tBTA_JV_RFC_CB* bta_jv_alloc_rfc_cb(uint16_t port_handle, tBTA_JV_PCB** pp_pcb) {
   tBTA_JV_RFC_CB* p_cb = NULL;
   tBTA_JV_PCB* p_pcb;
   int i, j;
@@ -233,7 +231,7 @@ tBTA_JV_RFC_CB* bta_jv_alloc_rfc_cb(uint16_t port_handle, tBTA_JV_PCB** pp_pcb) 
         p_cb->rfc_hdl[j] = 0;
       }
       p_cb->rfc_hdl[0] = port_handle;
-      log::verbose("port_handle={}, handle=0x{:x}", port_handle, p_cb->handle);
+      log::verbose("port_handle={}, jv_handle=0x{:x}", port_handle, p_cb->handle);
 
       p_pcb = &bta_jv_cb.port_cb[port_handle - 1];
       p_pcb->handle = p_cb->handle;
@@ -259,7 +257,7 @@ tBTA_JV_RFC_CB* bta_jv_alloc_rfc_cb(uint16_t port_handle, tBTA_JV_PCB** pp_pcb) 
  * Returns
  *
  ******************************************************************************/
-tBTA_JV_PCB* bta_jv_rfc_port_to_pcb(uint16_t port_handle) {
+static tBTA_JV_PCB* bta_jv_rfc_port_to_pcb(uint16_t port_handle) {
   tBTA_JV_PCB* p_pcb = NULL;
 
   if ((port_handle > 0) && (port_handle <= MAX_RFC_PORTS) &&
@@ -280,7 +278,7 @@ tBTA_JV_PCB* bta_jv_rfc_port_to_pcb(uint16_t port_handle) {
  * Returns
  *
  ******************************************************************************/
-tBTA_JV_RFC_CB* bta_jv_rfc_port_to_cb(uint16_t port_handle) {
+static tBTA_JV_RFC_CB* bta_jv_rfc_port_to_cb(uint16_t port_handle) {
   tBTA_JV_RFC_CB* p_cb = NULL;
   uint32_t handle;
 
@@ -301,14 +299,13 @@ tBTA_JV_RFC_CB* bta_jv_rfc_port_to_cb(uint16_t port_handle) {
 static tBTA_JV_STATUS bta_jv_free_rfc_cb(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pcb) {
   tBTA_JV_STATUS status = tBTA_JV_STATUS::SUCCESS;
   bool remove_server = false;
-  int close_pending = 0;
 
   if (!p_cb || !p_pcb) {
     log::error("p_cb or p_pcb cannot be null");
     return tBTA_JV_STATUS::FAILURE;
   }
-  log::verbose("max_sess={}, curr_sess={}, p_pcb={}, user={}, state={}, jv handle=0x{:x}",
-               p_cb->max_sess, p_cb->curr_sess, fmt::ptr(p_pcb), p_pcb->rfcomm_slot_id,
+  log::verbose("max_sess={}, curr_sess={}, p_pcb={}, slot_id={}, state={}, jv_handle=0x{:x}",
+               p_cb->max_sess, p_cb->curr_sess, std::format_ptr(p_pcb), p_pcb->rfcomm_slot_id,
                p_pcb->state, p_pcb->handle);
 
   if (p_cb->curr_sess <= 0) {
@@ -318,32 +315,31 @@ static tBTA_JV_STATUS bta_jv_free_rfc_cb(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pc
   switch (p_pcb->state) {
     case BTA_JV_ST_CL_CLOSING:
     case BTA_JV_ST_SR_CLOSING:
-      log::warn("return on closing, port state={}, scn={}, p_pcb={}, user_data={}", p_pcb->state,
-                p_cb->scn, fmt::ptr(p_pcb), p_pcb->rfcomm_slot_id);
+      log::warn("return on closing, port state={}, scn={}, p_pcb={}, slot_id={}", p_pcb->state,
+                p_cb->scn, std::format_ptr(p_pcb), p_pcb->rfcomm_slot_id);
       status = tBTA_JV_STATUS::FAILURE;
       return status;
     case BTA_JV_ST_CL_OPEN:
     case BTA_JV_ST_CL_OPENING:
-      log::verbose("state={}, scn={}, user_data={}", p_pcb->state, p_cb->scn,
-                   p_pcb->rfcomm_slot_id);
+      log::verbose("state={}, scn={}, slot_id={}", p_pcb->state, p_cb->scn, p_pcb->rfcomm_slot_id);
       p_pcb->state = BTA_JV_ST_CL_CLOSING;
       break;
     case BTA_JV_ST_SR_LISTEN:
       p_pcb->state = BTA_JV_ST_SR_CLOSING;
       remove_server = true;
-      log::verbose("state: BTA_JV_ST_SR_LISTEN, scn={}, user_data={}", p_cb->scn,
+      log::verbose("state: BTA_JV_ST_SR_LISTEN, scn={}, slot_id={}", p_cb->scn,
                    p_pcb->rfcomm_slot_id);
       break;
     case BTA_JV_ST_SR_OPEN:
       p_pcb->state = BTA_JV_ST_SR_CLOSING;
-      log::verbose(": state: BTA_JV_ST_SR_OPEN, scn={} user_data={}", p_cb->scn,
+      log::verbose(": state: BTA_JV_ST_SR_OPEN, scn={} slot_id={}", p_cb->scn,
                    p_pcb->rfcomm_slot_id);
       break;
     default:
       log::warn(
-              "failed, ignore port state= {}, scn={}, p_pcb= {}, jv handle=0x{:x}, "
-              "port_handle={}, user_data={}",
-              p_pcb->state, p_cb->scn, fmt::ptr(p_pcb), p_pcb->handle, p_pcb->port_handle,
+              "failed, ignore port state= {}, scn={}, p_pcb= {}, jv_handle=0x{:x}, "
+              "port_handle={}, slot_id={}",
+              p_pcb->state, p_cb->scn, std::format_ptr(p_pcb), p_pcb->handle, p_pcb->port_handle,
               p_pcb->rfcomm_slot_id);
       status = tBTA_JV_STATUS::FAILURE;
       break;
@@ -358,32 +354,32 @@ static tBTA_JV_STATUS bta_jv_free_rfc_cb(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pc
     }
     if (port_status != PORT_SUCCESS) {
       status = tBTA_JV_STATUS::FAILURE;
-      log::warn(
-              "Remove jv handle=0x{:x}, state={}, port_status={}, port_handle={}, close_pending={}",
-              p_pcb->handle, p_pcb->state, port_status, p_pcb->port_handle, close_pending);
+      log::warn("Remove jv_handle=0x{:x}, state={}, port_status={}, port_handle={}", p_pcb->handle,
+                p_pcb->state, port_status, p_pcb->port_handle);
     }
   }
-  if (!close_pending) {
-    p_pcb->port_handle = 0;
-    p_pcb->state = BTA_JV_ST_NONE;
-    bta_jv_free_set_pm_profile_cb(p_pcb->handle);
 
-    // Initialize congestion flags
-    p_pcb->cong = false;
-    p_pcb->rfcomm_slot_id = 0;
-    int si = BTA_JV_RFC_HDL_TO_SIDX(p_pcb->handle);
-    if (0 <= si && si < BTA_JV_MAX_RFC_SR_SESSION) {
-      p_cb->rfc_hdl[si] = 0;
-    }
-    p_pcb->handle = 0;
-    p_cb->curr_sess--;
-    if (p_cb->curr_sess == 0) {
-      p_cb->scn = 0;
-      p_cb->p_cback = NULL;
-      p_cb->handle = 0;
-      p_cb->curr_sess = -1;
-    }
+  p_pcb->port_handle = 0;
+  p_pcb->state = BTA_JV_ST_NONE;
+  bta_jv_free_set_pm_profile_cb(p_pcb->handle);
+
+  // Initialize congestion flags
+  p_pcb->cong = false;
+  log::verbose("setting p_pcb->rfcomm_slot_id=0");
+  p_pcb->rfcomm_slot_id = 0;
+  int si = BTA_JV_RFC_HDL_TO_SIDX(p_pcb->handle);
+  if (0 <= si && si < BTA_JV_MAX_RFC_SR_SESSION) {
+    p_cb->rfc_hdl[si] = 0;
   }
+  p_pcb->handle = 0;
+  p_cb->curr_sess--;
+  if (p_cb->curr_sess == 0) {
+    p_cb->scn = 0;
+    p_cb->p_cback = NULL;
+    p_cb->handle = 0;
+    p_cb->curr_sess = -1;
+  }
+
   return status;
 }
 
@@ -396,7 +392,7 @@ static tBTA_JV_STATUS bta_jv_free_rfc_cb(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pc
  * Returns
  *
  ******************************************************************************/
-tBTA_JV_STATUS bta_jv_free_l2c_cb(tBTA_JV_L2C_CB* p_cb) {
+static tBTA_JV_STATUS bta_jv_free_l2c_cb(tBTA_JV_L2C_CB* p_cb) {
   tBTA_JV_STATUS status = tBTA_JV_STATUS::SUCCESS;
 
   if (BTA_JV_ST_NONE != p_cb->state) {
@@ -470,8 +466,8 @@ static tBTA_JV_STATUS bta_jv_free_set_pm_profile_cb(uint32_t jv_handle) {
         }
       }
 
-      log::verbose("jv_handle=0x{:x}, idx={}app_id={}, bd_counter={}, appid_counter={}", jv_handle,
-                   i, bta_jv_cb.pm_cb[i].app_id, bd_counter, appid_counter);
+      log::verbose("jv_handle=0x{:x}, idx={}, app_id={}, bd_counter={}, appid_counter={}",
+                   jv_handle, i, bta_jv_cb.pm_cb[i].app_id, bd_counter, appid_counter);
       if (bd_counter > 1) {
         bta_jv_pm_conn_idle(&bta_jv_cb.pm_cb[i]);
       }
@@ -559,8 +555,8 @@ static tBTA_JV_PM_CB* bta_jv_alloc_set_pm_profile_cb(uint32_t jv_handle, tBTA_JV
           }
         }
       }
-      log::verbose("handle=0x{:x}, app_id={}, idx={}, BTA_JV_PM_MAX_NUM={}, pp_cb={}", jv_handle,
-                   app_id, i, BTA_JV_PM_MAX_NUM, fmt::ptr(pp_cb));
+      log::verbose("jv_handle=0x{:x}, app_id={}, idx={}, BTA_JV_PM_MAX_NUM={}, pp_cb={}", jv_handle,
+                   app_id, i, BTA_JV_PM_MAX_NUM, std::format_ptr(pp_cb));
       break;
     }
   }
@@ -573,7 +569,7 @@ static tBTA_JV_PM_CB* bta_jv_alloc_set_pm_profile_cb(uint32_t jv_handle, tBTA_JV
     bta_jv_cb.pm_cb[i].state = BTA_JV_PM_IDLE_ST;
     return &bta_jv_cb.pm_cb[i];
   }
-  log::warn("handle=0x{:x}, app_id={}, return NULL", jv_handle, app_id);
+  log::warn("jv_handle=0x{:x}, app_id={}, return NULL", jv_handle, app_id);
   return NULL;
 }
 
@@ -586,7 +582,7 @@ static tBTA_JV_PM_CB* bta_jv_alloc_set_pm_profile_cb(uint32_t jv_handle, tBTA_JV
  * Returns      true, if allowed
  *
  ******************************************************************************/
-bool bta_jv_check_psm(uint16_t psm) {
+static bool bta_jv_check_psm(uint16_t psm) {
   bool ret = false;
 
   if (L2C_IS_VALID_PSM(psm)) {
@@ -619,8 +615,8 @@ bool bta_jv_check_psm(uint16_t psm) {
           }
           break;
 
-        case AVCT_PSM: /* 0x17 */
-        case AVDT_PSM: /* 0x19 */
+        case BT_PSM_AVCTP: /* 0x17 */
+        case BT_PSM_AVDTP: /* 0x19 */
           if (!bta_sys_is_register(BTA_ID_AV)) {
             ret = true;
           }
@@ -755,7 +751,7 @@ void bta_jv_get_channel_id(tBTA_JV_CONN_TYPE type /* One of BTA_JV_CONN_TYPE_ */
       }
       break;
     case tBTA_JV_CONN_TYPE::L2CAP_LE:
-      psm = L2CA_AllocateLePSM();
+      psm = stack::l2cap::get_interface().L2CA_AllocateLePSM();
       if (psm == 0) {
         log::error("Error: No free LE PSM available");
       }
@@ -782,7 +778,7 @@ void bta_jv_free_scn(tBTA_JV_CONN_TYPE type /* One of BTA_JV_CONN_TYPE_ */, uint
       break;
     case tBTA_JV_CONN_TYPE::L2CAP_LE:
       log::verbose("type=BTA_JV_CONN_TYPE::L2CAP_LE. psm={}", scn);
-      L2CA_FreeLePSM(scn);
+      stack::l2cap::get_interface().L2CA_FreeLePSM(scn);
       break;
     default:
       break;
@@ -804,7 +800,7 @@ static void bta_jv_start_discovery_cback(uint32_t rfcomm_slot_id, const RawAddre
     log::warn("Received unexpected service discovery callback bd_addr:{} result:{}", bd_addr,
               sdp_result_text(result), bta_jv_cb.sdp_cb.sdp_active);
   }
-  if (bta_jv_cb.sdp_cb.bd_addr != bta_jv_cb.sdp_cb.bd_addr) {
+  if (bta_jv_cb.sdp_cb.bd_addr != bd_addr) {
     log::warn(
             "Received incorrect service discovery callback expected_bd_addr:{} "
             "actual_bd_addr:{} result:{}",
@@ -827,7 +823,8 @@ static void bta_jv_start_discovery_cback(uint32_t rfcomm_slot_id, const RawAddre
       tSDP_DISC_REC* p_sdp_rec = NULL;
       p_sdp_rec = get_legacy_stack_sdp_api()->db.SDP_FindServiceUUIDInDb(
               p_bta_jv_cfg->p_sdp_db, bta_jv_cb.sdp_cb.uuid, p_sdp_rec);
-      log::verbose("bta_jv_cb.uuid={} p_sdp_rec={}", bta_jv_cb.sdp_cb.uuid, fmt::ptr(p_sdp_rec));
+      log::verbose("bta_jv_cb.uuid={} p_sdp_rec={}", bta_jv_cb.sdp_cb.uuid,
+                   std::format_ptr(p_sdp_rec));
       if (p_sdp_rec && get_legacy_stack_sdp_api()->record.SDP_FindProtocolListElemInRec(
                                p_sdp_rec, UUID_PROTOCOL_RFCOMM, &pe)) {
         bta_jv = {
@@ -860,7 +857,7 @@ void bta_jv_start_discovery(const RawAddress& bd_addr, uint16_t num_uuid,
   if (bta_jv_cb.sdp_cb.sdp_active) {
     log::warn(
             "Unable to start discovery as already in progress active_bd_addr{} "
-            "request_bd_addr:{} num:uuid:{} rfcomm_slot_id:{}",
+            "request_bd_addr:{} num:uuid:{} slot_id:{}",
             bta_jv_cb.sdp_cb.bd_addr, bd_addr, num_uuid, rfcomm_slot_id);
     if (bta_jv_cb.p_dm_cback) {
       tBTA_JV bta_jv = {
@@ -878,7 +875,7 @@ void bta_jv_start_discovery(const RawAddress& bd_addr, uint16_t num_uuid,
   /* init the database/set up the filter */
   if (!get_legacy_stack_sdp_api()->service.SDP_InitDiscoveryDb(
               p_bta_jv_cfg->p_sdp_db, p_bta_jv_cfg->sdp_db_size, num_uuid, uuid_list, 0, NULL)) {
-    log::warn("Unable to initialize service discovery db bd_addr:{} num:uuid:{} rfcomm_slot_id:{}",
+    log::warn("Unable to initialize service discovery db bd_addr:{} num:uuid:{} slot_id:{}",
               bd_addr, num_uuid, rfcomm_slot_id);
   }
 
@@ -897,8 +894,8 @@ void bta_jv_start_discovery(const RawAddress& bd_addr, uint16_t num_uuid,
               bd_addr, p_bta_jv_cfg->p_sdp_db,
               base::BindRepeating(&bta_jv_start_discovery_cback, rfcomm_slot_id))) {
     bta_jv_cb.sdp_cb = {};
-    log::warn("Unable to original service discovery bd_addr:{} num:uuid:{} rfcomm_slot_id:{}",
-              bd_addr, num_uuid, rfcomm_slot_id);
+    log::warn("Unable to original service discovery bd_addr:{} num:uuid:{} slot_id:{}", bd_addr,
+              num_uuid, rfcomm_slot_id);
     /* failed to start SDP. report the failure right away */
     if (bta_jv_cb.p_dm_cback) {
       tBTA_JV bta_jv = {
@@ -909,8 +906,30 @@ void bta_jv_start_discovery(const RawAddress& bd_addr, uint16_t num_uuid,
       log::warn("No callback set for discovery complete event");
     }
   } else {
-    log::info("Started service discovery bd_addr:{} num_uuid:{} rfcomm_slot_id:{}", bd_addr,
-              num_uuid, rfcomm_slot_id);
+    log::info("Started service discovery bd_addr:{} num_uuid:{} slot_id:{}", bd_addr, num_uuid,
+              rfcomm_slot_id);
+  }
+}
+
+void bta_jv_cancel_discovery(uint32_t rfcomm_slot_id) {
+  if (!bta_jv_cb.sdp_cb.sdp_active) {
+    log::error("Canceling discovery but discovery is not active");
+    return;
+  }
+  if (!get_legacy_stack_sdp_api()->service.SDP_CancelServiceSearch(p_bta_jv_cfg->p_sdp_db)) {
+    log::error("Failed to cancel discovery, clean up the control block anyway");
+    bta_jv_cb.sdp_cb = {};
+    /* Send complete event right away as we might not receive callback from stack */
+    if (bta_jv_cb.p_dm_cback) {
+      tBTA_JV bta_jv = {
+              .status = tBTA_JV_STATUS::FAILURE,
+      };
+      bta_jv_cb.p_dm_cback(BTA_JV_DISCOVERY_COMP_EVT, &bta_jv, rfcomm_slot_id);
+    } else {
+      log::warn("No callback set for discovery complete event");
+    }
+  } else {
+    log::info("Canceled discovery");
   }
 }
 
@@ -931,7 +950,7 @@ void bta_jv_delete_record(uint32_t handle) {
   if (handle) {
     /* this is a record created by btif layer*/
     if (!get_legacy_stack_sdp_api()->handle.SDP_DeleteRecord(handle)) {
-      log::warn("Unable to delete  SDP record handle:{}", handle);
+      log::warn("Unable to delete SDP record handle:{}", handle);
     }
   }
 }
@@ -959,16 +978,34 @@ static void bta_jv_l2cap_client_cback(uint16_t gap_handle, uint16_t event, tGAP_
 
   switch (event) {
     case GAP_EVT_CONN_OPENED:
-      evt_data.l2c_open.rem_bda = *GAP_ConnGetRemoteAddr(gap_handle);
-      evt_data.l2c_open.tx_mtu = GAP_ConnGetRemMtuSize(gap_handle);
-      if (data != nullptr) {
-        evt_data.l2c_open.local_cid = data->l2cap_cids.local_cid;
-        evt_data.l2c_open.remote_cid = data->l2cap_cids.remote_cid;
+      if (!GAP_IsTransportLe(gap_handle)) {
+        evt_data.l2c_open.rem_bda = *GAP_ConnGetRemoteAddr(gap_handle);
+        evt_data.l2c_open.tx_mtu = GAP_ConnGetRemMtuSize(gap_handle);
+        if (data != nullptr) {
+          evt_data.l2c_open.local_cid = data->l2cap_cids.local_cid;
+          evt_data.l2c_open.remote_cid = data->l2cap_cids.remote_cid;
+        }
+      } else {
+        uint16_t remote_mtu, local_mps, remote_mps, local_credit, remote_credit;
+        uint16_t local_cid, remote_cid, acl_handle;
+        evt_data.l2c_open.rem_bda = *GAP_ConnGetRemoteAddr(gap_handle);
+        if (GAP_GetLeChannelInfo(gap_handle, &remote_mtu, &local_mps, &remote_mps, &local_credit,
+                                 &remote_credit, &local_cid, &remote_cid,
+                                 &acl_handle) != PORT_SUCCESS) {
+          log::warn("Unable to get GAP channel info gap_handle:{}", gap_handle);
+        }
+        evt_data.l2c_open.tx_mtu = remote_mtu;
+        evt_data.l2c_open.local_coc_mps = local_mps;
+        evt_data.l2c_open.remote_coc_mps = remote_mps;
+        evt_data.l2c_open.local_coc_credit = local_credit;
+        evt_data.l2c_open.remote_coc_credit = remote_credit;
+        evt_data.l2c_open.local_cid = local_cid;
+        evt_data.l2c_open.remote_cid = remote_cid;
+        evt_data.l2c_open.acl_handle = acl_handle;
       }
       p_cb->state = BTA_JV_ST_CL_OPEN;
       p_cb->p_cback(BTA_JV_L2CAP_OPEN_EVT, &evt_data, p_cb->l2cap_socket_id);
       break;
-
     case GAP_EVT_CONN_CLOSED:
       p_cb->state = BTA_JV_ST_NONE;
       bta_jv_free_sec_id(&p_cb->sec_id);
@@ -982,9 +1019,13 @@ static void bta_jv_l2cap_client_cback(uint16_t gap_handle, uint16_t event, tGAP_
     case GAP_EVT_CONN_DATA_AVAIL:
       evt_data.data_ind.handle = gap_handle;
       /* Reset idle timer to avoid requesting sniff mode while receiving data */
-      bta_jv_pm_conn_busy(p_cb->p_pm_cb);
+      if (!GAP_IsTransportLe(gap_handle)) {
+        bta_jv_pm_conn_busy(p_cb->p_pm_cb);
+      }
       p_cb->p_cback(BTA_JV_L2CAP_DATA_IND_EVT, &evt_data, p_cb->l2cap_socket_id);
-      bta_jv_pm_conn_idle(p_cb->p_pm_cb);
+      if (!GAP_IsTransportLe(gap_handle)) {
+        bta_jv_pm_conn_idle(p_cb->p_pm_cb);
+      }
       break;
 
     case GAP_EVT_TX_EMPTY:
@@ -1119,11 +1160,30 @@ static void bta_jv_l2cap_server_cback(uint16_t gap_handle, uint16_t event, tGAP_
 
   switch (event) {
     case GAP_EVT_CONN_OPENED:
-      evt_data.l2c_open.rem_bda = *GAP_ConnGetRemoteAddr(gap_handle);
-      evt_data.l2c_open.tx_mtu = GAP_ConnGetRemMtuSize(gap_handle);
-      if (data != nullptr) {
-        evt_data.l2c_open.local_cid = data->l2cap_cids.local_cid;
-        evt_data.l2c_open.remote_cid = data->l2cap_cids.remote_cid;
+      if (!GAP_IsTransportLe(gap_handle)) {
+        evt_data.l2c_open.rem_bda = *GAP_ConnGetRemoteAddr(gap_handle);
+        evt_data.l2c_open.tx_mtu = GAP_ConnGetRemMtuSize(gap_handle);
+        if (data != nullptr) {
+          evt_data.l2c_open.local_cid = data->l2cap_cids.local_cid;
+          evt_data.l2c_open.remote_cid = data->l2cap_cids.remote_cid;
+        }
+      } else {
+        uint16_t remote_mtu, local_mps, remote_mps, local_credit, remote_credit;
+        uint16_t local_cid, remote_cid, acl_handle;
+        evt_data.l2c_open.rem_bda = *GAP_ConnGetRemoteAddr(gap_handle);
+        if (GAP_GetLeChannelInfo(gap_handle, &remote_mtu, &local_mps, &remote_mps, &local_credit,
+                                 &remote_credit, &local_cid, &remote_cid,
+                                 &acl_handle) != PORT_SUCCESS) {
+          log::warn("Unable to get GAP channel info handle:{}", gap_handle);
+        }
+        evt_data.l2c_open.tx_mtu = remote_mtu;
+        evt_data.l2c_open.local_coc_mps = local_mps;
+        evt_data.l2c_open.remote_coc_mps = remote_mps;
+        evt_data.l2c_open.local_coc_credit = local_credit;
+        evt_data.l2c_open.remote_coc_credit = remote_credit;
+        evt_data.l2c_open.local_cid = local_cid;
+        evt_data.l2c_open.remote_cid = remote_cid;
+        evt_data.l2c_open.acl_handle = acl_handle;
       }
       p_cb->state = BTA_JV_ST_SR_OPEN;
       p_cb->p_cback(BTA_JV_L2CAP_OPEN_EVT, &evt_data, p_cb->l2cap_socket_id);
@@ -1141,9 +1201,13 @@ static void bta_jv_l2cap_server_cback(uint16_t gap_handle, uint16_t event, tGAP_
     case GAP_EVT_CONN_DATA_AVAIL:
       evt_data.data_ind.handle = gap_handle;
       /* Reset idle timer to avoid requesting sniff mode while receiving data */
-      bta_jv_pm_conn_busy(p_cb->p_pm_cb);
+      if (!GAP_IsTransportLe(gap_handle)) {
+        bta_jv_pm_conn_busy(p_cb->p_pm_cb);
+      }
       p_cb->p_cback(BTA_JV_L2CAP_DATA_IND_EVT, &evt_data, p_cb->l2cap_socket_id);
-      bta_jv_pm_conn_idle(p_cb->p_pm_cb);
+      if (!GAP_IsTransportLe(gap_handle)) {
+        bta_jv_pm_conn_idle(p_cb->p_pm_cb);
+      }
       break;
 
     case GAP_EVT_TX_EMPTY:
@@ -1316,7 +1380,8 @@ void bta_jv_l2cap_write(uint32_t handle, uint32_t req_id, BT_HDR* msg, uint32_t 
 static int bta_jv_port_data_co_cback(uint16_t port_handle, uint8_t* buf, uint16_t len, int type) {
   tBTA_JV_RFC_CB* p_cb = bta_jv_rfc_port_to_cb(port_handle);
   tBTA_JV_PCB* p_pcb = bta_jv_rfc_port_to_pcb(port_handle);
-  log::verbose("p_cb={}, p_pcb={}, len={}, type={}", fmt::ptr(p_cb), fmt::ptr(p_pcb), len, type);
+  log::verbose("p_cb={}, p_pcb={}, len={}, type={}", std::format_ptr(p_cb), std::format_ptr(p_pcb),
+               len, type);
   if (p_pcb != NULL) {
     switch (type) {
       case DATA_CO_CALLBACK_TYPE_INCOMING:
@@ -1362,10 +1427,10 @@ static void bta_jv_port_mgmt_cl_cback(const tPORT_RESULT code, uint16_t port_han
     return;
   }
 
-  log::verbose("code={}, port_handle={}, handle={}", code, port_handle, p_cb->handle);
+  log::verbose("code={}, port_handle={}, rfc_handle={}", code, port_handle, p_cb->handle);
 
   if (PORT_CheckConnection(port_handle, &rem_bda, &lcid) != PORT_SUCCESS) {
-    log::warn("Unable to check RFCOMM connection peer:{} handle:{}", rem_bda, port_handle);
+    log::warn("Unable to check RFCOMM connection peer:{} port_handle:{}", rem_bda, port_handle);
   }
 
   if (code == PORT_SUCCESS) {
@@ -1377,6 +1442,14 @@ static void bta_jv_port_mgmt_cl_cback(const tPORT_RESULT code, uint16_t port_han
                             .rem_bda = rem_bda,
                     },
     };
+    if (PORT_GetChannelInfo(port_handle, &evt_data.rfc_open.rx_mtu, &evt_data.rfc_open.tx_mtu,
+                            &evt_data.rfc_open.local_credit, &evt_data.rfc_open.remote_credit,
+                            &evt_data.rfc_open.local_cid, &evt_data.rfc_open.remote_cid,
+                            &evt_data.rfc_open.dlci, &evt_data.rfc_open.max_frame_size,
+                            &evt_data.rfc_open.acl_handle,
+                            &evt_data.rfc_open.mux_initiator) != PORT_SUCCESS) {
+      log::warn("Unable to get RFCOMM channel info peer:{} port_handle:{}", rem_bda, port_handle);
+    }
     p_pcb->state = BTA_JV_ST_CL_OPEN;
     p_cb->p_cback(BTA_JV_RFCOMM_OPEN_EVT, &evt_data, p_pcb->rfcomm_slot_id);
   } else {
@@ -1416,7 +1489,7 @@ static void bta_jv_port_event_cl_cback(uint32_t code, uint16_t port_handle) {
     return;
   }
 
-  log::verbose("code=0x{:x}, port_handle={}, handle={}", code, port_handle, p_cb->handle);
+  log::verbose("code=0x{:x}, port_handle={}, rfc_handle={}", code, port_handle, p_cb->handle);
   if (code & PORT_EV_RXCHAR) {
     evt_data.data_ind.handle = p_cb->handle;
     p_cb->p_cback(BTA_JV_RFCOMM_DATA_IND_EVT, &evt_data, p_pcb->rfcomm_slot_id);
@@ -1437,10 +1510,12 @@ static void bta_jv_port_event_cl_cback(uint32_t code, uint16_t port_handle) {
 
 /* Client initiates an RFCOMM connection */
 void bta_jv_rfcomm_connect(tBTA_SEC sec_mask, uint8_t remote_scn, const RawAddress& peer_bd_addr,
-                           tBTA_JV_RFCOMM_CBACK* p_cback, uint32_t rfcomm_slot_id) {
+                           tBTA_JV_RFCOMM_CBACK* p_cback, uint32_t rfcomm_slot_id,
+                           RfcommCfgInfo cfg, uint32_t app_uid, uint64_t sdp_duration_ms) {
   uint16_t handle = 0;
   uint32_t event_mask = BTA_JV_RFC_EV_MASK;
-  tPORT_STATE port_state;
+  int port_status;
+  PortSettings port_settings;
 
   tBTA_JV bta_jv = {
           .rfc_cl_init =
@@ -1452,7 +1527,7 @@ void bta_jv_rfcomm_connect(tBTA_SEC sec_mask, uint8_t remote_scn, const RawAddre
                   },
   };
 
-  if (com::android::bluetooth::flags::rfcomm_always_use_mitm()) {
+  if (!com_android_bluetooth_flags_upgrade_temp_bonding_on_auth_req()) {
     // Update security service record for RFCOMM client so that
     // secure RFCOMM connection will be authenticated with MTIM protection
     // while creating the L2CAP connection.
@@ -1461,10 +1536,14 @@ void bta_jv_rfcomm_connect(tBTA_SEC sec_mask, uint8_t remote_scn, const RawAddre
             0);
   }
 
-  if (RFCOMM_CreateConnectionWithSecurity(UUID_SERVCLASS_SERIAL_PORT, remote_scn, false,
-                                          BTA_JV_DEF_RFC_MTU, peer_bd_addr, &handle,
-                                          bta_jv_port_mgmt_cl_cback, sec_mask) != PORT_SUCCESS) {
+  port_status = RFCOMM_CreateConnectionWithSecurity(UUID_SERVCLASS_SERIAL_PORT, remote_scn, false,
+                                                    BTA_JV_DEF_RFC_MTU, peer_bd_addr, &handle,
+                                                    bta_jv_port_mgmt_cl_cback, sec_mask, cfg);
+  if (port_status != PORT_SUCCESS) {
     log::error("RFCOMM_CreateConnection failed");
+    bta_collect_rfc_metrics_after_port_fail(
+            static_cast<tPORT_RESULT>(port_status), sdp_duration_ms > 0, tBTA_JV_STATUS::SUCCESS,
+            peer_bd_addr, static_cast<int>(app_uid), sec_mask, false, sdp_duration_ms);
     bta_jv.rfc_cl_init.status = tBTA_JV_STATUS::FAILURE;
   } else {
     tBTA_JV_PCB* p_pcb;
@@ -1473,24 +1552,31 @@ void bta_jv_rfcomm_connect(tBTA_SEC sec_mask, uint8_t remote_scn, const RawAddre
       p_cb->p_cback = p_cback;
       p_cb->scn = 0;
       p_pcb->state = BTA_JV_ST_CL_OPENING;
+      log::verbose("Set p_pcb->rfcomm_slot_id={}", rfcomm_slot_id);
       p_pcb->rfcomm_slot_id = rfcomm_slot_id;
       bta_jv.rfc_cl_init.use_co = true;
 
+      if (PORT_SetSdpDuration(handle, sdp_duration_ms) != PORT_SUCCESS) {
+        log::warn("Unable to set sdp_duration for port_handle:{}", handle);
+      }
+      if (PORT_SetAppUid(handle, app_uid) != PORT_SUCCESS) {
+        log::warn("Unable to set app_uid for port_handle:{}", handle);
+      }
       if (PORT_SetEventMaskAndCallback(handle, event_mask, bta_jv_port_event_cl_cback) !=
           PORT_SUCCESS) {
-        log::warn("Unable to set RFCOMM client event mask and callback handle:{}", handle);
+        log::warn("Unable to set RFCOMM client event mask and callback port_handle:{}", handle);
       }
       if (PORT_SetDataCOCallback(handle, bta_jv_port_data_co_cback) != PORT_SUCCESS) {
-        log::warn("Unable to set RFCOMM client data callback handle:{}", handle);
+        log::warn("Unable to set RFCOMM client data callback port_handle:{}", handle);
       }
-      if (PORT_GetState(handle, &port_state) != PORT_SUCCESS) {
-        log::warn("Unable to get RFCOMM client state handle:{}", handle);
+      if (PORT_GetSettings(handle, &port_settings) != PORT_SUCCESS) {
+        log::warn("Unable to get RFCOMM client state port_handle:{}", handle);
       }
 
-      port_state.fc_type = (PORT_FC_CTS_ON_INPUT | PORT_FC_CTS_ON_OUTPUT);
+      port_settings.fc_type = (PORT_FC_CTS_ON_INPUT | PORT_FC_CTS_ON_OUTPUT);
 
-      if (PORT_SetState(handle, &port_state) != PORT_SUCCESS) {
-        log::warn("Unable to set RFCOMM client state handle:{}", handle);
+      if (PORT_SetSettings(handle, &port_settings) != PORT_SUCCESS) {
+        log::warn("Unable to set RFCOMM client state port_handle:{}", handle);
       }
 
       bta_jv.rfc_cl_init.handle = p_cb->handle;
@@ -1504,7 +1590,7 @@ void bta_jv_rfcomm_connect(tBTA_SEC sec_mask, uint8_t remote_scn, const RawAddre
   if (bta_jv.rfc_cl_init.status == tBTA_JV_STATUS::FAILURE) {
     if (handle) {
       if (RFCOMM_RemoveConnection(handle) != PORT_SUCCESS) {
-        log::warn("Unable to remove RFCOMM connection handle:{}", handle);
+        log::warn("Unable to remove RFCOMM connection port_handle:{}", handle);
       }
     }
   }
@@ -1521,7 +1607,7 @@ static int find_rfc_pcb(uint32_t rfcomm_slot_id, tBTA_JV_RFC_CB** cb, tBTA_JV_PC
       *pcb = &bta_jv_cb.port_cb[i];
       *cb = &bta_jv_cb.rfc_cb[rfc_handle - 1];
       log::verbose(
-              "FOUND rfc_cb_handle=0x{:x}, port.jv_handle=0x{:x}, state={}, rfc_cb->handle=0x{:x}",
+              "FOUND rfc_handle=0x{:x}, port.jv_handle=0x{:x}, state={}, rfc_cb->handle=0x{:x}",
               rfc_handle, (*pcb)->handle, (*pcb)->state, (*cb)->handle);
       return 1;
     }
@@ -1533,11 +1619,11 @@ static int find_rfc_pcb(uint32_t rfcomm_slot_id, tBTA_JV_RFC_CB** cb, tBTA_JV_PC
 /* Close an RFCOMM connection */
 void bta_jv_rfcomm_close(uint32_t handle, uint32_t rfcomm_slot_id) {
   if (!handle) {
-    log::error("rfc handle is null");
+    log::error("rfc_handle is null");
     return;
   }
 
-  log::verbose("rfc handle={}", handle);
+  log::verbose("rfc_handle={}", handle);
 
   tBTA_JV_RFC_CB* p_cb = NULL;
   tBTA_JV_PCB* p_pcb = NULL;
@@ -1566,13 +1652,13 @@ static void bta_jv_port_mgmt_sr_cback(const tPORT_RESULT code, uint16_t port_han
   uint16_t lcid;
   log::verbose("code={}, port_handle={}", code, port_handle);
   if (NULL == p_cb || NULL == p_cb->p_cback) {
-    log::error("p_cb={}, p_cb->p_cback={}", fmt::ptr(p_cb),
-               fmt::ptr(p_cb ? p_cb->p_cback : nullptr));
+    log::error("p_cb={}, p_cb->p_cback={}", std::format_ptr(p_cb),
+               std::format_ptr(p_cb ? p_cb->p_cback : nullptr));
     return;
   }
   uint32_t rfcomm_slot_id = p_pcb->rfcomm_slot_id;
-  log::verbose("code={}, port_handle=0x{:x}, handle=0x{:x}, p_pcb{}, user={}", code, port_handle,
-               p_cb->handle, fmt::ptr(p_pcb), p_pcb->rfcomm_slot_id);
+  log::verbose("code={}, port_handle=0x{:x}, jv_handle=0x{:x}, p_pcb{}, slot_id={}", code,
+               port_handle, p_cb->handle, std::format_ptr(p_pcb), p_pcb->rfcomm_slot_id);
 
   int status = PORT_CheckConnection(port_handle, &rem_bda, &lcid);
   int failed = true;
@@ -1584,13 +1670,22 @@ static void bta_jv_port_mgmt_sr_cback(const tPORT_RESULT code, uint16_t port_han
     evt_data.rfc_srv_open.handle = p_pcb->handle;
     evt_data.rfc_srv_open.status = tBTA_JV_STATUS::SUCCESS;
     evt_data.rfc_srv_open.rem_bda = rem_bda;
+    if (PORT_GetChannelInfo(port_handle, &evt_data.rfc_srv_open.rx_mtu,
+                            &evt_data.rfc_srv_open.tx_mtu, &evt_data.rfc_srv_open.local_credit,
+                            &evt_data.rfc_srv_open.remote_credit, &evt_data.rfc_srv_open.local_cid,
+                            &evt_data.rfc_srv_open.remote_cid, &evt_data.rfc_srv_open.dlci,
+                            &evt_data.rfc_srv_open.max_frame_size,
+                            &evt_data.rfc_srv_open.acl_handle,
+                            &evt_data.rfc_srv_open.mux_initiator) != PORT_SUCCESS) {
+      log::warn("Unable to get RFCOMM channel info peer:{} port_handle:{}", rem_bda, port_handle);
+    }
     tBTA_JV_PCB* p_pcb_new_listen = bta_jv_add_rfc_port(p_cb, p_pcb);
     if (p_pcb_new_listen) {
       evt_data.rfc_srv_open.new_listen_handle = p_pcb_new_listen->handle;
       p_pcb_new_listen->rfcomm_slot_id =
               p_cb->p_cback(BTA_JV_RFCOMM_SRV_OPEN_EVT, &evt_data, rfcomm_slot_id);
       if (p_pcb_new_listen->rfcomm_slot_id == 0) {
-        log::error("rfcomm_slot_id == {}", p_pcb_new_listen->rfcomm_slot_id);
+        log::error("p_pcb_new_listen->rfcomm_slot_id={}", p_pcb_new_listen->rfcomm_slot_id);
       } else {
         log::verbose("curr_sess={}, max_sess={}", p_cb->curr_sess, p_cb->max_sess);
         failed = false;
@@ -1637,12 +1732,12 @@ static void bta_jv_port_event_sr_cback(uint32_t code, uint16_t port_handle) {
   tBTA_JV evt_data;
 
   if (NULL == p_cb || NULL == p_cb->p_cback) {
-    log::error("p_cb={}, p_cb->p_cback={}", fmt::ptr(p_cb),
-               fmt::ptr(p_cb ? p_cb->p_cback : nullptr));
+    log::error("p_cb={}, p_cb->p_cback={}", std::format_ptr(p_cb),
+               std::format_ptr(p_cb ? p_cb->p_cback : nullptr));
     return;
   }
 
-  log::verbose("code=0x{:x}, port_handle={}, handle={}", code, port_handle, p_cb->handle);
+  log::verbose("code=0x{:x}, port_handle={}, rfc_handle={}", code, port_handle, p_cb->handle);
 
   uint32_t user_data = p_pcb->rfcomm_slot_id;
   if (code & PORT_EV_RXCHAR) {
@@ -1675,7 +1770,8 @@ static void bta_jv_port_event_sr_cback(uint32_t code, uint16_t port_handle) {
 static tBTA_JV_PCB* bta_jv_add_rfc_port(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pcb_open) {
   uint8_t used = 0, i, listen = 0;
   uint32_t si = 0;
-  tPORT_STATE port_state;
+  int port_status;
+  PortSettings port_settings;
   uint32_t event_mask = BTA_JV_RFC_EV_MASK;
   tBTA_JV_PCB* p_pcb = NULL;
   tBTA_SEC sec_mask;
@@ -1692,7 +1788,8 @@ static tBTA_JV_PCB* bta_jv_add_rfc_port(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pcb
 
           } else {
             log::error(
-                    "open pcb not matching listen one, count={}, listen pcb handle={}, open pcb={}",
+                    "open pcb not matching listen one, count={}, listen port_handle={}, open "
+                    "pcb={}",
                     listen, p_pcb->port_handle, p_pcb_open->handle);
             return NULL;
           }
@@ -1711,39 +1808,46 @@ static tBTA_JV_PCB* bta_jv_add_rfc_port(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pcb
         log::error("RFCOMM_CreateConnection failed: invalid port_handle");
       }
 
-      if (RFCOMM_CreateConnectionWithSecurity(
-                  p_cb->sec_id, p_cb->scn, true, BTA_JV_DEF_RFC_MTU, RawAddress::kAny,
-                  &(p_cb->rfc_hdl[si]), bta_jv_port_mgmt_sr_cback, sec_mask) == PORT_SUCCESS) {
+      port_status = RFCOMM_CreateConnectionWithSecurity(
+              p_cb->sec_id, p_cb->scn, true, BTA_JV_DEF_RFC_MTU, RawAddress::kAny,
+              &(p_cb->rfc_hdl[si]), bta_jv_port_mgmt_sr_cback, sec_mask, RfcommCfgInfo{});
+      if (port_status == PORT_SUCCESS) {
         p_cb->curr_sess++;
         p_pcb = &bta_jv_cb.port_cb[p_cb->rfc_hdl[si] - 1];
         p_pcb->state = BTA_JV_ST_SR_LISTEN;
         p_pcb->port_handle = p_cb->rfc_hdl[si];
+        log::verbose("setting p_pcb->rfcomm_slot_id={}", p_pcb_open->rfcomm_slot_id);
         p_pcb->rfcomm_slot_id = p_pcb_open->rfcomm_slot_id;
 
         if (PORT_ClearKeepHandleFlag(p_pcb->port_handle) != PORT_SUCCESS) {
-          log::warn("Unable to clear RFCOMM server keep handle flag handle:{}", p_pcb->port_handle);
+          log::warn("Unable to clear RFCOMM server keep handle flag port_handle:{}",
+                    p_pcb->port_handle);
         }
         if (PORT_SetEventMaskAndCallback(p_pcb->port_handle, event_mask,
                                          bta_jv_port_event_sr_cback) != PORT_SUCCESS) {
-          log::warn("Unable to set RFCOMM server event mask and callback handle:{}",
+          log::warn("Unable to set RFCOMM server event mask and callback port_handle:{}",
                     p_pcb->port_handle);
         }
         if (PORT_SetDataCOCallback(p_pcb->port_handle, bta_jv_port_data_co_cback) != PORT_SUCCESS) {
-          log::warn("Unable to set RFCOMM server data callback handle:{}", p_pcb->port_handle);
+          log::warn("Unable to set RFCOMM server data callback port_handle:{}", p_pcb->port_handle);
         }
-        if (PORT_GetState(p_pcb->port_handle, &port_state) != PORT_SUCCESS) {
-          log::warn("Unable to get RFCOMM server state handle:{}", p_pcb->port_handle);
+        if (PORT_GetSettings(p_pcb->port_handle, &port_settings) != PORT_SUCCESS) {
+          log::warn("Unable to get RFCOMM server state port_handle:{}", p_pcb->port_handle);
         }
 
-        port_state.fc_type = (PORT_FC_CTS_ON_INPUT | PORT_FC_CTS_ON_OUTPUT);
+        port_settings.fc_type = (PORT_FC_CTS_ON_INPUT | PORT_FC_CTS_ON_OUTPUT);
 
-        if (PORT_SetState(p_pcb->port_handle, &port_state) != PORT_SUCCESS) {
-          log::warn("Unable to set RFCOMM server state handle:{}", p_pcb->port_handle);
+        if (PORT_SetSettings(p_pcb->port_handle, &port_settings) != PORT_SUCCESS) {
+          log::warn("Unable to set RFCOMM server state port_handle:{}", p_pcb->port_handle);
         }
         p_pcb->handle = BTA_JV_RFC_H_S_TO_HDL(p_cb->handle, si);
         log::verbose("p_pcb->handle=0x{:x}, curr_sess={}", p_pcb->handle, p_cb->curr_sess);
       } else {
         log::error("RFCOMM_CreateConnection failed");
+        bta_collect_rfc_metrics_after_port_fail(static_cast<tPORT_RESULT>(port_status), false,
+                                                tBTA_JV_STATUS::SUCCESS, RawAddress::kAny, 0,
+                                                sec_mask, true, 0);
+
         return NULL;
       }
     } else {
@@ -1757,10 +1861,12 @@ static tBTA_JV_PCB* bta_jv_add_rfc_port(tBTA_JV_RFC_CB* p_cb, tBTA_JV_PCB* p_pcb
 
 /* waits for an RFCOMM client to connect */
 void bta_jv_rfcomm_start_server(tBTA_SEC sec_mask, uint8_t local_scn, uint8_t max_session,
-                                tBTA_JV_RFCOMM_CBACK* p_cback, uint32_t rfcomm_slot_id) {
+                                tBTA_JV_RFCOMM_CBACK* p_cback, uint32_t rfcomm_slot_id,
+                                RfcommCfgInfo cfg, uint32_t app_uid) {
   uint16_t handle = 0;
   uint32_t event_mask = BTA_JV_RFC_EV_MASK;
-  tPORT_STATE port_state;
+  int port_status;
+  PortSettings port_settings;
   tBTA_JV_RFC_CB* p_cb = NULL;
   tBTA_JV_PCB* p_pcb;
   tBTA_JV_RFCOMM_START evt_data;
@@ -1769,10 +1875,14 @@ void bta_jv_rfcomm_start_server(tBTA_SEC sec_mask, uint8_t local_scn, uint8_t ma
   evt_data.status = tBTA_JV_STATUS::FAILURE;
 
   do {
-    if (RFCOMM_CreateConnectionWithSecurity(0, local_scn, true, BTA_JV_DEF_RFC_MTU,
-                                            RawAddress::kAny, &handle, bta_jv_port_mgmt_sr_cback,
-                                            sec_mask) != PORT_SUCCESS) {
+    port_status = RFCOMM_CreateConnectionWithSecurity(0, local_scn, true, BTA_JV_DEF_RFC_MTU,
+                                                      RawAddress::kAny, &handle,
+                                                      bta_jv_port_mgmt_sr_cback, sec_mask, cfg);
+    if (port_status != PORT_SUCCESS) {
       log::error("RFCOMM_CreateConnection failed");
+      bta_collect_rfc_metrics_after_port_fail(static_cast<tPORT_RESULT>(port_status), false,
+                                              tBTA_JV_STATUS::SUCCESS, RawAddress::kAny,
+                                              static_cast<int>(app_uid), sec_mask, true, 0);
       break;
     }
 
@@ -1786,26 +1896,30 @@ void bta_jv_rfcomm_start_server(tBTA_SEC sec_mask, uint8_t local_scn, uint8_t ma
     p_cb->p_cback = p_cback;
     p_cb->scn = local_scn;
     p_pcb->state = BTA_JV_ST_SR_LISTEN;
+    log::verbose("setting p_pcb->rfcomm_slot_id={}", rfcomm_slot_id);
     p_pcb->rfcomm_slot_id = rfcomm_slot_id;
     evt_data.status = tBTA_JV_STATUS::SUCCESS;
     evt_data.handle = p_cb->handle;
     evt_data.use_co = true;
 
+    if (PORT_SetAppUid(handle, app_uid) != PORT_SUCCESS) {
+      log::warn("Unable to set app_uid for port_handle:{}", handle);
+    }
     if (PORT_ClearKeepHandleFlag(handle) != PORT_SUCCESS) {
-      log::warn("Unable to clear RFCOMM server keep handle flag handle:{}", handle);
+      log::warn("Unable to clear RFCOMM server keep handle flag port_handle:{}", handle);
     }
     if (PORT_SetEventMaskAndCallback(handle, event_mask, bta_jv_port_event_sr_cback) !=
         PORT_SUCCESS) {
-      log::warn("Unable to set RFCOMM server event mask and callback handle:{}", handle);
+      log::warn("Unable to set RFCOMM server event mask and callback port_handle:{}", handle);
     }
-    if (PORT_GetState(handle, &port_state) != PORT_SUCCESS) {
-      log::warn("Unable to get RFCOMM server state handle:{}", handle);
+    if (PORT_GetSettings(handle, &port_settings) != PORT_SUCCESS) {
+      log::warn("Unable to get RFCOMM server state port_handle:{}", handle);
     }
 
-    port_state.fc_type = (PORT_FC_CTS_ON_INPUT | PORT_FC_CTS_ON_OUTPUT);
+    port_settings.fc_type = (PORT_FC_CTS_ON_INPUT | PORT_FC_CTS_ON_OUTPUT);
 
-    if (PORT_SetState(handle, &port_state) != PORT_SUCCESS) {
-      log::warn("Unable to set RFCOMM port state handle:{}", handle);
+    if (PORT_SetSettings(handle, &port_settings) != PORT_SUCCESS) {
+      log::warn("Unable to set RFCOMM port state port_handle:{}", handle);
     }
   } while (0);
 
@@ -1814,12 +1928,12 @@ void bta_jv_rfcomm_start_server(tBTA_SEC sec_mask, uint8_t local_scn, uint8_t ma
   p_cback(BTA_JV_RFCOMM_START_EVT, &bta_jv, rfcomm_slot_id);
   if (bta_jv.rfc_start.status == tBTA_JV_STATUS::SUCCESS) {
     if (PORT_SetDataCOCallback(handle, bta_jv_port_data_co_cback) != PORT_SUCCESS) {
-      log::error("Unable to set RFCOMM server data callback handle:{}", handle);
+      log::error("Unable to set RFCOMM server data callback port_handle:{}", handle);
     }
   } else {
     if (handle) {
       if (RFCOMM_RemoveConnection(handle) != PORT_SUCCESS) {
-        log::warn("Unable to remote RFCOMM server connection handle:{}", handle);
+        log::warn("Unable to remote RFCOMM server connection port_handle:{}", handle);
       }
     }
   }
@@ -1828,18 +1942,18 @@ void bta_jv_rfcomm_start_server(tBTA_SEC sec_mask, uint8_t local_scn, uint8_t ma
 /* stops an RFCOMM server */
 void bta_jv_rfcomm_stop_server(uint32_t handle, uint32_t rfcomm_slot_id) {
   if (!handle) {
-    log::error("jv handle is null");
+    log::error("jv_handle is null");
     return;
   }
 
-  log::verbose("");
+  log::verbose("jv_handle={}, slot_id={}", handle, rfcomm_slot_id);
   tBTA_JV_RFC_CB* p_cb = NULL;
   tBTA_JV_PCB* p_pcb = NULL;
 
   if (!find_rfc_pcb(rfcomm_slot_id, &p_cb, &p_pcb)) {
     return;
   }
-  log::verbose("p_pcb={}, p_pcb->port_handle={}", fmt::ptr(p_pcb), p_pcb->port_handle);
+  log::verbose("p_pcb={}, p_pcb->port_handle={}", std::format_ptr(p_pcb), p_pcb->port_handle);
   bta_jv_free_rfc_cb(p_cb, p_pcb);
 }
 
@@ -1860,8 +1974,15 @@ void bta_jv_rfcomm_write(uint32_t handle, uint32_t req_id, tBTA_JV_RFC_CB* p_cb,
 
   bta_jv_pm_conn_busy(p_pcb->p_pm_cb);
 
-  if (!evt_data.cong && PORT_WriteDataCO(p_pcb->port_handle, &evt_data.len) == PORT_SUCCESS) {
-    evt_data.status = tBTA_JV_STATUS::SUCCESS;
+  if (!evt_data.cong) {
+    int write_status = PORT_WriteDataCO(p_pcb->port_handle, &evt_data.len);
+    if (write_status == PORT_SUCCESS) {
+      evt_data.status = tBTA_JV_STATUS::SUCCESS;
+    } else {
+      log::warn("write failed with result:{}", static_cast<tPORT_RESULT>(write_status));
+    }
+  } else {
+    log::debug("write failed due to congestion");
   }
 
   // Update congestion flag
@@ -1879,26 +2000,24 @@ void bta_jv_rfcomm_write(uint32_t handle, uint32_t req_id, tBTA_JV_RFC_CB* p_cb,
 
 /* Set or free power mode profile for a JV application */
 void bta_jv_set_pm_profile(uint32_t handle, tBTA_JV_PM_ID app_id, tBTA_JV_CONN_STATE init_st) {
-  tBTA_JV_STATUS status;
-  tBTA_JV_PM_CB* p_cb;
-
-  log::verbose("handle=0x{:x}, app_id={}, init_st={}", handle, app_id,
+  log::verbose("jv_handle=0x{:x}, app_id={}, init_st={}", handle, app_id,
                bta_jv_conn_state_text(init_st));
 
   /* clear PM control block */
   if (app_id == BTA_JV_PM_ID_CLEAR) {
-    status = bta_jv_free_set_pm_profile_cb(handle);
-
+    tBTA_JV_STATUS status = bta_jv_free_set_pm_profile_cb(handle);
     if (status != tBTA_JV_STATUS::SUCCESS) {
-      log::warn("free pm cb failed: reason={}", bta_jv_status_text(status));
+      log::warn(
+              "Unable to free a power mode profile jv_handle:0x:{:x} app_id:{} state:{} status:{}",
+              handle, app_id, init_st, bta_jv_status_text(status));
     }
   } else { /* set PM control block */
-    p_cb = bta_jv_alloc_set_pm_profile_cb(handle, app_id);
-
-    if (NULL != p_cb) {
+    tBTA_JV_PM_CB* p_cb = bta_jv_alloc_set_pm_profile_cb(handle, app_id);
+    if (p_cb) {
       bta_jv_pm_state_change(p_cb, init_st);
     } else {
-      log::warn("failed");
+      log::warn("Unable to allocate a power mode profile jv_handle:0x:{:x} app_id:{} state:{}",
+                handle, app_id, init_st);
     }
   }
 }
@@ -1949,8 +2068,8 @@ static void bta_jv_pm_conn_idle(tBTA_JV_PM_CB* p_cb) {
  *
  ******************************************************************************/
 static void bta_jv_pm_state_change(tBTA_JV_PM_CB* p_cb, const tBTA_JV_CONN_STATE state) {
-  log::verbose("p_cb={}, handle=0x{:x}, busy/idle_state={}, app_id={}, conn_state={}",
-               fmt::ptr(p_cb), p_cb->handle, p_cb->state, p_cb->app_id,
+  log::verbose("p_cb={}, jv_handle=0x{:x}, busy/idle_state={}, app_id={}, conn_state={}",
+               std::format_ptr(p_cb), p_cb->handle, p_cb->state, p_cb->app_id,
                bta_jv_conn_state_text(state));
 
   switch (state) {

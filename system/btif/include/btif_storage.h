@@ -19,7 +19,10 @@
 #ifndef SYSTEM_BTIF_INCLUDE_BTIF_STORAGE_H_
 #define SYSTEM_BTIF_INCLUDE_BTIF_STORAGE_H_
 
-#include <bluetooth/uuid.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/bt_transport.h>
+#include <bluetooth/types/uuid.h>
 #include <hardware/bluetooth.h>
 
 #include <string>
@@ -28,8 +31,6 @@
 #include "stack/include/bt_device_type.h"
 #include "stack/include/bt_octets.h"
 #include "stack/include/btm_sec_api_types.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
 
 /*******************************************************************************
  *  Constants & Macros
@@ -66,7 +67,7 @@ bt_status_t btif_in_fetch_bonded_device(const std::string& bdstr);
 
 typedef struct {
   uint32_t num_devices;
-  RawAddress devices[BTM_SEC_MAX_DEVICE_RECORDS];
+  tBLE_BD_ADDR devices[BTM_SEC_MAX_DEVICE_RECORDS];
 } btif_bonded_devices_t;
 
 bt_status_t btif_in_fetch_bonded_ble_device(const std::string& remote_bd_addr, int add,
@@ -176,11 +177,11 @@ bt_status_t btif_storage_remove_bonded_device(const RawAddress* remote_bd_addr);
  * Function         btif_storage_load_le_devices
  *
  * Description      BTIF storage API - Loads all LE-only and Dual Mode devices
- *                  from NVRAM. This API invokes the adaper_properties_cb.
+ *                  from NVRAM. This API invokes the adapter_properties_cb.
  *                  It also invokes invoke_address_consolidate_cb
  *                  to consolidate each Dual Mode device and
  *                  invoke_le_address_associate_cb to associate each LE-only
- *                  device between its RPA and identity address.
+ *                  device between its RPA, identity address, and identity address type.
  *
  ******************************************************************************/
 void btif_storage_load_le_devices(void);
@@ -191,7 +192,7 @@ void btif_storage_load_le_devices(void);
  *
  * Description      BTIF storage API - Loads all the bonded devices from NVRAM
  *                  and adds to the BTA.
- *                  Additionally, this API also invokes the adaper_properties_cb
+ *                  Additionally, this API also invokes the adapter_properties_cb
  *                  and remote_device_properties_cb for each of the bonded
  *                  devices.
  *
@@ -295,8 +296,11 @@ void btif_storage_leaudio_update_ase_bin(const RawAddress& addr);
 void btif_storage_leaudio_update_handles_bin(const RawAddress& addr);
 
 /** Store Le Audio device audio locations */
-void btif_storage_set_leaudio_audio_location(const RawAddress& addr, uint32_t sink_location,
-                                             uint32_t source_location);
+void btif_storage_set_leaudio_sink_audio_location(const RawAddress& addr, uint32_t sink_location);
+
+/** Store Le Audio device audio locations */
+void btif_storage_set_leaudio_source_audio_location(const RawAddress& addr,
+                                                    uint32_t source_location);
 
 /** Store Le Audio device context types */
 void btif_storage_set_leaudio_supported_context_types(const RawAddress& addr,
@@ -323,16 +327,27 @@ void btif_storage_set_leaudio_has_acceptlist(const RawAddress& address, bool add
 
 /*******************************************************************************
  *
- * Function         btif_storage_is_retricted_device
+ * Function         btif_storage_is_restricted_device
  *
  * Description      BTIF storage API - checks if this device is a restricted
  *                  device
  *
- * Returns          true  if the device is labled as restricted
+ * Returns          true  if the device is labeled as restricted
  *                  false otherwise
  *
  ******************************************************************************/
 bool btif_storage_is_restricted_device(const RawAddress* remote_bd_addr);
+
+/*******************************************************************************
+ *
+ * Function         btif_storage_prune_devices
+ *
+ * Description      Removes restricted mode devices in non-restricted mode
+ *
+ * Returns          none
+ *
+ ******************************************************************************/
+void btif_storage_prune_devices();
 
 bt_status_t btif_storage_add_ble_bonding_key(RawAddress* remote_bd_addr, const uint8_t* key,
                                              uint8_t key_type, uint8_t key_length);
@@ -393,10 +408,21 @@ bt_status_t btif_storage_remove_hidd(RawAddress* remote_bd_addr);
 
 // Gets the device name for a given Bluetooth address |bd_addr|.
 // The device name (if found) is stored in |name|.
-// Returns true if the device name is found, othervise false.
+// Returns true if the device name is found, otherwise false.
 // Note: |name| should point to a buffer that can store string of length
 // |BD_NAME_LEN|.
 bool btif_storage_get_stored_remote_name(const RawAddress& bd_addr, char* name);
+
+/*******************************************************************************
+ *
+ * Function         btif_storage_get_cod
+ *
+ * Description      Retrieves the stored class of device.
+ *
+ * Returns          true if successful, otherwise false
+ *
+ ******************************************************************************/
+bool btif_storage_get_cod(const RawAddress& bd_addr, uint32_t* cod);
 
 /*******************************************************************************
  *
@@ -424,6 +450,19 @@ bt_status_t btif_storage_set_hid_connection_policy(const tAclLinkSpec& link_spec
 bt_status_t btif_storage_get_hid_connection_policy(const tAclLinkSpec& link_spec,
                                                    bool* reconnect_allowed);
 
+/*******************************************************************************
+ *
+ * Function         btif_storage_get_services
+ *
+ * Description      Retrieves the stored all services for the remote device.
+ *
+ * Returns          vector of UUIDs
+ *
+ ******************************************************************************/
+std::vector<bluetooth::Uuid> btif_storage_get_services(const RawAddress& bd_addr,
+                                                       tBT_TRANSPORT transport = BT_TRANSPORT_AUTO);
+
+void btif_storage_migrate_services();
 /******************************************************************************
  * Exported for unit tests
  *****************************************************************************/

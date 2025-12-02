@@ -15,10 +15,15 @@
  * limitations under the License.
  */
 
+#include "btif_le_audio.h"
+
 #include <bluetooth/log.h>
-#include <hardware/bluetooth.h>
+#include <bluetooth/types/address.h>
 #include <hardware/bt_le_audio.h>
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "bta_le_audio_api.h"
@@ -66,14 +71,16 @@ class LeAudioClientInterfaceImpl : public LeAudioClientInterface, public LeAudio
                           group_id, node_status));
   }
 
-  void OnAudioConf(uint8_t direction, int group_id, uint32_t snk_audio_location,
-                   uint32_t src_audio_location, uint16_t avail_cont) override {
+  void OnAudioConf(uint8_t direction, int group_id,
+                   std::optional<std::bitset<32>> snk_audio_location,
+                   std::optional<std::bitset<32>> src_audio_location,
+                   uint16_t avail_cont) override {
     do_in_jni_thread(Bind(&LeAudioClientCallbacks::OnAudioConf, Unretained(callbacks), direction,
                           group_id, snk_audio_location, src_audio_location, avail_cont));
   }
 
   void OnSinkAudioLocationAvailable(const RawAddress& address,
-                                    uint32_t snk_audio_location) override {
+                                    std::optional<std::bitset<32>> snk_audio_location) override {
     do_in_jni_thread(Bind(&LeAudioClientCallbacks::OnSinkAudioLocationAvailable,
                           Unretained(callbacks), address, snk_audio_location));
   }
@@ -319,6 +326,18 @@ class LeAudioClientInterfaceImpl : public LeAudioClientInterface, public LeAudio
     do_in_main_thread(Bind(&LeAudioClient::SetGroupAllowedContextMask,
                            Unretained(LeAudioClient::Get()), group_id, sink_context_types,
                            source_context_types));
+  }
+
+  void GroupConfirmActive(int group_id) {
+    if (!initialized || !LeAudioClient::IsLeAudioClientRunning()) {
+      log::verbose(
+              "call ignored, due to already started cleanup procedure or service "
+              "being not read");
+      return;
+    }
+
+    do_in_main_thread(
+            Bind(&LeAudioClient::GroupConfirmActive, Unretained(LeAudioClient::Get()), group_id));
   }
 
 private:

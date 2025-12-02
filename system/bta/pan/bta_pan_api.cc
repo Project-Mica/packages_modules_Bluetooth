@@ -23,26 +23,23 @@
  *
  ******************************************************************************/
 
+#include "bta_pan_api.h"
+
+#include <bluetooth/types/address.h>
+
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include "bta/pan/bta_pan_int.h"
-#include "internal_include/bt_target.h"
+#include "bta_api.h"
+#include "bta_sys.h"
 #include "osi/include/allocator.h"
 #include "osi/include/compat.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/main_thread.h"
-#include "types/raw_address.h"
 
 static const tBTA_SYS_REG bta_pan_reg = {bta_pan_hdl_event, BTA_PanDisable};
-void bta_pan_api_disable(tBTA_PAN_DATA* p_data);
-void bta_pan_api_enable(tBTA_PAN_DATA* p_data);
-void bta_pan_api_open(tBTA_PAN_DATA* p_data);
-void bta_pan_sm_execute(tBTA_PAN_SCB* p_scb, uint16_t event, tBTA_PAN_DATA* p_data);
-
-std::string user_service_name; /* Service name for PANU role */
-std::string gn_service_name;   /* Service name for GN role */
-std::string nap_service_name;  /* Service name for NAP role */
 
 #ifndef PAN_SECURITY
 #define PAN_SECURITY \

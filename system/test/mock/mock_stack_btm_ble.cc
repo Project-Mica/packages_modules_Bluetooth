@@ -25,7 +25,10 @@
 #include <cstdint>
 #include <optional>
 
+#include "stack/btm/btm_ble_int.h"
 #include "stack/include/btm_api_types.h"
+#include "stack/include/btm_ble_api.h"
+#include "stack/include/btm_ble_sec_api.h"
 #include "stack/include/btm_status.h"
 #include "test/common/mock_functions.h"
 
@@ -67,10 +70,6 @@ struct btm_ble_ltk_request_reply btm_ble_ltk_request_reply;
 struct btm_ble_read_sec_key_size btm_ble_read_sec_key_size;
 struct btm_ble_reset_id btm_ble_reset_id;
 struct btm_ble_set_encryption btm_ble_set_encryption;
-struct btm_ble_set_keep_rfu_in_auth_req btm_ble_set_keep_rfu_in_auth_req;
-struct btm_ble_set_no_disc_if_pair_fail btm_ble_set_no_disc_if_pair_fail;
-struct btm_ble_set_test_local_sign_cntr_value btm_ble_set_test_local_sign_cntr_value;
-struct btm_ble_set_test_mac_value btm_ble_set_test_mac_value;
 struct btm_ble_start_encrypt btm_ble_start_encrypt;
 struct btm_ble_start_sec_check btm_ble_start_sec_check;
 struct btm_ble_test_command_complete btm_ble_test_command_complete;
@@ -78,8 +77,6 @@ struct btm_ble_update_sec_key_size btm_ble_update_sec_key_size;
 struct btm_get_local_div btm_get_local_div;
 struct btm_proc_smp_cback btm_proc_smp_cback;
 struct btm_sec_save_le_key btm_sec_save_le_key;
-struct doNothing doNothing;
-struct read_phy_cb read_phy_cb;
 
 }  // namespace stack_btm_ble
 }  // namespace mock
@@ -101,6 +98,8 @@ const Octet16 BTM_GetDeviceIDRoot::return_value{0xd5, 0xcb, 0x84, 0x54, 0xd1, 0x
                                                 0xff, 0xff, 0xb2, 0xec, 0x71, 0x2b, 0xae, 0xab};
 bool btm_ble_get_acl_remote_addr::return_value = false;
 bool btm_ble_get_enc_key_type::return_value = false;
+tBTM_BLE_SEC_REQ_ACT btm_ble_link_sec_check::return_value =
+        tBTM_BLE_SEC_REQ_ACT::BTM_BLE_SEC_REQ_ACT_NONE;
 uint8_t btm_ble_read_sec_key_size::return_value = 0;
 tBTM_STATUS btm_ble_set_encryption::return_value = tBTM_STATUS::BTM_SUCCESS;
 tBTM_STATUS btm_ble_start_encrypt::return_value = tBTM_STATUS::BTM_SUCCESS;
@@ -216,10 +215,9 @@ void btm_ble_link_encrypted(const RawAddress& bd_addr, uint8_t encr_enable) {
   inc_func_call_count(__func__);
   test::mock::stack_btm_ble::btm_ble_link_encrypted(bd_addr, encr_enable);
 }
-void btm_ble_link_sec_check(const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req,
-                            tBTM_BLE_SEC_REQ_ACT* p_sec_req_act) {
+tBTM_BLE_SEC_REQ_ACT btm_ble_link_sec_check(const RawAddress& bd_addr, tBTM_LE_AUTH_REQ auth_req) {
   inc_func_call_count(__func__);
-  test::mock::stack_btm_ble::btm_ble_link_sec_check(bd_addr, auth_req, p_sec_req_act);
+  return test::mock::stack_btm_ble::btm_ble_link_sec_check(bd_addr, auth_req);
 }
 void btm_ble_ltk_request(uint16_t handle, BT_OCTET8 rand, uint16_t ediv) {
   inc_func_call_count(__func__);
@@ -241,22 +239,6 @@ tBTM_STATUS btm_ble_set_encryption(const RawAddress& bd_addr, tBTM_BLE_SEC_ACT s
                                    uint8_t link_role) {
   inc_func_call_count(__func__);
   return test::mock::stack_btm_ble::btm_ble_set_encryption(bd_addr, sec_act, link_role);
-}
-void btm_ble_set_keep_rfu_in_auth_req(bool keep_rfu) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_ble::btm_ble_set_keep_rfu_in_auth_req(keep_rfu);
-}
-void btm_ble_set_no_disc_if_pair_fail(bool disable_disc) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_ble::btm_ble_set_no_disc_if_pair_fail(disable_disc);
-}
-void btm_ble_set_test_local_sign_cntr_value(bool enable, uint32_t test_local_sign_cntr) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_ble::btm_ble_set_test_local_sign_cntr_value(enable, test_local_sign_cntr);
-}
-void btm_ble_set_test_mac_value(bool enable, uint8_t* p_test_mac_val) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_ble::btm_ble_set_test_mac_value(enable, p_test_mac_val);
 }
 tBTM_STATUS btm_ble_start_encrypt(const RawAddress& bda, bool use_stk, Octet16* p_stk) {
   inc_func_call_count(__func__);
@@ -280,8 +262,7 @@ bool btm_get_local_div(const RawAddress& bd_addr, uint16_t* p_div) {
   inc_func_call_count(__func__);
   return test::mock::stack_btm_ble::btm_get_local_div(bd_addr, p_div);
 }
-tBTM_STATUS btm_proc_smp_cback(tSMP_EVT event, const RawAddress& bd_addr,
-                               const tSMP_EVT_DATA* p_data) {
+tBTM_STATUS btm_proc_smp_cback(tSMP_EVT event, const RawAddress& bd_addr, tSMP_EVT_DATA* p_data) {
   inc_func_call_count(__func__);
   return test::mock::stack_btm_ble::btm_proc_smp_cback(event, bd_addr, p_data);
 }
@@ -290,16 +271,11 @@ void btm_sec_save_le_key(const RawAddress& bd_addr, tBTM_LE_KEY_TYPE key_type,
   inc_func_call_count(__func__);
   test::mock::stack_btm_ble::btm_sec_save_le_key(bd_addr, key_type, p_keys, pass_to_application);
 }
-void doNothing(uint8_t* data, uint16_t len) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_ble::doNothing(data, len);
-}
-void read_phy_cb(base::Callback<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status)> cb,
-                 uint8_t* data, uint16_t len) {
-  inc_func_call_count(__func__);
-  test::mock::stack_btm_ble::read_phy_cb(cb, data, len);
-}
 // Mocked functions complete
 // END mockcify generation
 
 std::optional<Octet16> BTM_BleGetPeerLTK(const RawAddress /* address */) { return std::nullopt; }
+
+std::optional<tBLE_BD_ADDR> BTM_BleGetIdentityAddress(const RawAddress /* address */) {
+  return std::nullopt;
+}

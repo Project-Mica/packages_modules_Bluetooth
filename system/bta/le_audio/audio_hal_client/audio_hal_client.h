@@ -33,11 +33,18 @@ struct LeAudioCodecConfiguration {
   static constexpr uint8_t kChannelNumberMono = bluetooth::audio::le_audio::kChannelNumberMono;
   static constexpr uint8_t kChannelNumberStereo = bluetooth::audio::le_audio::kChannelNumberStereo;
 
+  static constexpr uint32_t kSampleRate384000 = bluetooth::audio::le_audio::kSampleRate384000;
+  static constexpr uint32_t kSampleRate192000 = bluetooth::audio::le_audio::kSampleRate192000;
+  static constexpr uint32_t kSampleRate176400 = bluetooth::audio::le_audio::kSampleRate176400;
+  static constexpr uint32_t kSampleRate96000 = bluetooth::audio::le_audio::kSampleRate96000;
+  static constexpr uint32_t kSampleRate88200 = bluetooth::audio::le_audio::kSampleRate88200;
   static constexpr uint32_t kSampleRate48000 = bluetooth::audio::le_audio::kSampleRate48000;
   static constexpr uint32_t kSampleRate44100 = bluetooth::audio::le_audio::kSampleRate44100;
   static constexpr uint32_t kSampleRate32000 = bluetooth::audio::le_audio::kSampleRate32000;
   static constexpr uint32_t kSampleRate24000 = bluetooth::audio::le_audio::kSampleRate24000;
+  static constexpr uint32_t kSampleRate22050 = bluetooth::audio::le_audio::kSampleRate22050;
   static constexpr uint32_t kSampleRate16000 = bluetooth::audio::le_audio::kSampleRate16000;
+  static constexpr uint32_t kSampleRate11025 = bluetooth::audio::le_audio::kSampleRate11025;
   static constexpr uint32_t kSampleRate8000 = bluetooth::audio::le_audio::kSampleRate8000;
 
   static constexpr uint8_t kBitsPerSample16 = bluetooth::audio::le_audio::kBitsPerSample16;
@@ -89,8 +96,8 @@ public:
           const std::vector<std::pair<types::LeAudioContextType, uint8_t>>& subgroup_quality,
           const std::optional<std::vector<::bluetooth::le_audio::types::acs_ac_record>>& pacs)
           const = 0;
-  virtual std::optional<::bluetooth::le_audio::set_configurations::AudioSetConfiguration>
-  GetUnicastConfig(const CodecManager::UnicastConfigurationRequirements& requirements) const = 0;
+  virtual std::optional<::bluetooth::le_audio::types::AudioSetConfiguration> GetUnicastConfig(
+          const CodecManager::UnicastConfigurationRequirements& requirements) const = 0;
 };
 
 /* Used by the local BLE Audio Sink device to pass the audio data
@@ -120,9 +127,12 @@ public:
   virtual void CancelStreamingRequest() = 0;
 
   virtual void UpdateRemoteDelay(uint16_t remote_delay_ms) = 0;
-  virtual void UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) = 0;
+  virtual void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) = 0;
+  virtual void SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                                int32_t priority) = 0;
   virtual void SuspendedForReconfiguration() = 0;
   virtual void ReconfigurationComplete() = 0;
+  virtual void StreamSuspended() = 0;
 
   static std::unique_ptr<LeAudioSinkAudioHalClient> AcquireUnicast();
   static void DebugDump(int fd);
@@ -154,15 +164,18 @@ public:
   virtual bool Start(const LeAudioCodecConfiguration& codecConfiguration, Callbacks* audioReceiver,
                      DsaModes dsa_modes = {DsaMode::DISABLED}) = 0;
   virtual void Stop() = 0;
-  virtual size_t SendData(uint8_t* data, uint16_t size) { return 0; }
+  virtual size_t SendData(uint8_t* /*data*/, uint16_t /*size*/) { return 0; }
   virtual void ConfirmStreamingRequest() = 0;
   virtual void CancelStreamingRequest() = 0;
   virtual void UpdateRemoteDelay(uint16_t remote_delay_ms) = 0;
-  virtual void UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) = 0;
+  virtual void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) = 0;
+  virtual void SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                                int32_t priority) = 0;
   virtual void UpdateBroadcastAudioConfigToHal(
           const ::bluetooth::le_audio::broadcast_offload_config& config) = 0;
   virtual void SuspendedForReconfiguration() = 0;
   virtual void ReconfigurationComplete() = 0;
+  virtual void StreamSuspended() = 0;
 
   static std::unique_ptr<LeAudioSourceAudioHalClient> AcquireUnicast();
   static std::unique_ptr<LeAudioSourceAudioHalClient> AcquireBroadcast();

@@ -20,6 +20,7 @@
 // NOTE: This file should not be included directly.
 //       It is included by the corresponding "...Functions.h" file.
 
+#include <bluetooth/types/address.h>
 #include <fuzzer/FuzzedDataProvider.h>
 
 #include <vector>
@@ -28,7 +29,6 @@
 #include "internal_include/bt_target.h"
 #include "osi/include/allocator.h"
 #include "stack/a2dp/a2dp_int.h"
-#include "types/raw_address.h"
 
 #define MAX_DB_SIZE 4096
 
@@ -44,7 +44,8 @@ tA2DP_SDP_DB_PARAMS generateDBParams(FuzzedDataProvider* fdp, std::vector<uint16
 }
 
 // Define our empty callback function
-void a2dp_find_callback(bool found, tA2DP_Service* p_service, const RawAddress& peer_address) {
+void a2dp_find_callback(bool /*found*/, tA2DP_Service* /*p_service*/,
+                        const RawAddress& peer_address) {
   // Free the RawAddress we created in the generate function
   delete &peer_address;
 }

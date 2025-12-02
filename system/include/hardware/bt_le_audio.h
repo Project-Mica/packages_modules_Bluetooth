@@ -18,14 +18,14 @@
 #pragma once
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 
 #include <array>
+#include <bitset>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <vector>
-
-#include "raw_address.h"
 
 namespace bluetooth {
 namespace le_audio {
@@ -64,18 +64,56 @@ enum class GroupStatus {
   INACTIVE = 0,
   ACTIVE,
   TURNED_IDLE_DURING_CALL,
+  AUTONOMOUS_INACTIVE,
 };
 
 enum class GroupStreamStatus {
   IDLE = 0,
   STREAMING,
   RELEASING,
+  RELEASING_AUTONOMOUS,
   SUSPENDING,
   SUSPENDED,
   CONFIGURED_AUTONOMOUS,
   CONFIGURED_BY_USER,
   DESTROYED,
 };
+
+inline std::ostream& operator<<(std::ostream& os, const GroupStreamStatus& state) {
+  switch (state) {
+    case GroupStreamStatus::IDLE:
+      os << "IDLE";
+      break;
+    case GroupStreamStatus::STREAMING:
+      os << "STREAMING";
+      break;
+    case GroupStreamStatus::RELEASING:
+      os << "RELEASING";
+      break;
+    case GroupStreamStatus::RELEASING_AUTONOMOUS:
+      os << "RELEASING_AUTONOMOUS";
+      break;
+    case GroupStreamStatus::SUSPENDING:
+      os << "SUSPENDING";
+      break;
+    case GroupStreamStatus::SUSPENDED:
+      os << "SUSPENDED";
+      break;
+    case GroupStreamStatus::CONFIGURED_AUTONOMOUS:
+      os << "CONFIGURED_AUTONOMOUS";
+      break;
+    case GroupStreamStatus::CONFIGURED_BY_USER:
+      os << "CONFIGURED_BY_USER";
+      break;
+    case GroupStreamStatus::DESTROYED:
+      os << "DESTROYED";
+      break;
+    default:
+      os << "UNKNOWN";
+      break;
+  }
+  return os;
+}
 
 enum class GroupNodeStatus {
   ADDED = 1,
@@ -89,8 +127,31 @@ enum class UnicastMonitorModeStatus {
   STREAMING_REQUESTED_NO_CONTEXT_VALIDATE,
 };
 
+inline std::ostream& operator<<(std::ostream& os, const UnicastMonitorModeStatus& status) {
+  switch (status) {
+    case UnicastMonitorModeStatus::STREAMING_REQUESTED:
+      os << "STREAMING_REQUESTED";
+      break;
+    case UnicastMonitorModeStatus::STREAMING:
+      os << "STREAMING";
+      break;
+    case UnicastMonitorModeStatus::STREAMING_REQUESTED_NO_CONTEXT_VALIDATE:
+      os << "CONTEXT NOT AVAILABLE";
+      break;
+    case UnicastMonitorModeStatus::STREAMING_SUSPENDED:
+      os << "STREAMING_SUSPENDED";
+      break;
+    default:
+      os << "UNKNOWN";
+      break;
+  }
+  return os;
+}
+
 typedef enum {
   LE_AUDIO_CODEC_INDEX_SOURCE_LC3 = 0,
+  LE_AUDIO_CODEC_INDEX_SOURCE_OPUS = 1,
+  LE_AUDIO_CODEC_INDEX_SOURCE_OPUS_HI_RES = 2,
   LE_AUDIO_CODEC_INDEX_SOURCE_INVALID = 1000 * 1000,
 } btle_audio_codec_index_t;
 
@@ -129,7 +190,8 @@ typedef enum {
 typedef enum {
   LE_AUDIO_FRAME_DURATION_INDEX_NONE = 0,
   LE_AUDIO_FRAME_DURATION_INDEX_7500US = 0x01 << 0,
-  LE_AUDIO_FRAME_DURATION_INDEX_10000US = 0x01 << 1
+  LE_AUDIO_FRAME_DURATION_INDEX_10000US = 0x01 << 1,
+  LE_AUDIO_FRAME_DURATION_INDEX_20000US = 0x01 << 2
 } btle_audio_frame_duration_index_t;
 
 typedef struct btle_audio_codec_config {
@@ -138,6 +200,7 @@ typedef struct btle_audio_codec_config {
   btle_audio_bits_per_sample_index_t bits_per_sample = LE_AUDIO_BITS_PER_SAMPLE_INDEX_NONE;
   btle_audio_channel_count_index_t channel_count = LE_AUDIO_CHANNEL_COUNT_INDEX_NONE;
   btle_audio_frame_duration_index_t frame_duration = LE_AUDIO_FRAME_DURATION_INDEX_NONE;
+  uint8_t codec_frame_blocks_per_sdu = 0;
   uint16_t octets_per_frame = 0;
   int32_t codec_priority = 0;
 
@@ -179,6 +242,12 @@ typedef struct btle_audio_codec_config {
     switch (codec_type) {
       case LE_AUDIO_CODEC_INDEX_SOURCE_LC3:
         codec_name_str = "LC3";
+        break;
+      case LE_AUDIO_CODEC_INDEX_SOURCE_OPUS:
+        codec_name_str = "Opus";
+        break;
+      case LE_AUDIO_CODEC_INDEX_SOURCE_OPUS_HI_RES:
+        codec_name_str = "Opus Hi-Res";
         break;
       default:
         codec_name_str = "Unknown LE codec " + std::to_string(codec_type);
@@ -298,7 +367,6 @@ typedef struct btle_audio_codec_config {
            ", frame duration: " + frame_duration_str +
            ", octets per frame: " + octets_per_frame_str + ", codec priroty: " + codec_priority_str;
   }
-
 } btle_audio_codec_config_t;
 
 class LeAudioClientCallbacks {
@@ -318,11 +386,13 @@ public:
   virtual void OnGroupNodeStatus(const RawAddress& bd_addr, int group_id,
                                  GroupNodeStatus node_status) = 0;
   /* Callback for newly recognized or reconfigured existing le audio group */
-  virtual void OnAudioConf(uint8_t direction, int group_id, uint32_t snk_audio_location,
-                           uint32_t src_audio_location, uint16_t avail_cont) = 0;
+  virtual void OnAudioConf(uint8_t direction, int group_id,
+                           std::optional<std::bitset<32>> snk_audio_location,
+                           std::optional<std::bitset<32>> src_audio_location,
+                           uint16_t avail_cont) = 0;
   /* Callback for sink audio location recognized */
   virtual void OnSinkAudioLocationAvailable(const RawAddress& address,
-                                            uint32_t snk_audio_locations) = 0;
+                                            std::optional<std::bitset<32>> snk_audio_location) = 0;
   /* Callback with local codec capabilities */
   virtual void OnAudioLocalCodecCapabilities(
           std::vector<btle_audio_codec_config_t> local_input_capa_codec_conf,
@@ -400,6 +470,9 @@ public:
   /* Set allowed to stream context */
   virtual void SetGroupAllowedContextMask(int group_id, int sink_context_types,
                                           int source_context_types) = 0;
+
+  /* Confirm group is active */
+  virtual void GroupConfirmActive(int group_id) = 0;
 };
 
 /* Represents the broadcast source state. */
@@ -407,6 +480,8 @@ enum class BroadcastState {
   STOPPED = 0,
   CONFIGURING,
   CONFIGURED,
+  ENABLING,
+  DISABLING,
   STOPPING,
   STREAMING,
 };
@@ -507,6 +582,8 @@ public:
   /* Callback for the broadcast metadata change. */
   virtual void OnBroadcastMetadataChanged(uint32_t broadcast_id,
                                           const BroadcastMetadata& broadcast_metadata) = 0;
+  /* Callback for broadcast audio session create event. */
+  virtual void OnBroadcastAudioSessionCreated(bool success) = 0;
 };
 
 class LeAudioBroadcasterInterface {
@@ -544,7 +621,7 @@ public:
 } /* namespace le_audio */
 } /* namespace bluetooth */
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<bluetooth::le_audio::btle_audio_codec_index_t>
     : enum_formatter<bluetooth::le_audio::btle_audio_codec_index_t> {};
@@ -563,4 +640,6 @@ struct formatter<bluetooth::le_audio::btle_audio_frame_duration_index_t>
 template <>
 struct formatter<bluetooth::le_audio::GroupStreamStatus>
     : enum_formatter<bluetooth::le_audio::GroupStreamStatus> {};
-}  // namespace fmt
+template <>
+struct formatter<bluetooth::le_audio::UnicastMonitorModeStatus> : ostream_formatter {};
+}  // namespace std

@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,29 +13,26 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 package com.android.bluetooth;
 
+import static com.android.bluetooth.TestUtils.getTestDevice;
 import static com.android.bluetooth.Utils.formatSimple;
 
 import static com.google.common.truth.Truth.assertThat;
 
 import static org.junit.Assert.assertThrows;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.location.LocationManager;
-import android.os.Build;
 import android.os.ParcelUuid;
 import android.os.UserHandle;
 
-import androidx.test.InstrumentationRegistry;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.filters.SmallTest;
-import androidx.test.runner.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.android.bluetooth.btservice.ProfileService;
 
@@ -46,17 +43,12 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mockito;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
-/** Test for Utils.java */
+/** Test cases for {@link Utils}. */
 @SmallTest
 @RunWith(AndroidJUnit4.class)
 public class UtilsTest {
@@ -64,17 +56,14 @@ public class UtilsTest {
     @Rule public Expect expect = Expect.create();
 
     @Test
-    public void byteArrayToShort() {
-        byte[] valueBuf = new byte[] {0x01, 0x02};
-        short s = Utils.byteArrayToShort(valueBuf);
-        assertThat(s).isEqualTo(0x0201);
-    }
-
-    @Test
-    public void byteArrayToString() {
-        byte[] valueBuf = new byte[] {0x01, 0x02};
-        String str = Utils.byteArrayToString(valueBuf);
-        assertThat(str).isEqualTo("01 02");
+    public void byteArrayToLong() {
+        byte[] valueBuf =
+                new byte[] {
+                    (byte) 0x01, (byte) 0x02, (byte) 0x03, (byte) 0x04,
+                    (byte) 0x05, (byte) 0x06, (byte) 0x07, (byte) 0x08
+                };
+        long s = Utils.byteArrayToLong(valueBuf);
+        assertThat(s).isEqualTo(0x0807060504030201L);
     }
 
     @Test
@@ -107,8 +96,8 @@ public class UtilsTest {
 
     @Test
     public void blockedByLocationOff() throws Exception {
-        Context context = InstrumentationRegistry.getTargetContext();
-        UserHandle userHandle = new UserHandle(UserHandle.USER_SYSTEM);
+        Context context = InstrumentationRegistry.getInstrumentation().getContext();
+        UserHandle userHandle = UserHandle.SYSTEM;
         LocationManager locationManager = context.getSystemService(LocationManager.class);
         boolean enableStatus = locationManager.isLocationEnabledForUser(userHandle);
         assertThat(Utils.blockedByLocationOff(context, userHandle)).isEqualTo(!enableStatus);
@@ -121,14 +110,15 @@ public class UtilsTest {
 
     @Test
     public void checkCallerHasCoarseLocation_doesNotCrash() {
-        Context context = InstrumentationRegistry.getTargetContext();
-        UserHandle userHandle = new UserHandle(UserHandle.USER_SYSTEM);
+        Context context = InstrumentationRegistry.getInstrumentation().getContext();
+        UserHandle userHandle = UserHandle.SYSTEM;
         LocationManager locationManager = context.getSystemService(LocationManager.class);
         boolean enabledStatus = locationManager.isLocationEnabledForUser(userHandle);
 
         locationManager.setLocationEnabledForUser(false, userHandle);
-        assertThat(Utils.checkCallerHasCoarseLocation(
-                       context, context.getAttributionSource(), userHandle))
+        assertThat(
+                        Utils.checkCallerHasCoarseLocation(
+                                context, context.getAttributionSource(), userHandle))
                 .isFalse();
 
         locationManager.setLocationEnabledForUser(true, userHandle);
@@ -140,14 +130,15 @@ public class UtilsTest {
 
     @Test
     public void checkCallerHasCoarseOrFineLocation_doesNotCrash() {
-        Context context = InstrumentationRegistry.getTargetContext();
-        UserHandle userHandle = new UserHandle(UserHandle.USER_SYSTEM);
+        Context context = InstrumentationRegistry.getInstrumentation().getContext();
+        UserHandle userHandle = UserHandle.SYSTEM;
         LocationManager locationManager = context.getSystemService(LocationManager.class);
         boolean enabledStatus = locationManager.isLocationEnabledForUser(userHandle);
 
         locationManager.setLocationEnabledForUser(false, userHandle);
-        assertThat(Utils.checkCallerHasCoarseOrFineLocation(
-                       context, context.getAttributionSource(), userHandle))
+        assertThat(
+                        Utils.checkCallerHasCoarseOrFineLocation(
+                                context, context.getAttributionSource(), userHandle))
                 .isFalse();
 
         locationManager.setLocationEnabledForUser(true, userHandle);
@@ -160,13 +151,11 @@ public class UtilsTest {
 
     @Test
     public void checkPermissionMethod_doesNotCrash() {
-        Context context = InstrumentationRegistry.getTargetContext();
+        Context context = InstrumentationRegistry.getInstrumentation().getContext();
         try {
             Utils.checkAdvertisePermissionForDataDelivery(context, null, "message");
-            Utils.checkAdvertisePermissionForPreflight(context);
             Utils.checkCallerHasWriteSmsPermission(context);
-            Utils.checkScanPermissionForPreflight(context);
-            Utils.checkConnectPermissionForPreflight(context);
+            Utils.checkConnectPermissionForPreflight(context, context.getAttributionSource());
         } catch (SecurityException e) {
             // SecurityException could happen.
         }
@@ -176,80 +165,19 @@ public class UtilsTest {
     public void getLoggableAddress() {
         assertThat(Utils.getLoggableAddress(null)).isEqualTo("00:00:00:00:00:00");
 
-        BluetoothDevice device = TestUtils.getTestDevice(BluetoothAdapter.getDefaultAdapter(), 1);
+        BluetoothDevice device = getTestDevice(1);
         String loggableAddress = "xx:xx:xx:xx:" + device.getAddress().substring(12);
         assertThat(Utils.getLoggableAddress(device)).isEqualTo(loggableAddress);
     }
 
     @Test
     public void checkCallerIsSystemMethods_doesNotCrash() {
-        Context context = InstrumentationRegistry.getTargetContext();
+        Context context = InstrumentationRegistry.getInstrumentation().getContext();
         String tag = "test_tag";
 
         Utils.checkCallerIsSystemOrActiveOrManagedUser(context, tag);
         Utils.checkCallerIsSystemOrActiveOrManagedUser(null, tag);
         Utils.checkCallerIsSystemOrActiveUser(tag);
-    }
-
-    @Test
-    public void testCopyStream() throws Exception {
-        byte[] data = new byte[] {1, 2, 3, 4, 5, 6, 7, 8};
-        ByteArrayInputStream in = new ByteArrayInputStream(data);
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        int bufferSize = 4;
-
-        Utils.copyStream(in, out, bufferSize);
-
-        assertThat(out.toByteArray()).isEqualTo(data);
-    }
-
-    @Test
-    public void debugGetAdapterStateString() {
-        assertThat(Utils.debugGetAdapterStateString(BluetoothAdapter.STATE_OFF))
-                .isEqualTo("STATE_OFF");
-        assertThat(Utils.debugGetAdapterStateString(BluetoothAdapter.STATE_ON))
-                .isEqualTo("STATE_ON");
-        assertThat(Utils.debugGetAdapterStateString(BluetoothAdapter.STATE_TURNING_ON))
-                .isEqualTo("STATE_TURNING_ON");
-        assertThat(Utils.debugGetAdapterStateString(BluetoothAdapter.STATE_TURNING_OFF))
-                .isEqualTo("STATE_TURNING_OFF");
-        assertThat(Utils.debugGetAdapterStateString(-124)).isEqualTo("UNKNOWN");
-    }
-
-    @Test
-    public void ellipsize() {
-        if (!Build.TYPE.equals("user")) {
-            // Only ellipsize release builds
-            String input = "a_long_string";
-            assertThat(Utils.ellipsize(input)).isEqualTo(input);
-            return;
-        }
-
-        assertThat(Utils.ellipsize("ab")).isEqualTo("ab");
-        assertThat(Utils.ellipsize("abc")).isEqualTo("a⋯c");
-        assertThat(Utils.ellipsize(null)).isEqualTo(null);
-    }
-
-    @Test
-    public void safeCloseStream_inputStream_doesNotCrash() throws Exception {
-        InputStream is = mock(InputStream.class);
-        Utils.safeCloseStream(is);
-        verify(is).close();
-
-        Mockito.clearInvocations(is);
-        doThrow(new IOException()).when(is).close();
-        Utils.safeCloseStream(is);
-    }
-
-    @Test
-    public void safeCloseStream_outputStream_doesNotCrash() throws Exception {
-        OutputStream os = mock(OutputStream.class);
-        Utils.safeCloseStream(os);
-        verify(os).close();
-
-        Mockito.clearInvocations(os);
-        doThrow(new IOException()).when(os).close();
-        Utils.safeCloseStream(os);
     }
 
     @Test

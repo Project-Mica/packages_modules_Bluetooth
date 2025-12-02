@@ -49,11 +49,18 @@ enum class StartRequestState {
 constexpr uint8_t kChannelNumberMono = 1;
 constexpr uint8_t kChannelNumberStereo = 2;
 
+constexpr uint32_t kSampleRate384000 = 384000;
+constexpr uint32_t kSampleRate192000 = 192000;
+constexpr uint32_t kSampleRate176400 = 176400;
+constexpr uint32_t kSampleRate96000 = 96000;
+constexpr uint32_t kSampleRate88200 = 88200;
 constexpr uint32_t kSampleRate48000 = 48000;
 constexpr uint32_t kSampleRate44100 = 44100;
 constexpr uint32_t kSampleRate32000 = 32000;
 constexpr uint32_t kSampleRate24000 = 24000;
+constexpr uint32_t kSampleRate22050 = 22050;
 constexpr uint32_t kSampleRate16000 = 16000;
+constexpr uint32_t kSampleRate11025 = 11025;
 constexpr uint32_t kSampleRate8000 = 8000;
 
 constexpr uint8_t kBitsPerSample16 = 16;
@@ -68,10 +75,8 @@ struct StreamCallbacks {
 };
 
 struct OffloadCapabilities {
-  std::vector<bluetooth::le_audio::set_configurations::AudioSetConfiguration>
-          unicast_offload_capabilities;
-  std::vector<bluetooth::le_audio::set_configurations::AudioSetConfiguration>
-          broadcast_offload_capabilities;
+  std::vector<bluetooth::le_audio::types::AudioSetConfiguration> unicast_offload_capabilities;
+  std::vector<bluetooth::le_audio::types::AudioSetConfiguration> broadcast_offload_capabilities;
 };
 
 OffloadCapabilities get_offload_capabilities();
@@ -96,11 +101,12 @@ private:
     virtual void StopSession() = 0;
     virtual void ConfirmStreamingRequest() = 0;
     virtual void CancelStreamingRequest() = 0;
-    virtual void ConfirmStreamingRequestV2() = 0;
-    virtual void CancelStreamingRequestV2() = 0;
-    virtual void UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) = 0;
+    virtual void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) = 0;
+    virtual void SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                                  int32_t priority) = 0;
     virtual void SuspendedForReconfiguration() = 0;
     virtual void ReconfigurationComplete() = 0;
+    virtual void StreamSuspended() = 0;
   };
 
 public:
@@ -116,13 +122,14 @@ public:
     void StopSession() override;
     void ConfirmStreamingRequest() override;
     void CancelStreamingRequest() override;
-    void ConfirmStreamingRequestV2() override;
-    void CancelStreamingRequestV2() override;
-    void UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) override;
+    void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) override;
+    void SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                          int32_t priority) override;
     void UpdateBroadcastAudioConfigToHal(
             const ::bluetooth::le_audio::broadcast_offload_config& config);
     void SuspendedForReconfiguration() override;
     void ReconfigurationComplete() override;
+    void StreamSuspended() override;
     // Read the stream of bytes sinked to us by the upper layers
     size_t Read(uint8_t* p_buf, uint32_t len);
     bool IsBroadcaster() { return is_broadcaster_; }
@@ -131,9 +138,9 @@ public:
                     subgroup_quality,
             const std::optional<std::vector<::bluetooth::le_audio::types::acs_ac_record>>& pacs)
             const;
-    std::optional<::bluetooth::le_audio::set_configurations::AudioSetConfiguration>
-    GetUnicastConfig(const ::bluetooth::le_audio::CodecManager::UnicastConfigurationRequirements&
-                             requirements) const;
+    std::optional<::bluetooth::le_audio::types::AudioSetConfiguration> GetUnicastConfig(
+            const ::bluetooth::le_audio::CodecManager::UnicastConfigurationRequirements&
+                    requirements) const;
 
   private:
     bool is_broadcaster_ = false;
@@ -149,11 +156,12 @@ public:
     void StopSession() override;
     void ConfirmStreamingRequest() override;
     void CancelStreamingRequest() override;
-    void ConfirmStreamingRequestV2() override;
-    void CancelStreamingRequestV2() override;
-    void UpdateAudioConfigToHal(const ::bluetooth::le_audio::offload_config& config) override;
+    void UpdateAudioConfigToHal(const ::bluetooth::le_audio::stream_config& config) override;
+    void SetCodecPriority(const ::bluetooth::le_audio::types::LeAudioCodecId& codecId,
+                          int32_t priority) override;
     void SuspendedForReconfiguration() override;
     void ReconfigurationComplete() override;
+    void StreamSuspended() override;
     // Source the given stream of bytes to be sinked into the upper layers
     size_t Write(const uint8_t* p_buf, uint32_t len);
   };
@@ -183,6 +191,9 @@ public:
   // Get interface, if previously not initialized - it'll initialize
   // singleton.
   static LeAudioClientInterface* Get();
+
+  // Get the Codec Configuration Provider info
+  std::optional<bluetooth::le_audio::ProviderInfo> GetCodecConfigProviderInfo(void) const;
 
 private:
   static LeAudioClientInterface* interface;

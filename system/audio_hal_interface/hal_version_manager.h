@@ -19,6 +19,12 @@
 #include <android/hardware/bluetooth/audio/2.1/IBluetoothAudioProvidersFactory.h>
 #include <android/hardware/bluetooth/audio/2.1/types.h>
 
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <tuple>
+
 namespace bluetooth {
 namespace audio {
 
@@ -126,6 +132,9 @@ private:
   BluetoothAudioHalVersion hal_version_;
   BluetoothAudioHalTransport hal_transport_;
 };
+
+// Return the supported AIDL version.
+BluetoothAudioHalVersion GetAidlInterfaceVersion();
 
 }  // namespace audio
 }  // namespace bluetooth

@@ -39,6 +39,6 @@ const SecurityClientInterface& get_security_client_interface() {
   return *mock_security_client_interface;
 }
 
-void set_security_client_interface(SecurityClientInterface* interface) {
-  mock_security_client_interface = interface;
+void set_security_client_interface(SecurityClientInterface& interface) {
+  mock_security_client_interface = &interface;
 }

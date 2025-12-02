@@ -25,6 +25,7 @@
 
 #include <cstdint>
 
+#include "bta/include/bta_pan_co.h"
 #include "test/common/mock_functions.h"
 
 // Mocked compile conditionals, if any

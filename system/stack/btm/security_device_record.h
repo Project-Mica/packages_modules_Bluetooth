@@ -18,30 +18,26 @@
 
 #pragma once
 
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/remote_version.h>
 
 #include <cstdint>
 #include <string>
 
 #include "internal_include/bt_target.h"
 #include "macros.h"
-#include "os/log.h"
 #include "stack/include/bt_device_type.h"
 #include "stack/include/bt_name.h"
 #include "stack/include/bt_octets.h"
 #include "stack/include/btm_sec_api_types.h"
 #include "stack/include/hci_error_code.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
-#include "types/remote_version_type.h"
 
 typedef struct {
   uint16_t min_conn_int;
   uint16_t max_conn_int;
   uint16_t peripheral_latency;
   uint16_t supervision_tout;
-
 } tBTM_LE_CONN_PRAMS;
 
 /* The MSB of the clock offset field indicates whether the offset is valid. */
@@ -61,8 +57,8 @@ typedef struct {
   (BTM_SEC_IN_AUTHENTICATE | BTM_SEC_IN_ENCRYPT | BTM_SEC_IN_MITM | BTM_SEC_MODE4_LEVEL4)
 typedef struct {
   uint32_t mx_proto_id;     /* Service runs over this multiplexer protocol */
-  uint32_t orig_mx_chan_id; /* Channel on the multiplexer protocol    */
-  uint32_t term_mx_chan_id; /* Channel on the multiplexer protocol    */
+  uint32_t orig_mx_chan_id; /* Channel on the multiplexer protocol */
+  uint32_t term_mx_chan_id; /* Channel on the multiplexer protocol */
   uint16_t psm;             /* L2CAP PSM value */
   uint16_t security_flags;  /* Bitmap of required security features */
   uint8_t service_id;       /* Passed in authorization callback */
@@ -74,15 +70,15 @@ typedef struct {
 typedef struct {
   Octet16 irk;   /* peer diverified identity root */
   Octet16 pltk;  /* peer long term key */
-  Octet16 pcsrk; /* peer SRK peer device used to secured sign local data  */
+  Octet16 pcsrk; /* peer SRK peer device used to secured sign local data */
 
   Octet16 lltk;  /* local long term key */
-  Octet16 lcsrk; /* local SRK peer device used to secured sign local data  */
+  Octet16 lcsrk; /* local SRK peer device used to secured sign local data */
 
   BT_OCTET8 rand;               /* random vector for LTK generation */
   uint16_t ediv;                /* LTK diversifier of this peripheral device */
-  uint16_t div;                 /* local DIV  to generate local LTK=d1(ER,DIV,0) and
-                                   CSRK=d1(ER,DIV,1)  */
+  uint16_t div;                 /* local DIV to generate local LTK=d1(ER, DIV, 0) and
+                                   CSRK=d1(ER, DIV, 1) */
   uint8_t sec_level;            /* local pairing security level */
   uint8_t key_size;             /* key size of the LTK delivered to peer device */
   uint8_t srk_sec_level;        /* security property of peer SRK for this device */
@@ -104,8 +100,7 @@ enum tBLE_RAND_ADDR_TYPE : uint8_t {
 
 class tBTM_BLE_ADDR_INFO {
 public:
-  RawAddress pseudo_addr; /* LE pseudo address of the device if different from
-                          device address  */
+  RawAddress pseudo_addr; /* LE pseudo address of the device if different from device address */
 public:
   tBLE_ADDR_TYPE AddressType() const { return ble_addr_type_; }
   void SetAddressType(tBLE_ADDR_TYPE ble_addr_type) {
@@ -202,12 +197,12 @@ struct tBTM_SEC_REC {
   tSECURITY_STATE classic_link; /* Operating state of Classic link */
   tSECURITY_STATE le_link;      /* Operating state of LE link */
 
-  tHCI_STATUS sec_status; /* Status in encryption change event  */
-  uint16_t sec_flags;     /* Current device security state      */
+  tHCI_STATUS sec_status; /* Status in encryption change event */
+  uint16_t sec_flags;     /* Current device security state */
 
   uint8_t pin_code_length; /* Length of the pin_code used for pairing */
   uint32_t required_security_flags_for_pairing;
-  uint16_t security_required; /* Security required for connection   */
+  uint16_t security_required; /* Security required for connection */
   // security callback and its argument
   tBTM_SEC_CALLBACK* p_callback;
   void* p_ref_data;
@@ -222,14 +217,13 @@ struct tBTM_SEC_REC {
                                    ** for SM over BR/EDR. */
 
   // BREDR Link Key Info
-  LinkKey link_key;      /* Device link key                    */
-  uint8_t link_key_type; /* Type of key used in pairing        */
-  uint8_t enc_key_size;  /* current link encryption key size   */
+  LinkKey link_key;      /* Device link key */
+  uint8_t link_key_type; /* Type of key used in pairing */
+  uint8_t enc_key_size;  /* current link encryption key size */
+  tBTM_BOND_TYPE bond_type; /* Whether the BR/EDR pairing was persistent or temporary */
 
   // LE Link Key Info
   tBTM_SEC_BLE_KEYS ble_keys;
-
-  tBTM_BOND_TYPE bond_type; /* bond type */
 
 public:
   bool is_device_authenticated() const { return sec_flags & BTM_SEC_AUTHENTICATED; }
@@ -289,23 +283,20 @@ public:
   bool is_bond_type_persistent() const { return bond_type == BOND_TYPE_PERSISTENT; }
   bool is_bond_type_temporary() const { return bond_type == BOND_TYPE_TEMPORARY; }
 
+  bool is_bonded(tBT_TRANSPORT transport = BT_TRANSPORT_AUTO) const;
+
   uint8_t get_encryption_key_size() const { return enc_key_size; }
 
   void increment_sign_counter(bool local);
 
   std::string ToString() const {
-    return base::StringPrintf(
-            "bredr_linkkey_known:%c,le_linkkey_known:%c,"
-            "bond_type:%s,"
-            "bredr_linkkey_type:%s,"
-            "ble_enc_key_size:%d,"
-            "bredr_authenticated:%c,le_authenticated:%c,"
-            "16_digit_key_authenticated:%c,"
-            "bredr_encrypted:%c,le_encrypted:%c",
+    return std::format(
+            "bredr_linkkey_known:{:c},le_linkkey_known:{:c},bond_type:{},bredr_linkkey_type:{},ble_"
+            "enc_key_size:{},bredr_authenticated:{:c},le_authenticated:{:c},16_digit_key_"
+            "authenticated:{:c},bredr_encrypted:{:c},le_encrypted:{:c}",
             is_link_key_known() ? 'T' : 'F', is_le_link_key_known() ? 'T' : 'F',
-            bond_type_text(bond_type).c_str(), linkkey_type_text(link_key_type).c_str(),
-            enc_key_size, is_device_authenticated() ? 'T' : 'F',
-            is_le_device_authenticated() ? 'T' : 'F',
+            bond_type_text(bond_type), linkkey_type_text(link_key_type), enc_key_size,
+            is_device_authenticated() ? 'T' : 'F', is_le_device_authenticated() ? 'T' : 'F',
             is_le_link_16_digit_key_authenticated() ? 'T' : 'F', is_device_encrypted() ? 'T' : 'F',
             is_le_device_encrypted() ? 'T' : 'F');
   }
@@ -330,16 +321,24 @@ public:
 
   bool is_device_type_has_ble() const { return device_type & BT_DEVICE_TYPE_BLE; }
 
-  bool SupportsSecureConnections() const { return remote_supports_secure_connections; }
+  bool HostSupportsSecureConnections() const { return remote_host_supports_secure_connections; }
+  bool ControllerSupportsSecureConnections() const {
+    return remote_controller_supports_secure_connections;
+  }
+
+  bool SupportsSecureConnections() const {
+    return HostSupportsSecureConnections() && ControllerSupportsSecureConnections();
+  }
 
   std::string ToString() const {
-    return base::StringPrintf(
-            "%s %6s cod:%s remote_info:%-14s sm4:0x%02x SecureConn:%c name:\"%s\""
-            "sec_prop:%s",
-            ADDRESS_TO_LOGGABLE_CSTR(bd_addr), DeviceTypeText(device_type).c_str(),
-            dev_class_text(dev_class).c_str(), remote_version_info.ToString().c_str(), sm4,
-            (remote_supports_secure_connections) ? 'T' : 'F', PRIVATE_NAME(sec_bd_name),
-            sec_rec.ToString().c_str());
+    return std::format(
+            "{} {:6s} cod:{} remote_info:{:<14s} sm4:0x{:02x} SecureConn:{:c} "
+            "name:\"{}\" sec_prop:{}, in_resolving_list: {}",
+            bd_addr, DeviceTypeText(device_type), dev_class_text(dev_class),
+            remote_version_info.ToString(), sm4,
+            remote_host_supports_secure_connections ? 'T' : 'F',
+            reinterpret_cast<char const*>(sec_bd_name), sec_rec.ToString(),
+            (ble.in_controller_list & BTM_RESOLVING_LIST_BIT) ? 'T' : 'F');
   }
 
 public:
@@ -347,17 +346,16 @@ public:
   tBTM_BLE_ADDR_INFO ble;
   BD_NAME sec_bd_name; /* User friendly name of the device. (may be
                                truncated to save space in dev_rec table) */
-  DEV_CLASS dev_class; /* DEV_CLASS of the device            */
+  DEV_CLASS dev_class; /* DEV_CLASS of the device */
   tBT_DEVICE_TYPE device_type;
 
-  uint32_t timestamp;      /* Timestamp of the last connection   */
+  uint32_t timestamp;      /* Timestamp of the last connection */
   uint16_t hci_handle;     /* Handle to BR/EDR ACL connection when exists */
   uint16_t ble_hci_handle; /* use in DUMO connection */
 
   uint16_t suggested_tx_octets; /* Recently suggested tx octets for data length
                                    extension */
   uint16_t clock_offset;        /* Latest known clock offset          */
-
   // whether the peer device can read GAP characteristics only visible in
   // "discoverable" mode
   bool can_read_discoverable{true};
@@ -370,13 +368,15 @@ public:
   bool remote_supports_hci_role_switch = false;
   bool remote_supports_bredr;
   bool remote_supports_ble;
-  bool remote_supports_secure_connections;
+  bool remote_host_supports_secure_connections;
+  bool remote_controller_supports_secure_connections;
   bool remote_feature_received = false;
 
   tREMOTE_VERSION_INFO remote_version_info;
 
-  bool role_central;  /* true if current mode is central (BLE)    */
+  bool role_central;  /* true if current mode is central (BLE) */
   bool is_originator; /* true if device is originating ACL connection */
+  bool switch_role_after_encryption; /* true if role switch must be requested after encryption */
 
   // BLE connection parameters
   tBTM_LE_CONN_PRAMS conn_params;
@@ -384,9 +384,9 @@ public:
   tBTM_SEC_REC sec_rec;
 };
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<tSECURITY_STATE> : string_formatter<tSECURITY_STATE, &security_state_text> {};
 template <>
 struct formatter<tBLE_RAND_ADDR_TYPE> : enum_formatter<tBLE_RAND_ADDR_TYPE> {};
-}  // namespace fmt
+}  // namespace std

@@ -16,24 +16,44 @@
 
 #define LOG_TAG "bluetooth-a2dp"
 
+#include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <jni.h>
+#include <nativehelper/JNIHelp.h>
+#include <nativehelper/scoped_local_ref.h>
+
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <shared_mutex>
+#include <vector>
 
 #include "btif/include/btif_av.h"
 #include "btif/include/btif_util.h"
 #include "com_android_bluetooth.h"
+#include "hardware/bluetooth.h"
 #include "hardware/bt_av.h"
 
 namespace android {
-static jmethodID method_onConnectionStateChanged;
-static jmethodID method_onAudioStateChanged;
-static jmethodID method_onCodecConfigChanged;
-static jmethodID method_isMandatoryCodecPreferred;
+
+static struct {
+  jfieldID mNativeCallback;
+} android_bluetooth_A2dpNativeInterface;
+
+static struct {
+  jmethodID onConnectionStateChanged;
+  jmethodID onAudioStateChanged;
+  jmethodID onCodecConfigChanged;
+  jmethodID onAudioDelayReported;
+  jmethodID isMandatoryCodecPreferred;
+} android_bluetooth_A2dpNativeCallback;
 
 static struct {
   jclass clazz;
   jmethodID constructor;
   jmethodID getCodecType;
+  jmethodID getExtendedCodecType;
   jmethodID getCodecPriority;
   jmethodID getSampleRate;
   jmethodID getBitsPerSample;
@@ -44,15 +64,34 @@ static struct {
   jmethodID getCodecSpecific4;
 } android_bluetooth_BluetoothCodecConfig;
 
+static struct {
+  jclass clazz;
+  jmethodID constructor;
+  jmethodID getCodecId;
+} android_bluetooth_BluetoothCodecType;
+
 static std::vector<btav_a2dp_codec_info_t> supported_codecs;
 static std::shared_timed_mutex interface_mutex;
 
 static jobject mCallbacksObj = nullptr;
 static std::shared_timed_mutex callbacks_mutex;
 
+static jobject newBluetoothCodecType(CallbackEnv& env, btav_a2dp_codec_index_t codec_type) {
+  for (auto const& codec : supported_codecs) {
+    if (codec.codec_capabilities.codec_type == codec_type) {
+      return env->NewObject(android_bluetooth_BluetoothCodecType.clazz,
+                            android_bluetooth_BluetoothCodecType.constructor, codec_type,
+                            codec.codec_id, env->NewStringUTF(codec.name.c_str()));
+    }
+  }
+
+  log::warn("unable to create BluetoothCodecStatus from codec type {}", codec_type);
+  return nullptr;
+}
+
 static void bta2dp_connection_state_callback(const RawAddress& bd_addr,
                                              btav_connection_state_t state,
-                                             const btav_error_t& /* error */) {
+                                             const btav_error_t& error) {
   log::info("{}: state: {}", bd_addr, dump_av_conn_state(state));
 
   std::shared_lock<std::shared_timed_mutex> lock(callbacks_mutex);
@@ -69,9 +108,10 @@ static void bta2dp_connection_state_callback(const RawAddress& bd_addr,
   }
 
   sCallbackEnv->SetByteArrayRegion(addr.get(), 0, sizeof(RawAddress),
-                                   reinterpret_cast<const jbyte*>(bd_addr.address));
-  sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onConnectionStateChanged, addr.get(),
-                               (jint)state);
+                                   reinterpret_cast<const jbyte*>(bd_addr.address.data()));
+  sCallbackEnv->CallVoidMethod(mCallbacksObj,
+                               android_bluetooth_A2dpNativeCallback.onConnectionStateChanged,
+                               addr.get(), (jint)state, (jint)error.error_code);
 }
 
 static void bta2dp_audio_state_callback(const RawAddress& bd_addr, btav_audio_state_t state) {
@@ -91,8 +131,10 @@ static void bta2dp_audio_state_callback(const RawAddress& bd_addr, btav_audio_st
   }
 
   sCallbackEnv->SetByteArrayRegion(addr.get(), 0, sizeof(RawAddress),
-                                   reinterpret_cast<const jbyte*>(bd_addr.address));
-  sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onAudioStateChanged, addr.get(), (jint)state);
+                                   reinterpret_cast<const jbyte*>(bd_addr.address.data()));
+  sCallbackEnv->CallVoidMethod(mCallbacksObj,
+                               android_bluetooth_A2dpNativeCallback.onAudioStateChanged, addr.get(),
+                               (jint)state);
 }
 
 static void bta2dp_audio_config_callback(
@@ -112,7 +154,8 @@ static void bta2dp_audio_config_callback(
 
   jobject codecConfigObj = sCallbackEnv->NewObject(
           android_bluetooth_BluetoothCodecConfig.clazz,
-          android_bluetooth_BluetoothCodecConfig.constructor, (jint)codec_config.codec_type,
+          android_bluetooth_BluetoothCodecConfig.constructor,
+          newBluetoothCodecType(sCallbackEnv, codec_config.codec_type),
           (jint)codec_config.codec_priority, (jint)codec_config.sample_rate,
           (jint)codec_config.bits_per_sample, (jint)codec_config.channel_mode,
           (jlong)codec_config.codec_specific_1, (jlong)codec_config.codec_specific_2,
@@ -125,10 +168,12 @@ static void bta2dp_audio_config_callback(
   for (auto const& cap : codecs_local_capabilities) {
     jobject capObj = sCallbackEnv->NewObject(
             android_bluetooth_BluetoothCodecConfig.clazz,
-            android_bluetooth_BluetoothCodecConfig.constructor, (jint)cap.codec_type,
-            (jint)cap.codec_priority, (jint)cap.sample_rate, (jint)cap.bits_per_sample,
-            (jint)cap.channel_mode, (jlong)cap.codec_specific_1, (jlong)cap.codec_specific_2,
-            (jlong)cap.codec_specific_3, (jlong)cap.codec_specific_4);
+            android_bluetooth_BluetoothCodecConfig.constructor,
+            newBluetoothCodecType(sCallbackEnv, cap.codec_type), (jint)cap.codec_priority,
+            (jint)cap.sample_rate, (jint)cap.bits_per_sample, (jint)cap.channel_mode,
+            (jlong)cap.codec_specific_1, (jlong)cap.codec_specific_2, (jlong)cap.codec_specific_3,
+            (jlong)cap.codec_specific_4);
+
     sCallbackEnv->SetObjectArrayElement(local_capabilities_array, i++, capObj);
     sCallbackEnv->DeleteLocalRef(capObj);
   }
@@ -140,10 +185,11 @@ static void bta2dp_audio_config_callback(
   for (auto const& cap : codecs_selectable_capabilities) {
     jobject capObj = sCallbackEnv->NewObject(
             android_bluetooth_BluetoothCodecConfig.clazz,
-            android_bluetooth_BluetoothCodecConfig.constructor, (jint)cap.codec_type,
-            (jint)cap.codec_priority, (jint)cap.sample_rate, (jint)cap.bits_per_sample,
-            (jint)cap.channel_mode, (jlong)cap.codec_specific_1, (jlong)cap.codec_specific_2,
-            (jlong)cap.codec_specific_3, (jlong)cap.codec_specific_4);
+            android_bluetooth_BluetoothCodecConfig.constructor,
+            newBluetoothCodecType(sCallbackEnv, cap.codec_type), (jint)cap.codec_priority,
+            (jint)cap.sample_rate, (jint)cap.bits_per_sample, (jint)cap.channel_mode,
+            (jlong)cap.codec_specific_1, (jlong)cap.codec_specific_2, (jlong)cap.codec_specific_3,
+            (jlong)cap.codec_specific_4);
     sCallbackEnv->SetObjectArrayElement(selectable_capabilities_array, i++, capObj);
     sCallbackEnv->DeleteLocalRef(capObj);
   }
@@ -155,11 +201,11 @@ static void bta2dp_audio_config_callback(
     return;
   }
   sCallbackEnv->SetByteArrayRegion(addr.get(), 0, RawAddress::kLength,
-                                   reinterpret_cast<const jbyte*>(bd_addr.address));
+                                   reinterpret_cast<const jbyte*>(bd_addr.address.data()));
 
-  sCallbackEnv->CallVoidMethod(mCallbacksObj, method_onCodecConfigChanged, addr.get(),
-                               codecConfigObj, local_capabilities_array,
-                               selectable_capabilities_array);
+  sCallbackEnv->CallVoidMethod(
+          mCallbacksObj, android_bluetooth_A2dpNativeCallback.onCodecConfigChanged, addr.get(),
+          codecConfigObj, local_capabilities_array, selectable_capabilities_array);
 }
 
 static bool bta2dp_mandatory_codec_preferred_callback(const RawAddress& bd_addr) {
@@ -178,9 +224,32 @@ static bool bta2dp_mandatory_codec_preferred_callback(const RawAddress& bd_addr)
     return false;
   }
   sCallbackEnv->SetByteArrayRegion(addr.get(), 0, RawAddress::kLength,
-                                   reinterpret_cast<const jbyte*>(bd_addr.address));
-  return sCallbackEnv->CallBooleanMethod(mCallbacksObj, method_isMandatoryCodecPreferred,
-                                         addr.get());
+                                   reinterpret_cast<const jbyte*>(bd_addr.address.data()));
+  return sCallbackEnv->CallBooleanMethod(
+          mCallbacksObj, android_bluetooth_A2dpNativeCallback.isMandatoryCodecPreferred,
+          addr.get());
+}
+
+static void bta2dp_audio_delay_reported_callback(const RawAddress& bd_addr, int delay) {
+  log::info("bd_addr={} delay={}", bd_addr, delay);
+
+  std::shared_lock<std::shared_timed_mutex> lock(callbacks_mutex);
+  CallbackEnv sCallbackEnv(__func__);
+  if (!sCallbackEnv.valid() || mCallbacksObj == nullptr) {
+    return;
+  }
+
+  ScopedLocalRef<jbyteArray> addr(sCallbackEnv.get(),
+                                  sCallbackEnv->NewByteArray(RawAddress::kLength));
+  if (!addr.get()) {
+    log::error("Fail to new jbyteArray bd addr");
+    return;
+  }
+  sCallbackEnv->SetByteArrayRegion(addr.get(), 0, RawAddress::kLength,
+                                   reinterpret_cast<const jbyte*>(bd_addr.address.data()));
+  sCallbackEnv->CallVoidMethod(mCallbacksObj,
+                               android_bluetooth_A2dpNativeCallback.onAudioDelayReported,
+                               addr.get(), (jint)delay);
 }
 
 static btav_source_callbacks_t sBluetoothA2dpCallbacks = {
@@ -189,6 +258,7 @@ static btav_source_callbacks_t sBluetoothA2dpCallbacks = {
         bta2dp_audio_state_callback,
         bta2dp_audio_config_callback,
         bta2dp_mandatory_codec_preferred_callback,
+        bta2dp_audio_delay_reported_callback,
 };
 
 static std::vector<btav_a2dp_codec_config_t> prepareCodecPreferences(
@@ -205,6 +275,7 @@ static std::vector<btav_a2dp_codec_config_t> prepareCodecPreferences(
       log::error("Invalid BluetoothCodecConfig instance");
       continue;
     }
+
     jint codecType =
             env->CallIntMethod(jcodecConfig, android_bluetooth_BluetoothCodecConfig.getCodecType);
     jint codecPriority = env->CallIntMethod(
@@ -257,7 +328,8 @@ static void initNative(JNIEnv* env, jobject object, jint maxConnectedAudioDevice
     mCallbacksObj = nullptr;
   }
 
-  if ((mCallbacksObj = env->NewGlobalRef(object)) == nullptr) {
+  if ((mCallbacksObj = env->NewGlobalRef(env->GetObjectField(
+               object, android_bluetooth_A2dpNativeInterface.mNativeCallback))) == nullptr) {
     log::error("Failed to allocate Global Ref for A2DP Callbacks");
     return;
   }
@@ -266,6 +338,13 @@ static void initNative(JNIEnv* env, jobject object, jint maxConnectedAudioDevice
           (jclass)env->NewGlobalRef(env->FindClass("android/bluetooth/BluetoothCodecConfig"));
   if (android_bluetooth_BluetoothCodecConfig.clazz == nullptr) {
     log::error("Failed to allocate Global Ref for BluetoothCodecConfig class");
+    return;
+  }
+
+  android_bluetooth_BluetoothCodecType.clazz =
+          (jclass)env->NewGlobalRef(env->FindClass("android/bluetooth/BluetoothCodecType"));
+  if (android_bluetooth_BluetoothCodecType.clazz == nullptr) {
+    log::error("Failed to allocate Global Ref for BluetoothCodecType class");
     return;
   }
 
@@ -305,23 +384,8 @@ static void cleanupNative(JNIEnv* env, jobject /* object */) {
 }
 
 static jobjectArray getSupportedCodecTypesNative(JNIEnv* env) {
-  jclass android_bluetooth_BluetoothCodecType_clazz =
-          (jclass)env->NewGlobalRef(env->FindClass("android/bluetooth/BluetoothCodecType"));
-  if (android_bluetooth_BluetoothCodecType_clazz == nullptr) {
-    log::error("Failed to allocate Global Ref for BluetoothCodecType class");
-    return nullptr;
-  }
-
-  jmethodID init = env->GetMethodID(android_bluetooth_BluetoothCodecType_clazz, "<init>",
-                                    "(IJLjava/lang/String;)V");
-
-  if (init == nullptr) {
-    log::error("Failed to find method <init> of BluetoothCodecType class");
-    return nullptr;
-  }
-
   jobjectArray result = env->NewObjectArray(supported_codecs.size(),
-                                            android_bluetooth_BluetoothCodecType_clazz, nullptr);
+                                            android_bluetooth_BluetoothCodecType.clazz, nullptr);
 
   if (result == nullptr) {
     log::error("Failed to allocate result array of BluetoothCodecType");
@@ -329,10 +393,12 @@ static jobjectArray getSupportedCodecTypesNative(JNIEnv* env) {
   }
 
   for (size_t index = 0; index < supported_codecs.size(); index++) {
-    jobject codec_type = env->NewObject(
-            android_bluetooth_BluetoothCodecType_clazz, init,
-            (jint)supported_codecs[index].codec_type, (jlong)supported_codecs[index].codec_id,
-            env->NewStringUTF(supported_codecs[index].codec_name.c_str()));
+    uint64_t codec_id = static_cast<uint64_t>(supported_codecs[index].codec_id);
+    jobject codec_type = env->NewObject(android_bluetooth_BluetoothCodecType.clazz,
+                                        android_bluetooth_BluetoothCodecType.constructor,
+                                        (jint)supported_codecs[index].codec_capabilities.codec_type,
+                                        (jlong)codec_id,
+                                        env->NewStringUTF(supported_codecs[index].name.c_str()));
     env->SetObjectArrayElement(result, index, codec_type);
   }
 
@@ -347,8 +413,7 @@ static jboolean connectA2dpNative(JNIEnv* env, jobject /* object */, jbyteArray 
     return JNI_FALSE;
   }
 
-  RawAddress bd_addr;
-  bd_addr.FromOctets(reinterpret_cast<const uint8_t*>(addr));
+  RawAddress bd_addr = RawAddress::FromOctets(reinterpret_cast<const uint8_t*>(addr));
 
   log::info("{}", bd_addr);
   bt_status_t status = btif_av_source_connect(bd_addr);
@@ -367,8 +432,7 @@ static jboolean disconnectA2dpNative(JNIEnv* env, jobject /* object */, jbyteArr
     return JNI_FALSE;
   }
 
-  RawAddress bd_addr;
-  bd_addr.FromOctets(reinterpret_cast<const uint8_t*>(addr));
+  RawAddress bd_addr = RawAddress::FromOctets(reinterpret_cast<const uint8_t*>(addr));
 
   log::info("{}", bd_addr);
   bt_status_t status = btif_av_source_disconnect(bd_addr);
@@ -384,10 +448,10 @@ static jboolean setSilenceDeviceNative(JNIEnv* env, jobject /* object */, jbyteA
   std::shared_lock<std::shared_timed_mutex> lock(interface_mutex);
 
   jbyte* addr = env->GetByteArrayElements(address, nullptr);
-  RawAddress bd_addr = RawAddress::kEmpty;
-  if (addr) {
-    bd_addr.FromOctets(reinterpret_cast<const uint8_t*>(addr));
-  }
+
+  RawAddress bd_addr = addr ? RawAddress::FromOctets(reinterpret_cast<const uint8_t*>(addr))
+                            : RawAddress::kEmpty;
+
   if (bd_addr == RawAddress::kEmpty) {
     return JNI_FALSE;
   }
@@ -405,10 +469,9 @@ static jboolean setActiveDeviceNative(JNIEnv* env, jobject /* object */, jbyteAr
   std::shared_lock<std::shared_timed_mutex> lock(interface_mutex);
 
   jbyte* addr = env->GetByteArrayElements(address, nullptr);
-  RawAddress bd_addr = RawAddress::kEmpty;
-  if (addr) {
-    bd_addr.FromOctets(reinterpret_cast<const uint8_t*>(addr));
-  }
+
+  RawAddress bd_addr = addr ? RawAddress::FromOctets(reinterpret_cast<const uint8_t*>(addr))
+                            : RawAddress::kEmpty;
 
   log::info("{}", bd_addr);
   bt_status_t status = btif_av_source_set_active_device(bd_addr);
@@ -428,10 +491,10 @@ static jboolean setCodecConfigPreferenceNative(JNIEnv* env, jobject object, jbyt
     return JNI_FALSE;
   }
 
-  RawAddress bd_addr;
-  bd_addr.FromOctets(reinterpret_cast<const uint8_t*>(addr));
+  RawAddress bd_addr = RawAddress::FromOctets(reinterpret_cast<const uint8_t*>(addr));
   std::vector<btav_a2dp_codec_config_t> codec_preferences =
           prepareCodecPreferences(env, object, codecConfigArray);
+
   log::info("{}: {}", bd_addr, btav_a2dp_codec_config_t::PrintCodecs(codec_preferences));
   bt_status_t status = btif_av_source_set_codec_config_preference(bd_addr, codec_preferences);
   if (status != BT_STATUS_SUCCESS) {
@@ -464,20 +527,35 @@ int register_com_android_bluetooth_a2dp(JNIEnv* env) {
   }
 
   const JNIJavaMethod javaMethods[] = {
-          {"onConnectionStateChanged", "([BI)V", &method_onConnectionStateChanged},
-          {"onAudioStateChanged", "([BI)V", &method_onAudioStateChanged},
+          {"onConnectionStateChanged", "([BII)V",
+           &android_bluetooth_A2dpNativeCallback.onConnectionStateChanged},
+          {"onAudioStateChanged", "([BI)V",
+           &android_bluetooth_A2dpNativeCallback.onAudioStateChanged},
           {"onCodecConfigChanged",
            "([BLandroid/bluetooth/BluetoothCodecConfig;"
            "[Landroid/bluetooth/BluetoothCodecConfig;"
            "[Landroid/bluetooth/BluetoothCodecConfig;)V",
-           &method_onCodecConfigChanged},
-          {"isMandatoryCodecPreferred", "([B)Z", &method_isMandatoryCodecPreferred},
+           &android_bluetooth_A2dpNativeCallback.onCodecConfigChanged},
+          {"onAudioDelayReported", "([BI)V",
+           &android_bluetooth_A2dpNativeCallback.onAudioDelayReported},
+          {"isMandatoryCodecPreferred", "([B)Z",
+           &android_bluetooth_A2dpNativeCallback.isMandatoryCodecPreferred},
   };
-  GET_JAVA_METHODS(env, "com/android/bluetooth/a2dp/A2dpNativeInterface", javaMethods);
+  GET_JAVA_METHODS(env, "com/android/bluetooth/a2dp/A2dpNativeCallback", javaMethods);
+
+  jclass jniA2dpNativeInterfaceClass =
+          env->FindClass("com/android/bluetooth/a2dp/A2dpNativeInterface");
+  android_bluetooth_A2dpNativeInterface.mNativeCallback =
+          env->GetFieldID(jniA2dpNativeInterfaceClass, "mNativeCallback",
+                          "Lcom/android/bluetooth/a2dp/A2dpNativeCallback;");
+  env->DeleteLocalRef(jniA2dpNativeInterfaceClass);
 
   const JNIJavaMethod codecConfigCallbacksMethods[] = {
-          {"<init>", "(IIIIIJJJJ)V", &android_bluetooth_BluetoothCodecConfig.constructor},
+          {"<init>", "(Landroid/bluetooth/BluetoothCodecType;IIIIJJJJ)V",
+           &android_bluetooth_BluetoothCodecConfig.constructor},
           {"getCodecType", "()I", &android_bluetooth_BluetoothCodecConfig.getCodecType},
+          {"getExtendedCodecType", "()Landroid/bluetooth/BluetoothCodecType;",
+           &android_bluetooth_BluetoothCodecConfig.getExtendedCodecType},
           {"getCodecPriority", "()I", &android_bluetooth_BluetoothCodecConfig.getCodecPriority},
           {"getSampleRate", "()I", &android_bluetooth_BluetoothCodecConfig.getSampleRate},
           {"getBitsPerSample", "()I", &android_bluetooth_BluetoothCodecConfig.getBitsPerSample},
@@ -488,6 +566,12 @@ int register_com_android_bluetooth_a2dp(JNIEnv* env) {
           {"getCodecSpecific4", "()J", &android_bluetooth_BluetoothCodecConfig.getCodecSpecific4},
   };
   GET_JAVA_METHODS(env, "android/bluetooth/BluetoothCodecConfig", codecConfigCallbacksMethods);
+
+  const JNIJavaMethod bluetoothCodecTypeMethods[] = {
+          {"<init>", "(IJLjava/lang/String;)V", &android_bluetooth_BluetoothCodecType.constructor},
+          {"getCodecId", "()J", &android_bluetooth_BluetoothCodecType.getCodecId},
+  };
+  GET_JAVA_METHODS(env, "android/bluetooth/BluetoothCodecType", bluetoothCodecTypeMethods);
 
   return 0;
 }

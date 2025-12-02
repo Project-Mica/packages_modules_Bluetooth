@@ -25,14 +25,12 @@
 
 #include <aaudio/AAudio.h>
 #include <bluetooth/log.h>
-#include <utils/StrongPointer.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <thread>
 
-#include "internal_include/bt_target.h"
-
-using namespace android;
 using namespace bluetooth;
 
 typedef struct {
@@ -49,16 +47,16 @@ constexpr float kMaxTrackGain = 1.0f;
 // Minimum track gain that can be set.
 constexpr float kMinTrackGain = 0.0f;
 
-struct AudioEngine {
+static struct AudioEngine {
   int trackFreq = 0;
   int channelCount = 0;
   std::thread* thread = nullptr;
   void* trackHandle = nullptr;
 } s_AudioEngine;
 
-void ErrorCallback(AAudioStream* stream, void* userdata, aaudio_result_t error);
+static void ErrorCallback(AAudioStream* stream, void* userdata, aaudio_result_t error);
 
-void BtifAvrcpAudioErrorHandle() {
+static void BtifAvrcpAudioErrorHandle() {
   AAudioStreamBuilder* builder;
   AAudioStream* stream;
 
@@ -77,14 +75,14 @@ void BtifAvrcpAudioErrorHandle() {
 
   trackHolder->stream = stream;
 
-  if (trackHolder != NULL && trackHolder->stream != NULL) {
+  if (trackHolder != nullptr && trackHolder->stream != NULL) {
     log::debug("AAudio Error handle: restart A2dp Sink AudioTrack");
     AAudioStream_requestStart(trackHolder->stream);
   }
   s_AudioEngine.thread = nullptr;
 }
 
-void ErrorCallback(AAudioStream* /* stream */, void* /* userdata */, aaudio_result_t error) {
+static void ErrorCallback(AAudioStream* /* stream */, void* /* userdata */, aaudio_result_t error) {
   if (error == AAUDIO_ERROR_DISCONNECTED) {
     if (s_AudioEngine.thread == nullptr) {
       s_AudioEngine.thread = new std::thread(BtifAvrcpAudioErrorHandle);

@@ -1,5 +1,5 @@
 /*
- * Copyright 2022 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,14 +17,14 @@
 
 #include "metrics/metrics.h"
 
+#include <base/files/file_util.h>
+#include <base/strings/string_util.h>
 #include <bluetooth/log.h>
 #include <metrics/structured_events.h>
 
 #include "common/time_util.h"
 #include "metrics/chromeos/metrics_allowlist.h"
 #include "metrics/chromeos/metrics_event.h"
-#include "metrics/utils.h"
-#include "os/log.h"
 
 namespace bluetooth {
 namespace metrics {
@@ -33,6 +33,21 @@ static constexpr uint32_t DEVICE_MAJOR_CLASS_MASK = 0x1F00;
 static constexpr uint32_t DEVICE_MAJOR_CLASS_BIT_OFFSET = 8;
 static constexpr uint32_t DEVICE_CATEGORY_MASK = 0xFFC0;
 static constexpr uint32_t DEVICE_CATEGORY_BIT_OFFSET = 6;
+
+namespace {
+
+// The path to the kernel's boot_id.
+const char kBootIdPath[] = "/proc/sys/kernel/random/boot_id";
+
+static bool GetBootId(std::string* boot_id) {
+  if (!base::ReadFileToString(base::FilePath(kBootIdPath), boot_id)) {
+    return false;
+  }
+  base::TrimWhitespaceASCII(*boot_id, base::TRIM_TRAILING, boot_id);
+  return true;
+}
+
+}  // namespace
 
 void LogMetricsAdapterStateChanged(uint32_t state) {
   int64_t adapter_state;
@@ -307,6 +322,51 @@ void LogMetricsSuspendIdState(uint32_t state) {
           .SetBootId(boot_id)
           .SetSystemTime(boot_time)
           .SetSuspendIdState(suspend_id_state)
+          .Record();
+}
+
+void LogMetricsLLPrivacyState(uint32_t llp_state, uint32_t rpa_state) {
+  int64_t ll_privacy_state = 0;
+  int64_t addr_privacy_state = 0;
+  int64_t boot_time;
+  std::string boot_id;
+
+  if (!GetBootId(&boot_id)) {
+    return;
+  }
+
+  boot_time = bluetooth::common::time_get_os_boottime_us();
+
+  ll_privacy_state = (int64_t)ToLLPrivacyState(llp_state);
+  addr_privacy_state = (int64_t)ToAddressPrivacyState(rpa_state);
+  log::debug("LLPrivacyState: {}, {}, {}, {}", boot_id, boot_time, ll_privacy_state,
+             addr_privacy_state);
+
+  ::metrics::structured::events::bluetooth::BluetoothLLPrivacyState()
+          .SetBootId(boot_id)
+          .SetSystemTime(boot_time)
+          .SetLLPrivacyState(ll_privacy_state)
+          .SetAddressPrivacyState(addr_privacy_state)
+          .Record();
+}
+
+void LogMetricMmcTranscodeRttStats(int maximum_rtt, double mean_rtt, int num_requests,
+                                   int codec_type) {
+  std::string boot_id;
+
+  if (!GetBootId(&boot_id)) {
+    return;
+  }
+
+  log::debug("MmcTranscodeRttStats: {}, {}, {:f}, {}, {}", boot_id, maximum_rtt, mean_rtt,
+             num_requests, codec_type);
+
+  ::metrics::structured::events::bluetooth::BluetoothMmcTranscodeRtt()
+          .SetBootId(boot_id)
+          .SetMaximumRtt(maximum_rtt)
+          .SetMeanRtt(mean_rtt)
+          .SetNumRequests(num_requests)
+          .SetCodecType(codec_type)
           .Record();
 }
 

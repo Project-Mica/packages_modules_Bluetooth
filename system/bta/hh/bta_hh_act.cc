@@ -25,23 +25,32 @@
 #define LOG_TAG "bt_bta_hh"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+#include <bluetooth/types/bt_transport.h>
 #include <com_android_bluetooth_flags.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "bta/hh/bta_hh_int.h"
 #include "bta/include/bta_hh_api.h"
 #include "bta/include/bta_hh_co.h"
 #include "bta/sys/bta_sys.h"
+#include "bta_api.h"
+#include "bta_gatt_api.h"
 #include "osi/include/allocator.h"
+#include "sdp_device_id.h"
+#include "sdp_status.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/btm_client_interface.h"
 #include "stack/include/btm_log_history.h"
 #include "stack/include/hiddefs.h"
 #include "stack/include/hidh_api.h"
 #include "stack/include/sdp_api.h"
-#include "types/raw_address.h"
+#include "stack/sdp/sdp_discovery_db.h"
 
 using namespace bluetooth::legacy::stack::sdp;
 using namespace bluetooth;
@@ -377,57 +386,48 @@ static void bta_hh_start_sdp(tBTA_HH_DEV_CB* p_cb) {
  ******************************************************************************/
 void bta_hh_sdp_cmpl(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
   log::assert_that(p_data != nullptr, "assert failed: p_data != nullptr");
-
-  tBTA_HH_CONN conn_dat;
   tBTA_HH_STATUS status = p_data->status;
-
-  log::verbose("status 0x{:2X}", p_data->status);
-
-  /* initialize call back data */
-  memset((void*)&conn_dat, 0, sizeof(tBTA_HH_CONN));
-  conn_dat.handle = p_cb->hid_handle;
-  conn_dat.link_spec = p_cb->link_spec;
 
   /* if SDP compl success */
   if (status == BTA_HH_OK) {
     /* not incoming connection doing SDP, initiate a HID connection */
     if (!p_cb->incoming_conn) {
-      tHID_STATUS ret;
-
       /* open HID connection */
-      ret = HID_HostOpenDev(p_cb->hid_handle);
-      log::verbose("HID_HostOpenDev returned={}", ret);
+      tHID_STATUS ret = HID_HostOpenDev(p_cb->hid_handle);
       if (ret == HID_SUCCESS || ret == HID_ERR_ALREADY_CONN) {
+        log::verbose("HID_HostOpenDev returned={}", hid_status_text(ret));
         status = BTA_HH_OK;
       } else if (ret == HID_ERR_CONN_IN_PROCESS) {
-        /* Connection already in progress, return from here, SDP
-         * will be performed after connection is completed.
-         */
-        log::verbose("connection already in progress");
+        /* Connection already in progress, return from here, SDP will be performed after connection
+         * is completed */
+        log::debug("connection already in progress for {}", p_cb->link_spec);
         return;
       } else {
-        log::verbose("HID_HostOpenDev failed: Status 0x{:2X}", ret);
+        log::warn("HID_HostOpenDev failed: Status {}", hid_status_text(ret));
         /* open fail, remove device from management device list */
         HID_HostRemoveDev(p_cb->hid_handle);
         status = BTA_HH_ERR;
       }
-    } else /* incoming connection SDP finish */
-    {
+    } else { // incoming connection SDP finished
       bta_hh_sm_execute(p_cb, BTA_HH_OPEN_CMPL_EVT, NULL);
     }
+  } else {
+    log::warn("{} status {}", p_cb->link_spec, bta_hh_status_text(p_data->status));
   }
 
   if (status != BTA_HH_OK) {
-    /* Check if this was incoming connection request  from an unknown device
-     * and connection failed due to missing HID Device SDP UUID
-     * In above condition, disconnect the link as well as remove the
-     * device from list of HID devices
-     */
-    if ((status == BTA_HH_ERR_SDP) && (p_cb->incoming_conn) && (p_cb->app_id == 0)) {
-      log::error("SDP failed for  incoming conn hndl:{}", p_cb->incoming_hid_handle);
+    log::warn("SDP failed for {} status:{} incoming:{}, conn hndl:{}, app_id:{}", p_cb->link_spec,
+              bta_hh_status_text(status), p_cb->incoming_conn, p_cb->incoming_hid_handle,
+              p_cb->app_id);
+    /* Check if this was incoming connection request from an unknown device and connection failed
+     * due to missing HID Device SDP UUID. In such condition, disconnect the link as well as remove
+     * the device from list of HID devices */
+    if (status == BTA_HH_ERR_SDP && p_cb->incoming_conn && p_cb->app_id == 0) {
       HID_HostRemoveDev(p_cb->incoming_hid_handle);
     }
-    conn_dat.status = status;
+
+    tBTA_HH_CONN conn_dat = {
+            .link_spec = p_cb->link_spec, .status = status, .handle = p_cb->hid_handle};
     (*bta_hh_cb.p_cback)(BTA_HH_OPEN_EVT, (tBTA_HH*)&conn_dat);
 
     /* move state machine W4_CONN ->IDLE */
@@ -442,7 +442,6 @@ void bta_hh_sdp_cmpl(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
   }
   p_cb->incoming_conn = false;
   p_cb->incoming_hid_handle = BTA_HH_INVALID_HANDLE;
-  return;
 }
 
 /*******************************************************************************
@@ -457,31 +456,56 @@ void bta_hh_sdp_cmpl(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
  *
  ******************************************************************************/
 static void bta_hh_bredr_conn(tBTA_HH_DEV_CB* p_cb) {
-  /* If previously virtually cabled device */
-  if (p_cb->app_id) {
-    tBTA_HH_DATA bta_hh_data = {};
-    bta_hh_data.status = BTA_HH_OK;
-
-    log::verbose("skip SDP for known devices");
-
-    if (p_cb->hid_handle == BTA_HH_INVALID_HANDLE) {
-      uint8_t hdl;
-      if (HID_HostAddDev(p_cb->link_spec.addrt.bda, p_cb->attr_mask, &hdl) == HID_SUCCESS) {
-        /* update device CB with newly register device handle */
-        bta_hh_add_device_to_list(p_cb, hdl, p_cb->attr_mask, nullptr, p_cb->sub_class,
-                                  p_cb->dscp_info.ssr_max_latency, p_cb->dscp_info.ssr_min_tout,
-                                  p_cb->app_id);
-        /* update cb_index[] map */
-        bta_hh_cb.cb_index[hdl] = p_cb->index;
-      } else {
-        bta_hh_data.status = BTA_HH_ERR_NO_RES;
-      }
-    }
-
-    bta_hh_sm_execute(p_cb, BTA_HH_SDP_CMPL_EVT, &bta_hh_data);
-  } else { /* First time connection, start SDP */
+  if (p_cb->app_id == 0) {
+    log::debug("Starting SDP for new device {}", p_cb->link_spec);
     bta_hh_start_sdp(p_cb);
+    return;
   }
+
+  tBTA_HH_DATA bta_hh_data = {.status = BTA_HH_OK};
+  if (p_cb->hid_handle != BTA_HH_INVALID_HANDLE) {
+    log::warn("Already connected to {}, handle: {}", p_cb->link_spec, p_cb->hid_handle);
+    bta_hh_sm_execute(p_cb, BTA_HH_SDP_CMPL_EVT, &bta_hh_data);
+    return;
+  }
+
+  log::verbose("Reconnecting to {} app_id: {}", p_cb->link_spec, p_cb->app_id);
+  uint8_t hdl;
+  if (HID_HostAddDev(p_cb->link_spec.addrt.bda, p_cb->attr_mask, &hdl) == HID_SUCCESS) {
+    /* Update device CB with newly register device handle */
+    bta_hh_add_device_to_list(p_cb, hdl, p_cb->attr_mask, nullptr, p_cb->sub_class,
+                              p_cb->dscp_info.ssr_max_latency, p_cb->dscp_info.ssr_min_tout,
+                              p_cb->app_id);
+    bta_hh_cb.cb_index[hdl] = p_cb->index;
+  } else {
+    bta_hh_data.status = BTA_HH_ERR_NO_RES;
+    log::warn("Failed to initiated connection to {}", p_cb->link_spec);
+  }
+
+  bta_hh_sm_execute(p_cb, BTA_HH_SDP_CMPL_EVT, &bta_hh_data);
+}
+
+/*******************************************************************************
+ *
+ * Function         bta_hh_le_connect_upgrade
+ *
+ * Description      Upgrade ongoing LE background connection to direct
+ *                  connection. This function is called only in
+ *                  BTA_HH_W4_CONN_ST state.
+ *
+ * Returns          void
+ *
+ ******************************************************************************/
+void bta_hh_connect_upgrade(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
+  const tBTA_HH_API_CONN& api_conn = p_data->api_conn;
+  if (api_conn.link_spec.transport != BT_TRANSPORT_LE || !api_conn.direct) {
+    log::info("Already connecting to {}", api_conn.link_spec);
+    return;
+  }
+
+  log::info("Upgrading to direct connection {}", api_conn.link_spec);
+  p_cb->mode = p_data->api_conn.mode;
+  bta_hh_le_open_conn(p_cb, true);
 }
 
 /*******************************************************************************
@@ -498,7 +522,7 @@ void bta_hh_connect(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
 
   // Initiate HID host connection
   if (p_cb->link_spec.transport == BT_TRANSPORT_LE) {
-    bta_hh_le_open_conn(p_cb);
+    bta_hh_le_open_conn(p_cb, p_data->api_conn.direct);
   } else {
     bta_hh_bredr_conn(p_cb);
   }
@@ -569,9 +593,8 @@ void bta_hh_open_cmpl_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
   conn.app_id = p_cb->app_id;
 
   BTM_LogHistory(kBtmLogTag, p_cb->link_spec.addrt.bda, "Opened",
-                 base::StringPrintf("%s initiator:%s",
-                                    bt_transport_text(p_cb->link_spec.transport).c_str(),
-                                    (p_cb->incoming_conn) ? "remote" : "local"));
+                 std::format("{} initiator:{}", bt_transport_text(p_cb->link_spec.transport),
+                             (p_cb->incoming_conn) ? "remote" : "local"));
 
   if (p_cb->link_spec.transport != BT_TRANSPORT_LE) {
     /* inform role manager */
@@ -636,7 +659,7 @@ void bta_hh_open_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
  * Returns          void
  *
  ******************************************************************************/
-void bta_hh_data_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
+void bta_hh_data_act(tBTA_HH_DEV_CB* /*p_cb*/, const tBTA_HH_DATA* p_data) {
   BT_HDR* pdata = p_data->hid_cback.p_data;
   uint8_t* p_rpt = (uint8_t*)(pdata + 1) + pdata->offset;
 
@@ -834,14 +857,12 @@ void bta_hh_close_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
   disc_dat.handle = p_cb->hid_handle;
   disc_dat.status = to_bta_hh_status(p_data->hid_cback.data);
 
-  std::string overlay_fail = base::StringPrintf(
-          "%s %s %s", (l2cap_conn_fail) ? "l2cap_conn_fail" : "",
-          (l2cap_req_fail) ? "l2cap_req_fail" : "", (l2cap_cfg_fail) ? "l2cap_cfg_fail" : "");
-  BTM_LogHistory(
-          kBtmLogTag, p_cb->link_spec.addrt.bda, "Closed",
-          base::StringPrintf("%s reason %s %s",
+  BTM_LogHistory(kBtmLogTag, p_cb->link_spec.addrt.bda, "Closed",
+                 std::format("{} reason {} {} {} {}",
                              (p_cb->link_spec.transport == BT_TRANSPORT_LE) ? "le" : "classic",
-                             hid_status_text(hid_status).c_str(), overlay_fail.c_str()));
+                             hid_status_text(hid_status), l2cap_conn_fail ? "l2cap_conn_fail" : "",
+                             l2cap_req_fail ? "l2cap_req_fail" : "",
+                             l2cap_cfg_fail ? "l2cap_cfg_fail" : ""));
 
   /* inform role manager */
   bta_sys_conn_close(BTA_ID_HH, p_cb->app_id, p_cb->link_spec.addrt.bda);
@@ -920,12 +941,6 @@ void bta_hh_maint_dev_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
       /* initialize callback data */
       if (p_cb->hid_handle == BTA_HH_INVALID_HANDLE) {
         tBT_TRANSPORT transport = p_data->api_maintdev.link_spec.transport;
-        if (!com::android::bluetooth::flags::allow_switching_hid_and_hogp()) {
-          transport = get_btm_client_interface().ble.BTM_UseLeLink(
-                              p_data->api_maintdev.link_spec.addrt.bda)
-                              ? BT_TRANSPORT_LE
-                              : BT_TRANSPORT_BR_EDR;
-        }
         if (transport == BT_TRANSPORT_LE) {
           p_cb->link_spec.transport = BT_TRANSPORT_LE;
           dev_info.handle = bta_hh_le_add_device(p_cb, p_dev_info);
@@ -978,12 +993,15 @@ void bta_hh_maint_dev_act(tBTA_HH_DEV_CB* p_cb, const tBTA_HH_DATA* p_data) {
 
           /* remove from known device list in BTA */
           bta_hh_clean_up_kdev(p_cb);
+        } else {
+          log::warn("Failed to remove device {}", dev_info.link_spec);
+          bta_hh_clean_up_kdev(p_cb);
         }
       }
       break;
 
     default:
-      log::verbose("invalid command");
+      log::warn("Invalid command {} for device {}", p_dev_info->sub_event, p_dev_info->link_spec);
       break;
   }
 

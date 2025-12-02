@@ -23,17 +23,18 @@
 #pragma once
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/uuid.h>
 #include <stdint.h>
 
 #include <bit>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
 #include <vector>
 
-#include "bluetooth/uuid.h"
 #include "bta/include/bta_le_audio_uuids.h"
 #include "osi/include/alarm.h"
 #include "stack/include/bt_types.h"
@@ -56,6 +57,7 @@ namespace bluetooth::le_audio {
 
 enum class DsaMode { DISABLED = 0, ACL, ISO_SW, ISO_HW };
 typedef std::vector<DsaMode> DsaModes;
+std::ostream& operator<<(std::ostream& os, const DsaMode& mode);
 
 namespace uuid {
 /* CAP service
@@ -72,6 +74,8 @@ static const bluetooth::Uuid kPublishedAudioCapabilityServiceUuid =
 static const bluetooth::Uuid kAudioStreamControlServiceUuid = bluetooth::Uuid::From16Bit(0x184E);
 
 static const bluetooth::Uuid kTelephonyMediaAudioServiceUuid = bluetooth::Uuid::From16Bit(0x1855);
+
+static const bluetooth::Uuid kGamingAudioServiceUuid = bluetooth::Uuid::From16Bit(0x1858);
 
 /* Published Audio Capabilities Service Characteristics */
 static const bluetooth::Uuid kSinkPublishedAudioCapabilityCharacteristicUuid =
@@ -98,6 +102,13 @@ static const bluetooth::Uuid kAudioStreamEndpointControlPointCharacteristicUuid 
 /* Telephony and Media Audio Service Characteristics */
 static const bluetooth::Uuid kTelephonyMediaAudioProfileRoleCharacteristicUuid =
         bluetooth::Uuid::From16Bit(0x2B51);
+
+/* Gaming Audio Service Characteristics */
+static const bluetooth::Uuid kRoleCharacteristicUuid = bluetooth::Uuid::From16Bit(0x2C00);
+static const bluetooth::Uuid kUnicastGameGatewayCharacteristicUuid =
+        bluetooth::Uuid::From16Bit(0x2C01);
+static const bluetooth::Uuid kUnicastGameTerminalCharacteristicUuid =
+        bluetooth::Uuid::From16Bit(0x2C02);
 }  // namespace uuid
 
 namespace codec_spec_conf {
@@ -147,6 +158,7 @@ constexpr uint8_t kLeAudioCodecFrameDur7500us = 0x00;
 constexpr uint8_t kLeAudioCodecFrameDur10000us = 0x01;
 
 /* Audio Allocations */
+constexpr uint32_t kLeAudioLocationUninitialized = 0xFFFFFFFF;
 constexpr uint32_t kLeAudioLocationMonoAudio = 0x00000000;
 constexpr uint32_t kLeAudioLocationFrontLeft = 0x00000001;
 constexpr uint32_t kLeAudioLocationFrontRight = 0x00000002;
@@ -203,6 +215,7 @@ constexpr uint16_t kLeAudioCodecFrameLen120 = 120;
 }  // namespace codec_spec_conf
 
 constexpr uint8_t kInvalidCisId = 0xFF;
+constexpr uint16_t kInvalidCisConnHandle = 0xFFFF;
 
 namespace codec_spec_caps {
 uint16_t constexpr SamplingFreqConfig2Capability(uint8_t conf) {
@@ -301,8 +314,10 @@ constexpr uint8_t kLeAudioCodingFormatVendorSpecific =
 constexpr uint16_t kLeAudioVendorCompanyIdUndefined = 0x00;
 constexpr uint16_t kLeAudioVendorCodecIdUndefined = 0x00;
 
+// TODO: b/409508660 - Provide a common place to find the codec IDs
 constexpr uint16_t kLeAudioVendorCompanyIdGoogle = 0x00E0;
-constexpr uint16_t kLeAudioVendorCodecIdHeadtracking = 0x0001;
+constexpr uint16_t kLeAudioVendorCodecIdOpus = 0x0001;
+constexpr uint16_t kLeAudioVendorCodecIdHeadtracking = 0x0002;
 
 /* Metadata types from Assigned Numbers */
 constexpr uint8_t kLeAudioMetadataTypePreferredAudioContext = 0x01;
@@ -361,7 +376,7 @@ constexpr uint32_t kPresDelayNoPreference = 0x00000000;
 constexpr uint16_t kMaxTransportLatencyMin = 0x0005;
 constexpr uint16_t kMaxTransportLatencyMax = 0x0FA0;
 
-enum class CigState : uint8_t { NONE, CREATING, CREATED, REMOVING, RECOVERING };
+enum class CigState : uint8_t { NONE, CREATING, CREATED, REMOVING, RECOVERING, RECONFIGURING };
 
 /* ASE states according to BAP defined state machine states */
 enum class AseState : uint8_t {
@@ -492,8 +507,19 @@ struct BidirectionalPair {
   T sink;
   T source;
 
-  const T& get(uint8_t direction) const;
-  T& get(uint8_t direction);
+  const T& get(uint8_t direction) const {
+    log::assert_that(direction < types::kLeAudioDirectionBoth,
+                     "Unsupported complex direction. Consider using "
+                     "get_bidirectional<>() instead.");
+    return (direction == types::kLeAudioDirectionSink) ? sink : source;
+  }
+
+  T& get(uint8_t direction) {
+    log::assert_that(direction < types::kLeAudioDirectionBoth,
+                     "Unsupported complex direction. Reference to a single "
+                     "complex direction value is not supported.");
+    return (direction == types::kLeAudioDirectionSink) ? sink : source;
+  }
 };
 
 template <typename T>
@@ -592,6 +618,13 @@ struct LeAudioCoreCodecConfig {
 
     return 0;
   }
+
+  /** Returns the audio channel allocation bitmask */
+  inline uint32_t GetAudioChannelAllocation() const { return audio_channel_allocation.value_or(0); }
+  /** Returns the number of codec frame blocks */
+  inline uint8_t GetCodecFrameBlocksPerSdu() const {
+    return codec_frames_blocks_per_sdu.value_or(0);
+  }
 };
 
 struct LeAudioCoreCodecCapabilities {
@@ -640,8 +673,8 @@ struct LeAudioCoreCodecCapabilities {
 };
 
 struct LeAudioMetadata {
-  std::optional<uint16_t> preferred_audio_context;
-  std::optional<uint16_t> streaming_audio_context;
+  std::optional<AudioContexts> preferred_audio_context;
+  std::optional<AudioContexts> streaming_audio_context;
   std::optional<std::string> program_info;
   std::optional<std::string> language;  // ISO 639-3 (3 lowercase letter codes)
   std::optional<std::vector<uint8_t>> ccid_list;
@@ -780,8 +813,9 @@ public:
   const struct LeAudioMetadata& GetAsLeAudioMetadata() const;
   LeAudioLtvMap GetIntersection(const LeAudioLtvMap& other) const;
 
-  std::string ToString(const std::string& indent_string,
-                       std::string (*format)(const uint8_t&, const std::vector<uint8_t>&)) const;
+  std::string ToString(const std::string& indent_string = "",
+                       std::string (*format)(const uint8_t&,
+                                             const std::vector<uint8_t>&) = nullptr) const;
   size_t RawPacketSize() const;
   uint8_t* RawPacket(uint8_t* p_buf) const;
   std::vector<uint8_t> RawPacket() const;
@@ -807,17 +841,21 @@ private:
     LeAudioMetadata metadata;
 
     auto vec_opt = ltvs.Find(types::kLeAudioMetadataTypePreferredAudioContext);
-    if (vec_opt &&
-        (vec_opt->size() == sizeof(decltype(metadata.preferred_audio_context)::value_type))) {
+    if (vec_opt && (vec_opt->size() == sizeof(uint16_t))) {
       auto ptr = vec_opt->data();
-      STREAM_TO_UINT16(metadata.preferred_audio_context, ptr);
+      uint16_t raw_ctx;
+      STREAM_TO_UINT16(raw_ctx, ptr);
+      AudioContexts ctx(raw_ctx);
+      metadata.preferred_audio_context = ctx;
     }
 
     vec_opt = ltvs.Find(types::kLeAudioMetadataTypeStreamingAudioContext);
-    if (vec_opt &&
-        (vec_opt->size() == sizeof(decltype(metadata.streaming_audio_context)::value_type))) {
+    if (vec_opt && (vec_opt->size() == sizeof(uint16_t))) {
       auto ptr = vec_opt->data();
-      STREAM_TO_UINT16(metadata.streaming_audio_context, ptr);
+      uint16_t raw_ctx;
+      STREAM_TO_UINT16(raw_ctx, ptr);
+      AudioContexts ctx(raw_ctx);
+      metadata.streaming_audio_context = ctx;
     }
 
     vec_opt = ltvs.Find(types::kLeAudioMetadataTypeProgramInfo);
@@ -1072,6 +1110,12 @@ struct hdl_pair {
   uint16_t ccc_hdl = 0;
 };
 
+template <typename T>
+struct hdl_pair_wrapper {
+  hdl_pair handles;
+  T value;
+};
+
 struct AseQosConfiguration {
   uint32_t presentation_delay = 0;
   uint32_t sdu_interval = 0;
@@ -1091,78 +1135,6 @@ struct AseQosPreferences {
   uint32_t preferred_pres_delay_min = 0;
   uint32_t preferred_pres_delay_max = 0;
 };
-
-struct ase {
-  static constexpr uint8_t kAseIdInvalid = 0x00;
-
-  ase(uint16_t val_hdl, uint16_t ccc_hdl, uint8_t direction, uint8_t initial_id = kAseIdInvalid)
-      : hdls(val_hdl, ccc_hdl),
-        id(initial_id),
-        cis_id(kInvalidCisId),
-        direction(direction),
-        target_latency(types::kTargetLatencyBalancedLatencyReliability),
-        active(false),
-        reconfigure(false),
-        cis_state(CisState::IDLE),
-        data_path_state(DataPathState::IDLE),
-        configured_for_context_type(LeAudioContextType::UNINITIALIZED),
-        state(AseState::BTA_LE_AUDIO_ASE_STATE_IDLE) {}
-
-  struct hdl_pair hdls;
-  uint8_t id;
-  uint8_t cis_id;
-  const uint8_t direction;
-  uint8_t target_latency;
-  uint16_t cis_conn_hdl = 0;
-
-  bool active;
-  bool reconfigure;
-  CisState cis_state;
-  DataPathState data_path_state;
-  LeAudioContextType configured_for_context_type;
-
-  /* Codec configuration */
-  LeAudioCodecId codec_id;
-  LeAudioLtvMap codec_config;
-  std::vector<uint8_t> vendor_codec_config;
-  uint8_t channel_count;
-
-  /* Data path configuration */
-  DataPathConfiguration data_path_configuration;
-
-  /* Qos configuration */
-  AseQosConfiguration qos_config;
-
-  /* QoS requirements in Codec Configured state */
-  AseQosPreferences qos_preferences;
-
-  std::vector<uint8_t> metadata;
-
-  AseState state;
-};
-
-struct acs_ac_record {
-  LeAudioCodecId codec_id;
-  LeAudioLtvMap codec_spec_caps;
-  std::vector<uint8_t> codec_spec_caps_raw;
-  std::vector<uint8_t> metadata;
-};
-
-using PublishedAudioCapabilities = std::vector<std::tuple<hdl_pair, std::vector<acs_ac_record>>>;
-using AudioLocations = std::bitset<32>;
-
-std::ostream& operator<<(std::ostream& os, const AseState& state);
-std::ostream& operator<<(std::ostream& os, const CigState& state);
-std::ostream& operator<<(std::ostream& os, const LeAudioCodecId& codec_id);
-std::ostream& operator<<(std::ostream& os, const LeAudioCoreCodecConfig& config);
-std::string contextTypeToStr(const LeAudioContextType& context);
-std::ostream& operator<<(std::ostream& os, const LeAudioContextType& context);
-std::ostream& operator<<(std::ostream& os, const DataPathState& state);
-std::ostream& operator<<(std::ostream& os, const CisState& state);
-std::ostream& operator<<(std::ostream& os, const AudioContexts& contexts);
-}  // namespace types
-
-namespace set_configurations {
 
 struct CodecConfigSetting {
   /* Codec identifier */
@@ -1184,6 +1156,14 @@ struct CodecConfigSetting {
   uint32_t GetDataIntervalUs() const;
   /* Audio bit depth required for codec */
   uint8_t GetBitsPerSample() const;
+  /* Audio channel allocation bitmask */
+  inline uint32_t GetAudioChannelAllocation() const {
+    return params.GetAsCoreCodecConfig().GetAudioChannelAllocation();
+  }
+  inline uint8_t GetCodecFrameBlocksPerSdu() const {
+    return params.GetAsCoreCodecConfig().GetCodecFrameBlocksPerSdu();
+  }
+
   /* Audio channels number for a device */
   uint8_t GetChannelCountPerIsoStream() const { return channel_count_per_iso_stream; }
 
@@ -1194,13 +1174,81 @@ struct CodecConfigSetting {
   }
 
   bool operator!=(const CodecConfigSetting& other) const { return !(*this == other); }
-
-  /* TODO: Add vendor parameter or Ltv map viewers for
-   * vendor specific LTV types.
-   */
 };
 
 std::ostream& operator<<(std::ostream& os, const CodecConfigSetting& config);
+
+struct ase {
+  static constexpr uint8_t kAseIdInvalid = 0x00;
+
+  ase(uint16_t val_hdl, uint16_t ccc_hdl, uint8_t direction, uint8_t initial_id = kAseIdInvalid)
+      : hdls(val_hdl, ccc_hdl),
+        id(initial_id),
+        cis_id(kInvalidCisId),
+        direction(direction),
+        target_latency(types::kTargetLatencyBalancedLatencyReliability),
+        active(false),
+        reconfigure(false),
+        cis_state(CisState::IDLE),
+        data_path_state(DataPathState::IDLE),
+        configured_for_context_type(LeAudioContextType::UNINITIALIZED),
+        state(AseState::BTA_LE_AUDIO_ASE_STATE_IDLE),
+        expected_state(AseState::BTA_LE_AUDIO_ASE_STATE_IDLE) {}
+
+  struct hdl_pair hdls;
+  uint8_t id;
+  uint8_t cis_id;
+  const uint8_t direction;
+  uint8_t target_latency;
+  uint16_t cis_conn_hdl = kInvalidCisConnHandle;
+
+  bool active;
+  bool reconfigure;
+  CisState cis_state;
+  DataPathState data_path_state;
+  LeAudioContextType configured_for_context_type;
+
+  /* Codec configuration */
+  CodecConfigSetting codec_config;
+
+  /* Data path configuration */
+  DataPathConfiguration data_path_configuration;
+
+  /* Qos configuration */
+  AseQosConfiguration qos_config;
+
+  /* QoS requirements in Codec Configured state */
+  AseQosPreferences qos_preferences;
+
+  LeAudioLtvMap metadata;
+
+  AseState state;
+
+  /* Keeps the expected state send via control point.
+   * Note: There is no expect_state after RELEASE,
+   * as it depends on the remote caching capabilities. */
+  AseState expected_state;
+};
+
+struct acs_ac_record {
+  LeAudioCodecId codec_id;
+  LeAudioLtvMap codec_spec_caps;
+  std::vector<uint8_t> codec_spec_caps_raw;
+  LeAudioLtvMap metadata;
+};
+
+using PublishedAudioCapabilities = std::vector<std::tuple<hdl_pair, std::vector<acs_ac_record>>>;
+using AudioLocations = std::bitset<32>;
+
+std::ostream& operator<<(std::ostream& os, const AseState& state);
+std::ostream& operator<<(std::ostream& os, const CigState& state);
+std::ostream& operator<<(std::ostream& os, const LeAudioCodecId& codec_id);
+std::ostream& operator<<(std::ostream& os, const LeAudioCoreCodecConfig& config);
+std::string contextTypeToStr(const LeAudioContextType& context);
+std::ostream& operator<<(std::ostream& os, const LeAudioContextType& context);
+std::ostream& operator<<(std::ostream& os, const DataPathState& state);
+std::ostream& operator<<(std::ostream& os, const CisState& state);
+std::ostream& operator<<(std::ostream& os, const AudioContexts& contexts);
 
 struct QosConfigSetting {
   uint8_t target_latency;
@@ -1228,12 +1276,13 @@ struct AseConfiguration {
   types::DataPathConfiguration data_path_configuration;
   CodecConfigSetting codec;
   QosConfigSetting qos;
+  types::LeAudioLtvMap metadata;
 
   bool operator!=(const AseConfiguration& other) { return !(*this == other); }
 
   bool operator==(const AseConfiguration& other) const {
     return (data_path_configuration == other.data_path_configuration) && (codec == other.codec) &&
-           (qos == other.qos);
+           (qos == other.qos) && (metadata == other.metadata);
   }
 };
 
@@ -1251,6 +1300,52 @@ struct AudioSetConfiguration {
   bool operator==(const AudioSetConfiguration& other) const {
     return (packing == other.packing) && (confs == other.confs);
   }
+
+  bool hasDsaBackChannel() const {
+    return std::count_if(confs.source.begin(), confs.source.end(),
+                         [](const AseConfiguration& ase_cfg) {
+                           return ase_cfg.codec.id == types::kLeAudioCodecHeadtracking;
+                         }) > 0;
+  }
+
+  size_t countNonDsaBackChannels() const {
+    return std::count_if(confs.source.begin(), confs.source.end(),
+                         [](const AseConfiguration& ase_cfg) {
+                           return ase_cfg.codec.id != types::kLeAudioCodecHeadtracking;
+                         });
+  }
+
+  BidirectionalPair<bool> getDirections() const {
+    return {.sink = !confs.sink.empty(), .source = !confs.source.empty()};
+  }
+
+  BidirectionalPair<uint8_t> getTargetLatency() const {
+    BidirectionalPair<uint8_t> target_latencies = {0, 0};
+    /* same latency size is used for all the ASEs, just take first one */
+    if (!confs.sink.empty()) {
+      target_latencies.sink = confs.sink[0].qos.target_latency;
+    }
+
+    if (!confs.source.empty()) {
+      target_latencies.source = confs.source[0].qos.target_latency;
+    }
+
+    return target_latencies;
+  }
+
+  BidirectionalPair<uint16_t> getMaxSdu() const {
+    BidirectionalPair<uint16_t> max_sdu = {0, 0};
+    /* same max_sdu is used for all the ASEs, just take first one */
+    if (!confs.sink.empty()) {
+      max_sdu.sink = confs.sink[0].codec.GetOctetsPerFrame();
+    }
+
+    if (!confs.source.empty()) {
+      max_sdu.source = confs.source[0].codec.GetOctetsPerFrame();
+    }
+
+    return max_sdu;
+  }
 };
 
 std::ostream& operator<<(std::ostream& os, const AudioSetConfiguration& config);
@@ -1262,48 +1357,82 @@ const types::LeAudioCodecId LeAudioCodecIdLc3 = {
         .vendor_company_id = types::kLeAudioVendorCompanyIdUndefined,
         .vendor_codec_id = types::kLeAudioVendorCodecIdUndefined};
 
+const types::LeAudioCodecId LeAudioCodecIdOpus = {
+        .coding_format = types::kLeAudioCodingFormatVendorSpecific,
+        .vendor_company_id = types::kLeAudioVendorCompanyIdGoogle,
+        .vendor_codec_id = types::kLeAudioVendorCodecIdOpus};
+
 static constexpr uint32_t kChannelAllocationStereo =
         codec_spec_conf::kLeAudioLocationFrontLeft | codec_spec_conf::kLeAudioLocationFrontRight;
+}  // namespace types
 
-/* Declarations */
-void get_cis_count(types::LeAudioContextType context_type, int expected_device_cnt,
-                   types::LeAudioConfigurationStrategy strategy, int group_ase_snk_cnt,
-                   int group_ase_src_count, uint8_t& cis_count_bidir,
-                   uint8_t& cis_count_unidir_sink, uint8_t& cis_count_unidir_source);
-}  // namespace set_configurations
+struct stream_map_info {
+  stream_map_info(uint16_t stream_handle, uint32_t audio_channel_allocation, bool is_stream_active)
+      : stream_handle(stream_handle),
+        audio_channel_allocation(audio_channel_allocation),
+        is_stream_active(is_stream_active) {}
+  uint16_t stream_handle;
+  uint32_t audio_channel_allocation;
+  bool is_stream_active;
 
-struct stream_parameters {
-  /* For now we have always same frequency for all the channels */
-  uint32_t sample_frequency_hz;
+  /* The non-legacy codec extensibility feature of a stream map allows us to update the stream
+   * parameters more granularly for each CIS handle
+   */
+  types::CodecConfigSetting codec_config;
+  uint8_t target_latency;
+  uint8_t target_phy;
+  types::LeAudioLtvMap metadata;
+  RawAddress address;
+  uint8_t address_type;
+};
+
+struct stream_config {
+  std::vector<stream_map_info> stream_map;
+  /* For a legacy reason we have always same frequency for all the channels */
+  uint8_t bits_per_sample;
+  uint32_t sampling_frequency_hz;
   uint32_t frame_duration_us;
   uint16_t octets_per_codec_frame;
-  uint32_t audio_channel_allocation;
   uint8_t codec_frames_blocks_per_sdu;
+  uint16_t peer_delay_ms;
+
+  void clear() {
+    stream_map.clear();
+    bits_per_sample = 0;
+    sampling_frequency_hz = 0;
+    frame_duration_us = 0;
+    octets_per_codec_frame = 0;
+    codec_frames_blocks_per_sdu = 0;
+    peer_delay_ms = 0;
+  }
+};
+
+struct stream_parameters {
+  uint32_t audio_channel_allocation;
+
+  /* Stream parameters and CIS to Audio Allocation map */
+  stream_config stream_config;
 
   /* Total number of channels we request from the audio framework */
   uint8_t num_of_channels;
   int num_of_devices;
-  /* cis_handle, audio location*/
-  std::vector<std::pair<uint16_t, uint32_t>> stream_locations;
 
   void clear() {
-    sample_frequency_hz = 0;
-    frame_duration_us = 0;
-    octets_per_codec_frame = 0;
-    audio_channel_allocation = 0;
-    codec_frames_blocks_per_sdu = 0;
     num_of_channels = 0;
     num_of_devices = 0;
-    stream_locations.clear();
+    stream_config.clear();
   }
 };
 
 struct stream_configuration {
+  /* Has used to described later CIG configuration */
+  size_t configuration_hash;
+
   /* Whether the group should be reconfigured once the streaming stops */
   bool pending_configuration;
 
   /* Currently selected remote device set configuration */
-  std::shared_ptr<const bluetooth::le_audio::set_configurations::AudioSetConfiguration> conf;
+  std::shared_ptr<const bluetooth::le_audio::types::AudioSetConfiguration> conf;
 
   /* Currently selected local audio codec */
   types::LeAudioCodecId codec_id;
@@ -1319,7 +1448,7 @@ void AppendMetadataLtvEntryForStreamingContext(std::vector<uint8_t>& metadata,
 uint8_t GetMaxCodecFramesPerSduFromPac(const types::acs_ac_record* pac_record);
 }  // namespace bluetooth::le_audio
 
-namespace fmt {
+namespace std {
 template <>
 struct formatter<bluetooth::le_audio::DsaMode> : enum_formatter<bluetooth::le_audio::DsaMode> {};
 template <>
@@ -1328,4 +1457,4 @@ struct formatter<bluetooth::le_audio::types::CisType>
 template <>
 struct formatter<bluetooth::le_audio::types::LeAudioConfigurationStrategy>
     : enum_formatter<bluetooth::le_audio::types::LeAudioConfigurationStrategy> {};
-}  // namespace fmt
+}  // namespace std

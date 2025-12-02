@@ -25,6 +25,7 @@
 #define LOG_TAG "smp"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 
 #include "internal_include/bt_target.h"
@@ -33,9 +34,8 @@
 #include "stack/btm/btm_dev.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_types.h"
-#include "stack/include/l2c_api.h"
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/l2cdefs.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
@@ -68,14 +68,14 @@ void smp_l2cap_if_init(void) {
   fixed_reg.pL2CA_FixedCong_Cb = NULL; /* do not handle congestion on this channel */
   fixed_reg.default_idle_tout = 60;    /* set 60 seconds timeout, 0xffff default idle timeout */
 
-  if (!L2CA_RegisterFixedChannel(L2CAP_SMP_CID, &fixed_reg)) {
+  if (!stack::l2cap::get_interface().L2CA_RegisterFixedChannel(L2CAP_SMP_CID, &fixed_reg)) {
     log::error("Unable to register with L2CAP fixed channel profile SMP psm:{}", L2CAP_SMP_CID);
   }
 
   fixed_reg.pL2CA_FixedConn_Cb = smp_br_connect_callback;
   fixed_reg.pL2CA_FixedData_Cb = smp_br_data_received;
 
-  if (!L2CA_RegisterFixedChannel(L2CAP_SMP_BR_CID, &fixed_reg)) {
+  if (!stack::l2cap::get_interface().L2CA_RegisterFixedChannel(L2CAP_SMP_BR_CID, &fixed_reg)) {
     log::error("Unable to register with L2CAP fixed channel profile SMP_BR psm:{}",
                L2CAP_SMP_BR_CID);
   }
@@ -112,10 +112,27 @@ static void smp_connect_callback(uint16_t /* channel */, const RawAddress& bd_ad
     log::debug("in pairing process");
 
     if (connected) {
-      if (!p_cb->connect_initialized) {
+      log::debug("connect_initialized: {}, smp_over_br: {}", p_cb->connect_initialized,
+                 p_cb->smp_over_br);
+
+      if (!com_android_bluetooth_flags_ignore_le_smp_conn_when_sm_over_br_progress()) {
+        if (!p_cb->connect_initialized) {
+          p_cb->connect_initialized = true;
+          /* initiating connection established */
+          p_cb->role = stack::l2cap::get_interface().L2CA_GetBleConnRole(bd_addr);
+
+          /* initialize local i/r key to be default keys */
+          p_cb->local_r_key = p_cb->local_i_key = SMP_SEC_DEFAULT_KEY;
+          p_cb->loc_auth_req = p_cb->peer_auth_req = SMP_DEFAULT_AUTH_REQ;
+          p_cb->cb_evt = SMP_IO_CAP_REQ_EVT;
+          smp_sm_event(p_cb, SMP_L2CAP_CONN_EVT, NULL);
+        }
+        return;
+      }
+      if (!p_cb->connect_initialized && !p_cb->smp_over_br) {
         p_cb->connect_initialized = true;
         /* initiating connection established */
-        p_cb->role = L2CA_GetBleConnRole(bd_addr);
+        p_cb->role = stack::l2cap::get_interface().L2CA_GetBleConnRole(bd_addr);
 
         /* initialize local i/r key to be default keys */
         p_cb->local_r_key = p_cb->local_i_key = SMP_SEC_DEFAULT_KEY;
@@ -167,7 +184,7 @@ static void smp_data_received(uint16_t channel, const RawAddress& bd_addr, BT_HD
   if (SMP_OPCODE_PAIRING_REQ == cmd || SMP_OPCODE_SEC_REQ == cmd) {
     if ((p_cb->state == SMP_STATE_IDLE) && (p_cb->br_state == SMP_BR_STATE_IDLE) &&
         !(p_cb->flags & SMP_PAIR_FLAGS_WE_STARTED_DD)) {
-      p_cb->role = L2CA_GetBleConnRole(bd_addr);
+      p_cb->role = bluetooth::stack::l2cap::get_interface().L2CA_GetBleConnRole(bd_addr);
       p_cb->pairing_bda = bd_addr;
     } else if (bd_addr != p_cb->pairing_bda) {
       osi_free(p_buf);
@@ -199,7 +216,7 @@ static void smp_data_received(uint16_t channel, const RawAddress& bd_addr, BT_HD
     smp_int_data.p_data = p;
     smp_sm_event(p_cb, static_cast<tSMP_EVENT>(cmd), &smp_int_data);
   } else {
-    if (!L2CA_RemoveFixedChnl(channel, bd_addr)) {
+    if (!stack::l2cap::get_interface().L2CA_RemoveFixedChnl(channel, bd_addr)) {
       log::error("Unable to remove fixed channel peer:{} cid:{}", bd_addr, channel);
     }
   }
@@ -217,12 +234,6 @@ static void smp_data_received(uint16_t channel, const RawAddress& bd_addr, BT_HD
 static void smp_tx_complete_callback(uint16_t cid, uint16_t num_pkt) {
   tSMP_CB* p_cb = &smp_cb;
 
-  if (!com::android::bluetooth::flags::l2cap_tx_complete_cb_info()) {
-    log::verbose("Exit since l2cap_tx_complete_cb_info is disabled");
-    return;
-  }
-
-  log::verbose("l2cap_tx_complete_cb_info is enabled, continue");
   if (p_cb->total_tx_unacked >= num_pkt) {
     p_cb->total_tx_unacked -= num_pkt;
   } else {
@@ -263,7 +274,12 @@ static void smp_br_connect_callback(uint16_t /* channel */, const RawAddress& bd
   log::info("BDA:{} pairing_bda:{}, connected:{}", bd_addr, p_cb->pairing_bda, connected);
 
   if (bd_addr != p_cb->pairing_bda) {
-    return;
+    tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(bd_addr);
+    /* When pairing was initiated to RPA, and connection was on LE transport first using RPA, then
+     * we must check record pseudo address, it might be same device */
+    if (p_dev_rec == nullptr || p_dev_rec->RemoteAddress() != p_cb->pairing_bda) {
+      return;
+    }
   }
 
   /* Check if we already finished SMP pairing over LE, and are waiting to
@@ -285,7 +301,20 @@ static void smp_br_connect_callback(uint16_t /* channel */, const RawAddress& bd
   }
 
   if (connected) {
-    if (!p_cb->connect_initialized) {
+    log::debug("connect_initialized: {}, smp_over_br: {}", p_cb->connect_initialized,
+               p_cb->smp_over_br);
+    if (!com_android_bluetooth_flags_ignore_le_smp_conn_when_sm_over_br_progress()) {
+      if (!p_cb->connect_initialized) {
+        p_cb->connect_initialized = true;
+        /* initialize local i/r key to be default keys */
+        p_cb->local_r_key = p_cb->local_i_key = SMP_BR_SEC_DEFAULT_KEY;
+        p_cb->loc_auth_req = p_cb->peer_auth_req = 0;
+        p_cb->cb_evt = SMP_BR_KEYS_REQ_EVT;
+        smp_br_state_machine_event(p_cb, SMP_BR_L2CAP_CONN_EVT, NULL);
+      }
+      return;
+    }
+    if (!p_cb->connect_initialized && p_cb->smp_over_br) {
       p_cb->connect_initialized = true;
       /* initialize local i/r key to be default keys */
       p_cb->local_r_key = p_cb->local_i_key = SMP_BR_SEC_DEFAULT_KEY;

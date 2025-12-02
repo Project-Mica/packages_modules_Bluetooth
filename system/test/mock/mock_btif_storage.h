@@ -32,10 +32,11 @@
 //       for this effort.  This compilation unit may compile as-is, or
 //       may need attention to prune from (or add to ) the inclusion set.
 
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+
 #include "btif/include/btif_storage.h"
 #include "stack/include/bt_octets.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 // Original usings
 
@@ -54,17 +55,6 @@ struct btif_debug_linkkey_type_dump {
   void operator()(int fd) { body(fd); }
 };
 extern struct btif_debug_linkkey_type_dump btif_debug_linkkey_type_dump;
-
-// Name: btif_has_ble_keys
-// Params: const std::string& bdstr
-// Return: bool
-struct btif_has_ble_keys {
-  static bool return_value;
-  std::function<bool(const std::string& bdstr)> body{
-          [](const std::string& /* bdstr */) { return return_value; }};
-  bool operator()(const std::string& bdstr) { return body(bdstr); }
-};
-extern struct btif_has_ble_keys btif_has_ble_keys;
 
 // Name: btif_in_fetch_bonded_ble_device
 // Params: const std::string& remote_bd_addr, int add, btif_bonded_devices_t*
@@ -169,20 +159,6 @@ struct btif_storage_add_remote_device {
 };
 extern struct btif_storage_add_remote_device btif_storage_add_remote_device;
 
-// Name: btif_storage_get_adapter_prop
-// Params: bt_property_type_t type, void* buf, int size, bt_property_t* property
-// Return: bt_status_t
-struct btif_storage_get_adapter_prop {
-  static bt_status_t return_value;
-  std::function<bt_status_t(bt_property_type_t type, void* buf, int size, bt_property_t* property)>
-          body{[](bt_property_type_t /* type */, void* /* buf */, int /* size */,
-                  bt_property_t* /* property */) { return return_value; }};
-  bt_status_t operator()(bt_property_type_t type, void* buf, int size, bt_property_t* property) {
-    return body(type, buf, size, property);
-  }
-};
-extern struct btif_storage_get_adapter_prop btif_storage_get_adapter_prop;
-
 // Name: btif_storage_get_adapter_property
 // Params: bt_property_t* property
 // Return: bt_status_t
@@ -272,22 +248,6 @@ struct btif_storage_get_remote_device_property {
 };
 extern struct btif_storage_get_remote_device_property btif_storage_get_remote_device_property;
 
-// Name: btif_storage_get_remote_prop
-// Params: RawAddress* remote_addr, bt_property_type_t type, void* buf, int
-// size, bt_property_t* property Return: bt_status_t
-struct btif_storage_get_remote_prop {
-  static bt_status_t return_value;
-  std::function<bt_status_t(RawAddress* remote_addr, bt_property_type_t type, void* buf, int size,
-                            bt_property_t* property)>
-          body{[](RawAddress* /* remote_addr */, bt_property_type_t /* type */, void* /* buf */,
-                  int /* size */, bt_property_t* /* property */) { return return_value; }};
-  bt_status_t operator()(RawAddress* remote_addr, bt_property_type_t type, void* buf, int size,
-                         bt_property_t* property) {
-    return body(remote_addr, type, buf, size, property);
-  }
-};
-extern struct btif_storage_get_remote_prop btif_storage_get_remote_prop;
-
 // Name: btif_storage_get_sr_supp_feat
 // Params: const RawAddress& bd_addr
 // Return: uint8_t
@@ -310,17 +270,16 @@ struct btif_storage_get_stored_remote_name {
 };
 extern struct btif_storage_get_stored_remote_name btif_storage_get_stored_remote_name;
 
-// Name: btif_storage_invoke_addr_type_update
-// Params: const RawAddress& remote_bd_addr, const tBLE_ADDR_TYPE& addr_type
-// Return: void
-struct btif_storage_invoke_addr_type_update {
-  std::function<void(const RawAddress& remote_bd_addr, const tBLE_ADDR_TYPE& addr_type)> body{
-          [](const RawAddress& /* remote_bd_addr */, const tBLE_ADDR_TYPE& /* addr_type */) {}};
-  void operator()(const RawAddress& remote_bd_addr, const tBLE_ADDR_TYPE& addr_type) {
-    body(remote_bd_addr, addr_type);
-  }
+// Name: btif_storage_get_cod
+// Params: const RawAddress& bd_addr, uint32_t* cod
+// Return: bool
+struct btif_storage_get_cod {
+  static bool return_value;
+  std::function<bool(const RawAddress& bd_addr, uint32_t* cod)> body{
+          [](const RawAddress& /* bd_addr */, uint32_t* /* cod */) { return return_value; }};
+  bool operator()(const RawAddress& bd_addr, uint32_t* cod) { return body(bd_addr, cod); }
 };
-extern struct btif_storage_invoke_addr_type_update btif_storage_invoke_addr_type_update;
+extern struct btif_storage_get_cod btif_storage_get_cod;
 
 // Name: btif_storage_is_restricted_device
 // Params: const RawAddress* remote_bd_addr
@@ -471,6 +430,21 @@ struct btif_storage_set_remote_device_property {
   }
 };
 extern struct btif_storage_set_remote_device_property btif_storage_set_remote_device_property;
+
+// Name: btif_storage_get_services
+// Params: const RawAddress& bd_addr, tBT_TRANSPORT transport
+// Return: std::vector<bluetooth::Uuid>
+struct btif_storage_get_services {
+  static std::vector<bluetooth::Uuid> return_value;
+  std::function<std::vector<bluetooth::Uuid>(const RawAddress& bd_addr, tBT_TRANSPORT transport)>
+          body{[](const RawAddress& /* bd_addr */, tBT_TRANSPORT /* transport */) {
+            return return_value;
+          }};
+  std::vector<bluetooth::Uuid> operator()(const RawAddress& bd_addr, tBT_TRANSPORT transport) {
+    return body(bd_addr, transport);
+  }
+};
+extern struct btif_storage_get_services btif_storage_get_services;
 
 }  // namespace btif_storage
 }  // namespace mock

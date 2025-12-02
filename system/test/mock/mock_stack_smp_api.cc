@@ -19,9 +19,10 @@
  *   Functions generated:11
  */
 
+#include <bluetooth/types/address.h>
+
 #include "stack/include/smp_api.h"
 #include "test/common/mock_functions.h"
-#include "types/raw_address.h"
 
 bool SMP_PairCancel(const RawAddress& /* bd_addr */) {
   inc_func_call_count(__func__);
@@ -68,4 +69,9 @@ void SMP_ClearLocScOobData() { inc_func_call_count(__func__); }
 
 void SMP_SirkConfirmDeviceReply(const RawAddress& /* bd_addr */, uint8_t /* res */) {
   inc_func_call_count(__func__);
+}
+
+uint16_t SMP_GetPendingPairingKeySize() {
+  inc_func_call_count(__func__);
+  return 0;
 }

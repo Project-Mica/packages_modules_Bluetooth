@@ -1,5 +1,5 @@
 /*
- * Copyright 2019 The Android Open Source Project
+ * Copyright (C) 2019 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,9 +16,8 @@
 
 #pragma once
 
+#include <cstdint>
 #include <vector>
-
-#include "module.h"
 
 namespace bluetooth {
 namespace hal {
@@ -51,6 +50,10 @@ public:
   // Send an ISO data packet from the controller to the host
   // @param data the ISO HCI packet to be passed to the host stack
   virtual void isoDataReceived(HciPacket data) = 0;
+
+  // This function is invoked when the controller encounters an error requiring
+  // the Bluetooth stack to initiate a reset.
+  virtual void controllerNeedsReset() {}
 };
 
 // Mirrors hardware/interfaces/bluetooth/1.0/IBluetoothHci.hal in Android
@@ -61,10 +64,8 @@ public:
 // the stack and abstracts away power management, initialization, and other
 // implementation-specific details related to the hardware.
 // LINT.IfChange
-class HciHal : public ::bluetooth::Module {
+class HciHal {
 public:
-  static const ModuleFactory Factory;
-
   virtual ~HciHal() = default;
 
   // Register the callback for incoming packets. All incoming packets are dropped before
@@ -101,9 +102,6 @@ public:
   // Get the MSFT opcode (as specified in Microsoft-defined Bluetooth HCI
   // extensions)
   virtual uint16_t getMsftOpcode() { return 0; }
-
-  // Mark the controller as broken to prevent further read / write operation.
-  virtual void markControllerBroken() { return; }
 };
 // LINT.ThenChange(fuzz/fuzz_hci_hal.h)
 

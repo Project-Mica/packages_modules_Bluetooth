@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <string>
 
+#include "stack/include/a2dp_sbc.h"
 #include "test/common/mock_functions.h"
 
 // Original usings

@@ -26,22 +26,38 @@
 #include <base/functional/bind.h>
 #include <base/location.h>
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/bluetooth_event.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+
+#include <cstdint>
+#include <cstring>
 
 #include "bta/ag/bta_ag_int.h"
 #include "bta/include/bta_hfp_api.h"
+#include "bta/include/bta_rfcomm_metrics.h"
 #include "bta/include/bta_rfcomm_scn.h"
+#include "bta_ag_api.h"
+#include "bta_api.h"
+#include "bta_sys.h"
 #include "btif/include/btif_config.h"
+#include "btm_api_types.h"
+#include "common/time_util.h"
 #include "device/include/interop.h"
 #include "device/include/interop_config.h"
 #include "internal_include/bt_target.h"
+#include "main/shim/helpers.h"
 #include "osi/include/allocator.h"
-#include "stack/btm/btm_sco_hfp_hal.h"
+#include "sdp_callback.h"
+#include "sdp_status.h"
+#include "sdpdefs.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/main_thread.h"
 #include "stack/include/sdp_api.h"
+#include "stack/sdp/sdp_discovery_db.h"
 #include "storage/config_keys.h"
-#include "types/bluetooth/uuid.h"
 
 using namespace bluetooth::legacy::stack::sdp;
 using namespace bluetooth;
@@ -59,18 +75,18 @@ using bluetooth::Uuid;
 #endif
 
 /* declare sdp callback functions */
-void bta_ag_sdp_cback_1(const RawAddress& bd_addr, tSDP_RESULT);
-void bta_ag_sdp_cback_2(const RawAddress& bd_addr, tSDP_RESULT);
-void bta_ag_sdp_cback_3(const RawAddress& bd_addr, tSDP_RESULT);
-void bta_ag_sdp_cback_4(const RawAddress& bd_addr, tSDP_RESULT);
-void bta_ag_sdp_cback_5(const RawAddress& bd_addr, tSDP_RESULT);
-void bta_ag_sdp_cback_6(const RawAddress& bd_addr, tSDP_RESULT);
+static void bta_ag_sdp_cback_1(const RawAddress& bd_addr, tSDP_RESULT);
+static void bta_ag_sdp_cback_2(const RawAddress& bd_addr, tSDP_RESULT);
+static void bta_ag_sdp_cback_3(const RawAddress& bd_addr, tSDP_RESULT);
+static void bta_ag_sdp_cback_4(const RawAddress& bd_addr, tSDP_RESULT);
+static void bta_ag_sdp_cback_5(const RawAddress& bd_addr, tSDP_RESULT);
+static void bta_ag_sdp_cback_6(const RawAddress& bd_addr, tSDP_RESULT);
 
 /* SDP callback function table */
 typedef tSDP_DISC_CMPL_CB* tBTA_AG_SDP_CBACK;
-const tBTA_AG_SDP_CBACK bta_ag_sdp_cback_tbl[] = {bta_ag_sdp_cback_1, bta_ag_sdp_cback_2,
-                                                  bta_ag_sdp_cback_3, bta_ag_sdp_cback_4,
-                                                  bta_ag_sdp_cback_5, bta_ag_sdp_cback_6};
+static const tBTA_AG_SDP_CBACK bta_ag_sdp_cback_tbl[] = {bta_ag_sdp_cback_1, bta_ag_sdp_cback_2,
+                                                         bta_ag_sdp_cback_3, bta_ag_sdp_cback_4,
+                                                         bta_ag_sdp_cback_5, bta_ag_sdp_cback_6};
 
 /*******************************************************************************
  *
@@ -94,6 +110,9 @@ static void bta_ag_sdp_cback(tSDP_STATUS status, uint8_t idx) {
       event = BTA_AG_DISC_INT_RES_EVT;
     }
     tBTA_AG_DATA disc_result = {.disc_result = {.status = status}};
+    p_scb->sdp_metrics.status = (status == tSDP_STATUS::SDP_SUCCESS) ? tBTA_JV_STATUS::SUCCESS
+                                                                     : tBTA_JV_STATUS::FAILURE;
+    p_scb->sdp_metrics.sdp_end_ms = common::time_gettimeofday_us();
     do_in_main_thread(base::BindOnce(&bta_ag_sm_execute_by_handle, idx, event, disc_result));
   }
 }
@@ -110,22 +129,22 @@ static void bta_ag_sdp_cback(tSDP_STATUS status, uint8_t idx) {
  * Returns          void
  *
  ******************************************************************************/
-void bta_ag_sdp_cback_1(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
+static void bta_ag_sdp_cback_1(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
   bta_ag_sdp_cback(status, 1);
 }
-void bta_ag_sdp_cback_2(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
+static void bta_ag_sdp_cback_2(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
   bta_ag_sdp_cback(status, 2);
 }
-void bta_ag_sdp_cback_3(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
+static void bta_ag_sdp_cback_3(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
   bta_ag_sdp_cback(status, 3);
 }
-void bta_ag_sdp_cback_4(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
+static void bta_ag_sdp_cback_4(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
   bta_ag_sdp_cback(status, 4);
 }
-void bta_ag_sdp_cback_5(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
+static void bta_ag_sdp_cback_5(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
   bta_ag_sdp_cback(status, 5);
 }
-void bta_ag_sdp_cback_6(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
+static void bta_ag_sdp_cback_6(const RawAddress& /* bd_addr */, tSDP_STATUS status) {
   bta_ag_sdp_cback(status, 6);
 }
 
@@ -211,7 +230,7 @@ bool bta_ag_add_record(uint16_t service_uuid, const char* p_service_name, uint8_
       features |= BTA_AG_FEAT_WBS_SUPPORT;
     }
     // check property for SWB support
-    if (hfp_hal_interface::get_swb_supported()) {
+    if (bta_ag_get_swb_supported()) {
       features |= BTA_AG_FEAT_SWB_SUPPORT;
     }
 
@@ -371,6 +390,8 @@ bool bta_ag_sdp_find_attr(tBTA_AG_SCB* p_scb, tBTA_SERVICE_MASK service) {
       peer_version = p_scb->peer_version;
     }
 
+    bluetooth::metrics::LogMetricHfpHfVersion(p_scb->peer_addr, p_scb->peer_version);
+
     if (service & BTA_HFP_SERVICE_MASK) {
       /* Update cached peer version if the new one is different */
       if (peer_version != p_scb->peer_version) {
@@ -466,17 +487,15 @@ void bta_ag_do_disc(tBTA_AG_SCB* p_scb, tBTA_SERVICE_MASK service) {
     attr_list[3] = ATTR_ID_SUPPORTED_FEATURES;
     num_attr = 4;
     uuid_list[0] = Uuid::From16Bit(UUID_SERVCLASS_HF_HANDSFREE);
-  }
-  /* HFP acceptor; get features */
-  else if (service & BTA_HFP_SERVICE_MASK && p_scb->role == BTA_AG_ACP) {
+  } else if (service & BTA_HFP_SERVICE_MASK && p_scb->role == BTA_AG_ACP) {
+    /* HFP acceptor; get features */
     attr_list[0] = ATTR_ID_SERVICE_CLASS_ID_LIST;
     attr_list[1] = ATTR_ID_BT_PROFILE_DESC_LIST;
     attr_list[2] = ATTR_ID_SUPPORTED_FEATURES;
     num_attr = 3;
     uuid_list[0] = Uuid::From16Bit(UUID_SERVCLASS_HF_HANDSFREE);
-  }
-  /* HSP initiator; get proto list */
-  else if (service & BTA_HSP_SERVICE_MASK && p_scb->role == BTA_AG_INT) {
+  } else if (service & BTA_HSP_SERVICE_MASK && p_scb->role == BTA_AG_INT) {
+    /* HSP initiator; get proto list */
     attr_list[0] = ATTR_ID_SERVICE_CLASS_ID_LIST;
     attr_list[1] = ATTR_ID_PROTOCOL_DESC_LIST;
     attr_list[2] = ATTR_ID_BT_PROFILE_DESC_LIST;
@@ -512,6 +531,8 @@ void bta_ag_do_disc(tBTA_AG_SCB* p_scb, tBTA_SERVICE_MASK service) {
     return;
   }
 
+  p_scb->sdp_metrics.sdp_initiated = true;
+
   /* allocate buffer for sdp database */
   p_scb->p_disc_db = (tSDP_DISCOVERY_DB*)osi_malloc(BTA_AG_DISC_BUF_SIZE);
   /* set up service discovery database; attr happens to be attr_list len */
@@ -520,9 +541,12 @@ void bta_ag_do_disc(tBTA_AG_SCB* p_scb, tBTA_SERVICE_MASK service) {
     if (get_legacy_stack_sdp_api()->service.SDP_ServiceSearchAttributeRequest(
                 p_scb->peer_addr, p_scb->p_disc_db,
                 bta_ag_sdp_cback_tbl[bta_ag_scb_to_idx(p_scb) - 1])) {
+      p_scb->sdp_metrics.sdp_start_ms = common::time_gettimeofday_us() / 1000;
       return;
     } else {
       log::error("failed to start SDP discovery for {}", p_scb->peer_addr);
+      bta_collect_rfc_metrics_after_sdp_fail(tBTA_JV_STATUS::FAILURE, p_scb->peer_addr, 0,
+                                             BTA_SEC_AUTHENTICATE | BTA_SEC_ENCRYPT, false, 0);
     }
   } else {
     log::error("failed to init SDP discovery database for {}", p_scb->peer_addr);
@@ -542,6 +566,6 @@ void bta_ag_do_disc(tBTA_AG_SCB* p_scb, tBTA_SERVICE_MASK service) {
  * Returns          void
  *
  ******************************************************************************/
-void bta_ag_free_db(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
+void bta_ag_free_db(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /*data*/) {
   osi_free_and_reset((void**)&p_scb->p_disc_db);
 }

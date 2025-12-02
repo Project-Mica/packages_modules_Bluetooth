@@ -20,48 +20,64 @@
 
 #include "btif/include/btif_av.h"
 
-#include <android_bluetooth_sysprop.h>
 #include <base/functional/bind.h>
-#include <base/strings/stringprintf.h>
 #include <bluetooth/log.h>
+#include <bluetooth/metrics/bluetooth_event.h>
+#include <bluetooth/metrics/os_metrics.h>
+#include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
 #include <frameworks/proto_logging/stats/enums/bluetooth/a2dp/enums.pb.h>
 #include <frameworks/proto_logging/stats/enums/bluetooth/enums.pb.h>
+#include <stdio.h>
 
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <future>
+#include <ios>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "audio_hal_interface/a2dp_encoding.h"
+#include "bta/include/bta_api.h"
+#include "bta/include/bta_api_data_types.h"
+#include "bta/include/bta_av_api.h"
 #include "btif/avrcp/avrcp_service.h"
 #include "btif/include/btif_a2dp.h"
 #include "btif/include/btif_a2dp_sink.h"
 #include "btif/include/btif_a2dp_source.h"
 #include "btif/include/btif_av_co.h"
 #include "btif/include/btif_common.h"
-#include "btif/include/btif_metrics_logging.h"
 #include "btif/include/btif_profile_queue.h"
 #include "btif/include/btif_rc.h"
 #include "btif/include/btif_util.h"
 #include "btif/include/stack_manager_t.h"
-#include "btif_metrics_logging.h"
 #include "common/state_machine.h"
+#include "device/include/device_iot_conf_defs.h"
 #include "device/include/device_iot_config.h"
+#include "hardware/bluetooth.h"
 #include "hardware/bt_av.h"
 #include "include/hardware/bt_rc.h"
 #include "osi/include/alarm.h"
 #include "osi/include/allocator.h"
 #include "osi/include/properties.h"
+#include "stack/include/a2dp_codec_api.h"
+#include "stack/include/avdt_api.h"
 #include "stack/include/avrc_api.h"
+#include "stack/include/avrc_defs.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_ble_api.h"
+#include "stack/include/btm_ble_api_types.h"
 #include "stack/include/btm_log_history.h"
 #include "stack/include/main_thread.h"
-#include "types/raw_address.h"
 
 #ifdef __ANDROID__
 #include <android/sysprop/BluetoothProperties.sysprop.h>
@@ -152,9 +168,6 @@ private:
 };
 
 class BtifAvPeer;
-
-static void btif_av_sink_delete_active_peer(void);
-static void btif_av_source_delete_active_peer(void);
 
 // Should not need dedicated Suspend state as actual actions are no
 // different than Open state. Suspend flags are needed however to prevent
@@ -405,7 +418,6 @@ public:
       : callbacks_(nullptr),
         enabled_(false),
         a2dp_offload_enabled_(false),
-        invalid_peer_check_(false),
         max_connected_peers_(kDefaultMaxConnectedAudioDevices) {}
   ~BtifAvSource();
 
@@ -419,8 +431,6 @@ public:
   btav_source_callbacks_t* Callbacks() { return callbacks_; }
   bool Enabled() const { return enabled_; }
   bool A2dpOffloadEnabled() const { return a2dp_offload_enabled_; }
-  // TODO(b/321806163): Remove this method as part of flag cleanup
-  void SetInvalidPeerCheck(bool invalid_peer_check) { invalid_peer_check_ = invalid_peer_check; }
   BtifAvPeer* FindPeer(const RawAddress& peer_address);
   BtifAvPeer* FindPeerByHandle(tBTA_AV_HNDL bta_handle);
   BtifAvPeer* FindPeerByPeerId(uint8_t peer_id);
@@ -505,23 +515,27 @@ public:
   bool SetActivePeer(const RawAddress& peer_address, std::promise<void> peer_ready_promise) {
     log::info("peer={} active_peer={}", peer_address, active_peer_);
 
+    BtifAvPeer* peer = FindPeer(peer_address);
+    BtifAvPeer* active_peer = FindPeer(active_peer_);
     if (active_peer_ == peer_address) {
       peer_ready_promise.set_value();
       return true;  // Nothing has changed
     }
+
+    if (com_android_bluetooth_flags_a2dp_reject_sho_request()) {
+      if (!peer_address.IsEmpty() && peer && (peer->IsSink() && AllowedToConnect(peer_address)) &&
+          !active_peer_.IsEmpty() && active_peer &&
+          active_peer->CheckFlags(BtifAvPeer::kFlagPendingStart)) {
+        log::error("Pending Start Response on {}, Return Fail",
+                   peer_address.ToRedactedStringForLogging());
+        return false;
+      }
+    }
+
     if (peer_address.IsEmpty()) {
       log::info("peer address is empty, shutdown the Audio source");
-      if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-        if (!bta_av_co_set_active_source_peer(peer_address)) {
-          log::warn("unable to set active peer to empty in BtaAvCo");
-        }
-      } else {
-        if (!btif_av_src_sink_coexist_enabled() ||
-            (btif_av_src_sink_coexist_enabled() && btif_av_sink_active_peer().IsEmpty())) {
-          if (!bta_av_co_set_active_peer(peer_address)) {
-            log::warn("unable to set active peer to empty in BtaAvCo");
-          }
-        }
+      if (!bta_av_co_set_active_source_peer(peer_address)) {
+        log::warn("unable to set active peer to empty in BtaAvCo");
       }
 
       btif_a2dp_source_end_session(active_peer_);
@@ -537,11 +551,6 @@ public:
       return true;
     }
 
-    if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink() &&
-        btif_av_src_sink_coexist_enabled()) {
-      btif_av_sink_delete_active_peer();
-    }
-    BtifAvPeer* peer = FindPeer(peer_address);
     if (peer == nullptr || !peer->IsConnected()) {
       log::error("Error setting {} as active Source peer", peer_address);
       peer_ready_promise.set_value();
@@ -555,28 +564,6 @@ public:
     }
     active_peer_ = peer_address;
     return true;
-  }
-
-  void DeleteActivePeer(void) {
-    log::info("active_peer={}", active_peer_);
-
-    std::promise<void> shutdown_complete_promise;
-    if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-      if (!bta_av_co_set_active_source_peer(RawAddress::kEmpty)) {
-        log::warn("unable to set active peer to empty in BtaAvCo");
-      }
-    } else {
-      if (btif_av_sink_active_peer().IsEmpty()) {
-        if (!bta_av_co_set_active_peer(RawAddress::kEmpty)) {
-          log::warn("unable to set active peer to empty in BtaAvCo");
-        }
-      } else {
-        log::warn("there is an active peer as source role");
-      }
-    }
-    btif_a2dp_source_end_session(active_peer_);
-    btif_a2dp_source_shutdown(std::move(shutdown_complete_promise));
-    active_peer_ = RawAddress::kEmpty;
   }
 
   /**
@@ -620,7 +607,7 @@ public:
    * @param reconf_ready_promise promise fulfilled when the reconfiguration done
    */
   bt_status_t SetPeerReconfigureStreamData(const RawAddress& peer_address,
-                                           std::vector<btav_a2dp_codec_config_t> codec_preferences,
+                                           const std::vector<btav_a2dp_codec_config_t>& codec_preferences,
                                            std::promise<void> reconf_ready_promise) {
     std::lock_guard<std::recursive_mutex> lock(btifavsource_peers_lock_);
 
@@ -652,7 +639,6 @@ private:
   btav_source_callbacks_t* callbacks_;
   bool enabled_;
   bool a2dp_offload_enabled_;
-  bool invalid_peer_check_;  // pending to check at BTA_AV_OPEN_EVT
   int max_connected_peers_;
   std::map<RawAddress, BtifAvPeer*> peers_;
   std::set<RawAddress> silenced_peers_;
@@ -671,7 +657,6 @@ public:
   BtifAvSink()
       : callbacks_(nullptr),
         enabled_(false),
-        invalid_peer_check_(false),
         max_connected_peers_(kDefaultMaxConnectedAudioDevices) {}
   ~BtifAvSink();
 
@@ -682,8 +667,6 @@ public:
   btav_sink_callbacks_t* Callbacks() { return callbacks_; }
   bool Enabled() const { return enabled_; }
 
-  // TODO(b/321806163): Remove this method as part of flag cleanup
-  void SetInvalidPeerCheck(bool invalid_peer_check) { invalid_peer_check_ = invalid_peer_check; }
   BtifAvPeer* FindPeer(const RawAddress& peer_address);
   BtifAvPeer* FindPeerByHandle(tBTA_AV_HNDL bta_handle);
   BtifAvPeer* FindPeerByPeerId(uint8_t peer_id);
@@ -727,17 +710,8 @@ public:
     }
     if (peer_address.IsEmpty()) {
       log::verbose("peer address is empty, shutdown the Audio sink");
-      if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-        if (!bta_av_co_set_active_sink_peer(peer_address)) {
-          log::warn("unable to set active peer to empty in BtaAvCo");
-        }
-      } else {
-        if (!btif_av_src_sink_coexist_enabled() ||
-            (btif_av_src_sink_coexist_enabled() && btif_av_source_active_peer().IsEmpty())) {
-          if (!bta_av_co_set_active_peer(peer_address)) {
-            log::warn("unable to set active peer to empty in BtaAvCo");
-          }
-        }
+      if (!bta_av_co_set_active_sink_peer(peer_address)) {
+        log::warn("unable to set active peer to empty in BtaAvCo");
       }
 
       btif_a2dp_sink_end_session(active_peer_);
@@ -747,10 +721,6 @@ public:
       return true;
     }
 
-    if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink() &&
-        btif_av_src_sink_coexist_enabled()) {
-      btif_av_source_delete_active_peer();
-    }
     BtifAvPeer* peer = FindPeer(peer_address);
     if (peer == nullptr || !peer->IsConnected()) {
       log::error("Error setting {} as active Sink peer", peer_address);
@@ -766,27 +736,6 @@ public:
     log::info("Setting the active peer to peer address {}", peer_address);
     active_peer_ = peer_address;
     return true;
-  }
-
-  void DeleteActivePeer(void) {
-    log::info("active_peer={}", active_peer_);
-
-    if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-      if (!bta_av_co_set_active_sink_peer(RawAddress::kEmpty)) {
-        log::warn("unable to set active peer to empty in BtaAvCo");
-      }
-    } else {
-      if (btif_av_source_active_peer().IsEmpty()) {
-        if (!bta_av_co_set_active_peer(RawAddress::kEmpty)) {
-          log::warn("unable to set active peer to empty in BtaAvCo");
-        }
-      } else {
-        log::warn("there is an active peer as sink role");
-      }
-    }
-    btif_a2dp_sink_end_session(active_peer_);
-    btif_a2dp_sink_shutdown();
-    active_peer_ = RawAddress::kEmpty;
   }
 
   /**
@@ -809,7 +758,6 @@ private:
 
   btav_sink_callbacks_t* callbacks_;
   bool enabled_;
-  bool invalid_peer_check_;  // pending to check at BTA_AV_OPEN_EVT
   int max_connected_peers_;
   std::map<RawAddress, BtifAvPeer*> peers_;
   RawAddress active_peer_;
@@ -851,6 +799,7 @@ static void btif_report_connection_state(const RawAddress& peer_address,
                                          uint8_t error_code, const A2dpType local_a2dp_type);
 static void btif_report_audio_state(const RawAddress& peer_address, btav_audio_state_t state,
                                     const A2dpType local_a2dp_type);
+static void btif_report_audio_delay(const RawAddress& peer_address, int delay);
 static void btif_av_report_sink_audio_config_state(const RawAddress& peer_address, int sample_rate,
                                                    int channel_count);
 static void btif_av_query_mandatory_codec_priority(const RawAddress& peer_address);
@@ -869,74 +818,39 @@ static BtifAvPeer* btif_av_sink_find_peer(const RawAddress& peer_address) {
 
 static BtifAvPeer* btif_av_find_peer(const RawAddress& peer_address,
                                      const A2dpType local_a2dp_type) {
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    if (btif_av_source.Enabled() && local_a2dp_type == A2dpType::kSource) {
-      BtifAvPeer* sourcePeer = btif_av_source_find_peer(peer_address);
-      if (sourcePeer != nullptr) {
-        return sourcePeer;
-      }
+  if (btif_av_source.Enabled() && local_a2dp_type == A2dpType::kSource) {
+    BtifAvPeer* sourcePeer = btif_av_source_find_peer(peer_address);
+    if (sourcePeer != nullptr) {
+      return sourcePeer;
     }
-    if (btif_av_sink.Enabled() && local_a2dp_type == A2dpType::kSink) {
-      BtifAvPeer* sinkPeer = btif_av_sink_find_peer(peer_address);
-      if (sinkPeer != nullptr) {
-        return sinkPeer;
-      }
-    }
-    if (btif_av_source.Enabled()) {
-      BtifAvPeer* sourcePeer = btif_av_source_find_peer(peer_address);
-      if (sourcePeer != nullptr) {
-        return sourcePeer;
-      }
-    }
-    if (btif_av_sink.Enabled()) {
-      BtifAvPeer* sinkPeer = btif_av_sink_find_peer(peer_address);
-      if (sinkPeer != nullptr) {
-        return sinkPeer;
-      }
-    }
-    log::info("Unable to find the peer {}", peer_address);
-    return nullptr;
   }
-  if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
-    BtifAvPeer* peer = nullptr;
-    peer = btif_av_source_find_peer(peer_address);
-    if (nullptr == peer) {
-      return btif_av_sink_find_peer(peer_address);
+  if (btif_av_sink.Enabled() && local_a2dp_type == A2dpType::kSink) {
+    BtifAvPeer* sinkPeer = btif_av_sink_find_peer(peer_address);
+    if (sinkPeer != nullptr) {
+      return sinkPeer;
     }
-    return peer;
   }
   if (btif_av_source.Enabled()) {
-    return btif_av_source_find_peer(peer_address);
+    BtifAvPeer* sourcePeer = btif_av_source_find_peer(peer_address);
+    if (sourcePeer != nullptr) {
+      return sourcePeer;
+    }
   }
   if (btif_av_sink.Enabled()) {
-    return btif_av_sink_find_peer(peer_address);
+    BtifAvPeer* sinkPeer = btif_av_sink_find_peer(peer_address);
+    if (sinkPeer != nullptr) {
+      return sinkPeer;
+    }
   }
+  log::info("Unable to find the peer {}", peer_address);
   return nullptr;
 }
 
 static BtifAvPeer* btif_av_find_active_peer(const A2dpType local_a2dp_type) {
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    if (btif_av_source.Enabled() && local_a2dp_type == A2dpType::kSource) {
-      return btif_av_source_find_peer(btif_av_source.ActivePeer());
-    }
-    if (btif_av_sink.Enabled() && local_a2dp_type == A2dpType::kSink) {
-      return btif_av_sink_find_peer(btif_av_sink.ActivePeer());
-    }
-    return nullptr;
-  }
-
-  if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
-    BtifAvPeer* peer = nullptr;
-    peer = btif_av_source_find_peer(btif_av_source.ActivePeer());
-    if (nullptr == peer) {
-      return btif_av_sink_find_peer(btif_av_sink.ActivePeer());
-    }
-    return peer;
-  }
-  if (btif_av_source.Enabled()) {
+  if (btif_av_source.Enabled() && local_a2dp_type == A2dpType::kSource) {
     return btif_av_source_find_peer(btif_av_source.ActivePeer());
   }
-  if (btif_av_sink.Enabled()) {
+  if (btif_av_sink.Enabled() && local_a2dp_type == A2dpType::kSink) {
     return btif_av_sink_find_peer(btif_av_sink.ActivePeer());
   }
   return nullptr;
@@ -973,7 +887,7 @@ const RawAddress& btif_av_find_by_handle(tBTA_AV_HNDL bta_handle) {
  * Local helper functions
  *****************************************************************************/
 
-const char* dump_av_sm_event_name(btif_av_sm_event_t event) {
+static const char* dump_av_sm_event_name(btif_av_sm_event_t event) {
   switch (static_cast<int>(event)) {
     CASE_RETURN_STR(BTA_AV_ENABLE_EVT)
     CASE_RETURN_STR(BTA_AV_REGISTER_EVT)
@@ -1017,10 +931,6 @@ const char* dump_av_sm_event_name(btif_av_sm_event_t event) {
   }
 }
 
-const char* dump_av_sm_event_name(int event) {
-  return dump_av_sm_event_name(static_cast<btif_av_sm_event_t>(event));
-}
-
 BtifAvEvent::BtifAvEvent(uint32_t event, const void* p_data, size_t data_length)
     : event_(event), data_(nullptr), data_length_(0) {
   DeepCopy(event, p_data, data_length);
@@ -1041,7 +951,7 @@ BtifAvEvent::~BtifAvEvent() { DeepFree(); }
 std::string BtifAvEvent::ToString() const { return BtifAvEvent::EventName(event_); }
 
 std::string BtifAvEvent::EventName(uint32_t event) {
-  std::string name = dump_av_sm_event_name((btif_av_sm_event_t)event);
+  std::string name = dump_av_sm_event_name(static_cast<btif_av_sm_event_t>(event));
   std::stringstream ss_value;
   ss_value << "(0x" << std::hex << event << ")";
   return name + ss_value.str();
@@ -1177,7 +1087,7 @@ std::string BtifAvPeer::FlagsToString() const {
     result = "None";
   }
 
-  return base::StringPrintf("0x%x(%s)", flags_, result.c_str());
+  return std::format("0x{:x}({})", flags_, result);
 }
 
 bt_status_t BtifAvPeer::Init() {
@@ -1201,17 +1111,6 @@ bool BtifAvPeer::CanBeDeleted() const {
 }
 
 const RawAddress& BtifAvPeer::ActivePeerAddress() const {
-  if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
-      RawAddress addr = btif_av_sink.ActivePeer();
-      if (RawAddress::kEmpty == addr) {
-        log::warn("A2DP peer {} is Sink", btif_av_source.ActivePeer());
-        return btif_av_source.ActivePeer();
-      }
-      log::warn("A2DP peer {} is Source", btif_av_sink.ActivePeer());
-      return btif_av_sink.ActivePeer();
-    }
-  }
   if (IsSource()) {
     return btif_av_sink.ActivePeer();
   }
@@ -1241,16 +1140,16 @@ void BtifAvSource::Init(btav_source_callbacks_t* callbacks, int max_connected_au
                         const std::vector<btav_a2dp_codec_config_t>& offloading_preference,
                         std::vector<btav_a2dp_codec_info_t>* supported_codecs,
                         std::promise<bt_status_t> complete_promise) {
+  callbacks_ = callbacks;
+  max_connected_peers_ = max_connected_audio_devices;
   log::info("max_connected_audio_devices={}", max_connected_audio_devices);
+
   Cleanup();
   CleanupAllPeers();
-  max_connected_peers_ = max_connected_audio_devices;
 
-  /* A2DP OFFLOAD */
   a2dp_offload_enabled_ = GetInterfaceToProfiles()->config->isA2DPOffloadEnabled();
-  log::verbose("a2dp_offload.enable = {}", a2dp_offload_enabled_);
+  log::info("a2dp_offload.enable={}", a2dp_offload_enabled_);
 
-  callbacks_ = callbacks;
   if (a2dp_offload_enabled_) {
     tBTM_BLE_VSC_CB vsc_cb = {};
     BTM_BleGetVendorCapabilities(&vsc_cb);
@@ -1259,12 +1158,14 @@ void BtifAvSource::Init(btav_source_callbacks_t* callbacks, int max_connected_au
     bluetooth::audio::a2dp::update_codec_offloading_capabilities(offloading_preference,
                                                                  supports_a2dp_hw_offload_v2);
   }
+
   bta_av_co_init(codec_priorities, supported_codecs);
 
   if (!btif_a2dp_source_init()) {
     complete_promise.set_value(BT_STATUS_FAIL);
     return;
   }
+
   enabled_ = true;
   btif_enable_service(BTA_A2DP_SOURCE_SERVICE_ID);
   complete_promise.set_value(BT_STATUS_SUCCESS);
@@ -1329,7 +1230,7 @@ BtifAvPeer* BtifAvSource::FindOrCreatePeer(const RawAddress& peer_address,
     return peer;
   }
 
-  // Find next availabie Peer ID to use
+  // Find next available Peer ID to use
   uint8_t peer_id;
   for (peer_id = kPeerIdMin; peer_id < kPeerIdMax; peer_id++) {
     /* because the peer id may be in source cb and we cannot use it */
@@ -1376,14 +1277,6 @@ bool BtifAvSource::AllowedToConnect(const RawAddress& peer_address) const {
   std::lock_guard<std::recursive_mutex> lock(btifavsource_peers_lock_);
   int connected = 0;
 
-  if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink() &&
-      btif_av_src_sink_coexist_enabled() && invalid_peer_check_) {
-    log::info(
-            "invalid_peer_check_ so allow to connect here, when BTA_AV_OPEN_EVT "
-            "coming, would check again!");
-    return true;
-  }
-
   // Count peers that are in the process of connecting or already connected
   for (auto it : peers_) {
     const BtifAvPeer* peer = it.second;
@@ -1392,12 +1285,6 @@ bool BtifAvSource::AllowedToConnect(const RawAddress& peer_address) const {
       case BtifAvStateMachine::kStateOpened:
       case BtifAvStateMachine::kStateStarted:
         if (peer->PeerAddress() == peer_address) {
-          /* we should check if another role is used */
-          if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink() &&
-              btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
-            break;
-          }
-
           return true;  // Already connected or accounted for
         }
         connected++;
@@ -1406,25 +1293,10 @@ bool BtifAvSource::AllowedToConnect(const RawAddress& peer_address) const {
         break;
     }
   }
-  if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink() &&
-      btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
-    log::info("connected={}, max_connected_peers_={}, sink_peers={}", connected,
-              max_connected_peers_, btif_av_sink.GetPeersCount());
-    /* if source device connected, don't connect sink device */
-
-    if (connected >= max_connected_peers_ || btif_av_sink.GetPeersCount() != 0) {
-      return false;
-    } else {
-      return true;
-    }
-  }
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    const int sink_connected_peers_size = btif_av_sink.GetPeersCount();
-    log::info("connected={}, max_connected_peers_={}, sink_connected_peers_size={}", connected,
-              max_connected_peers_, btif_av_sink.GetPeersCount());
-    return (connected + sink_connected_peers_size) < max_connected_peers_;
-  }
-  return connected < max_connected_peers_;
+  const int sink_connected_peers_size = btif_av_sink.GetPeersCount();
+  log::info("connected={}, max_connected_peers_={}, sink_connected_peers_size={}", connected,
+            max_connected_peers_, btif_av_sink.GetPeersCount());
+  return (connected + sink_connected_peers_size) < max_connected_peers_;
 }
 
 void BtifAvSource::DumpPeersInfo(int fd) {
@@ -1619,7 +1491,7 @@ BtifAvPeer* BtifAvSink::FindOrCreatePeer(const RawAddress& peer_address, tBTA_AV
     return peer;
   }
 
-  // Find next availabie Peer ID to use
+  // Find next available Peer ID to use
   uint8_t peer_id;
   for (peer_id = kPeerIdMin; peer_id < kPeerIdMax; peer_id++) {
     /* because the peer id may be in source cb and we cannot use it */
@@ -1677,13 +1549,6 @@ bool BtifAvSink::AllowedToConnect(const RawAddress& peer_address) const {
   std::lock_guard<std::recursive_mutex> lock(btifavsink_peers_lock_);
   int connected = 0;
 
-  if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink() &&
-      btif_av_src_sink_coexist_enabled() && invalid_peer_check_) {
-    log::info(
-            "invalid_peer_check_ so allow to connect here, when BTA_AV_OPEN_EVT "
-            "coming, would check again!");
-    return true;
-  }
   // Count peers that are in the process of connecting or already connected
   for (auto it : peers_) {
     const BtifAvPeer* peer = it.second;
@@ -1692,12 +1557,6 @@ bool BtifAvSink::AllowedToConnect(const RawAddress& peer_address) const {
       case BtifAvStateMachine::kStateOpened:
       case BtifAvStateMachine::kStateStarted:
         if (peer->PeerAddress() == peer_address) {
-          if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-            /* we should check if another role is used */
-            if (btif_av_both_enable()) {
-              break;
-            }
-          }
           return true;  // Already connected or accounted for
         }
         connected++;
@@ -1707,7 +1566,8 @@ bool BtifAvSink::AllowedToConnect(const RawAddress& peer_address) const {
         if ((btif_a2dp_sink_get_audio_track() != nullptr) &&
             (peer->PeerAddress() != peer_address)) {
           log::info("there is another peer with audio track({}), another={}, peer={}",
-                    fmt::ptr(btif_a2dp_sink_get_audio_track()), peer->PeerAddress(), peer_address);
+                    std::format_ptr(btif_a2dp_sink_get_audio_track()), peer->PeerAddress(),
+                    peer_address);
           connected++;
         }
         break;
@@ -1715,20 +1575,10 @@ bool BtifAvSink::AllowedToConnect(const RawAddress& peer_address) const {
         break;
     }
   }
-  if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink() && btif_av_both_enable()) {
-    log::info("connected={}, max_connected_peers_={}, source_peers={}", connected,
-              max_connected_peers_, btif_av_source.GetPeersCount());
-    /* if source device connected, don't connect sink device */
-    return (connected < max_connected_peers_) && (btif_av_source.GetPeersCount() == 0);
-  }
-
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    const int source_connected_peers_size = btif_av_source.GetPeersCount();
-    log::info("connected={}, max_connected_peers_={}, source_connected_peers_size={}", connected,
-              max_connected_peers_, source_connected_peers_size);
-    return (connected + source_connected_peers_size) < max_connected_peers_;
-  }
-  return connected < max_connected_peers_;
+  const int source_connected_peers_size = btif_av_source.GetPeersCount();
+  log::info("connected={}, max_connected_peers_={}, source_connected_peers_size={}", connected,
+            max_connected_peers_, source_connected_peers_size);
+  return (connected + source_connected_peers_size) < max_connected_peers_;
 }
 
 void BtifAvSink::DeleteIdlePeers() {
@@ -2005,15 +1855,6 @@ bool BtifAvStateMachine::StateIdle::ProcessEvent(uint32_t event, void* p_data) {
           log::verbose("Peer {} sep={}, open_sep={}", peer_.PeerAddress(), peer_.PeerSep(),
                        p_bta_data->open.sep);
           /* if peer is wrong sep type, move it to BtifAvSxxx */
-          if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-            if (peer_.PeerSep() == AVDT_TSEP_SNK) {
-              log::verbose("set source invalid_peer_check as false");
-              btif_av_source.SetInvalidPeerCheck(false);
-            } else {
-              log::verbose("set sink invalid_peer_check as false");
-              btif_av_sink.SetInvalidPeerCheck(false);
-            }
-          }
           if (peer_.PeerSep() != p_bta_data->open.sep) {
             BtifAvPeer* tmp_peer = nullptr;
             if (peer_.PeerSep() == AVDT_TSEP_SNK) {
@@ -2061,11 +1902,7 @@ bool BtifAvStateMachine::StateIdle::ProcessEvent(uint32_t event, void* p_data) {
                                        peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
           peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
         } else {
-          if (peer_.IsSink()) {
-            // If queued PLAY command, send it now
-            btif_rc_check_handle_pending_play(p_bta_data->open.bd_addr,
-                                              (p_bta_data->open.status == BTA_AV_SUCCESS));
-          } else if (peer_.IsSource() && (p_bta_data->open.status == BTA_AV_SUCCESS)) {
+          if (peer_.IsSource() && (p_bta_data->open.status == BTA_AV_SUCCESS)) {
             // Bring up AVRCP connection as well
             BTA_AvOpenRc(peer_.BtaHandle());
           }
@@ -2161,8 +1998,7 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
       // incoming/outgoing connect/disconnect requests.
       log::warn("Peer {} : event={}: transitioning to Idle due to ACL Disconnect",
                 peer_.PeerAddress(), BtifAvEvent::EventName(event));
-      log_counter_metrics_btif(
-              android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_ACL_DISCONNECTED, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_CONNECTION_ACL_DISCONNECTED);
       btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
                                    bt_status_t::BT_STATUS_FAIL, BTA_AV_FAIL,
                                    peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
@@ -2174,8 +2010,7 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
     case BTA_AV_REJECT_EVT:
       log::warn("Peer {} : event={} flags={}", peer_.PeerAddress(), BtifAvEvent::EventName(event),
                 peer_.FlagsToString());
-      log_counter_metrics_btif(
-              android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_REJECT_EVT, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_CONNECTION_REJECT_EVT);
       btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
                                    bt_status_t::BT_STATUS_AUTH_REJECTED, BTA_AV_FAIL,
                                    peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
@@ -2201,15 +2036,6 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
           log::verbose("Peer {} sep={}, open_sep={}", peer_.PeerAddress(), peer_.PeerSep(),
                        p_bta_data->open.sep);
           /* if peer is wrong sep type, move it to BtifAvSxxx */
-          if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-            if (peer_.PeerSep() == AVDT_TSEP_SNK) {
-              log::verbose("set source invalid_peer_check as false");
-              btif_av_source.SetInvalidPeerCheck(false);
-            } else {
-              log::verbose("set sink invalid_peer_check as false");
-              btif_av_sink.SetInvalidPeerCheck(false);
-            }
-          }
           if (peer_.PeerSep() != p_bta_data->open.sep) {
             BtifAvPeer* tmp_peer = nullptr;
             if (peer_.PeerSep() == AVDT_TSEP_SNK) {
@@ -2240,7 +2066,7 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
         log::assert_that(peer_.PeerSep() == p_bta_data->open.sep,
                          "assert failed: peer_.PeerSep() == p_bta_data->open.sep");
         /** normally it can be checked in IDLE PENDING/CONNECT_REQ, in case:
-         * 1 speacker connected to DUT and phone connect DUT, because
+         * 1 speaker connected to DUT and phone connect DUT, because
          * default
          * connect req is as SINK peer. only at here, we can know which
          * role
@@ -2265,11 +2091,10 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
         btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_CONNECTED,
                                      bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
                                      peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
-        log_counter_metrics_btif(
-                android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_SUCCESS, 1);
+        bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_CONNECTION_SUCCESS);
       } else {
         if (btif_rc_is_connected_peer(peer_.PeerAddress())) {
-          // Disconnect the AVRCP connection, in case the A2DP connectiton
+          // Disconnect the AVRCP connection, in case the A2DP connection
           // failed for any reason.
           log::warn("Peer {} : Disconnecting AVRCP", peer_.PeerAddress());
           uint8_t peer_handle = btif_rc_get_connected_peer_handle(peer_.PeerAddress());
@@ -2284,17 +2109,12 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
         btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
                                      bt_status_t::BT_STATUS_FAIL, status,
                                      peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
-        log_counter_metrics_btif(
-                android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_FAILURE, 1);
+        bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_CONNECTION_FAILURE);
       }
 
       // Change state to Open/Idle based on the status
       peer_.StateMachine().TransitionTo(av_state);
-      if (peer_.IsSink()) {
-        // If queued PLAY command, send it now
-        btif_rc_check_handle_pending_play(p_bta_data->open.bd_addr,
-                                          (p_bta_data->open.status == BTA_AV_SUCCESS));
-      } else if (peer_.IsSource() && (p_bta_data->open.status == BTA_AV_SUCCESS)) {
+      if (peer_.IsSource() && (p_bta_data->open.status == BTA_AV_SUCCESS)) {
         // Bring up AVRCP connection as well
         if (btif_av_src_sink_coexist_enabled() &&
             btif_av_sink.AllowedToConnect(peer_.PeerAddress())) {
@@ -2328,8 +2148,7 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
               "Peer {} : event={} : device is already connecting, ignore Connect "
               "request",
               peer_.PeerAddress(), BtifAvEvent::EventName(event));
-      log_counter_metrics_btif(android::bluetooth::CodePathCounterKeyEnum::A2DP_ALREADY_CONNECTING,
-                               1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_ALREADY_CONNECTING);
       btif_queue_advance();
     } break;
 
@@ -2340,16 +2159,14 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
               "Peer {} : event={} : device is already connecting, ignore incoming "
               "request",
               peer_.PeerAddress(), BtifAvEvent::EventName(event));
-      log_counter_metrics_btif(android::bluetooth::CodePathCounterKeyEnum::A2DP_ALREADY_CONNECTING,
-                               1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_ALREADY_CONNECTING);
     } break;
 
     case BTIF_AV_OFFLOAD_START_REQ_EVT:
       log::error("Peer {} : event={}: stream is not Opened", peer_.PeerAddress(),
                  BtifAvEvent::EventName(event));
       btif_a2dp_on_offload_started(peer_.PeerAddress(), BTA_AV_FAIL);
-      log_counter_metrics_btif(
-              android::bluetooth::CodePathCounterKeyEnum::A2DP_OFFLOAD_START_REQ_FAILURE, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_OFFLOAD_START_REQ_FAILURE);
       break;
 
     case BTA_AV_CLOSE_EVT:
@@ -2358,8 +2175,7 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
                                    bt_status_t::BT_STATUS_FAIL, BTA_AV_FAIL,
                                    peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
-      log_counter_metrics_btif(android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_CLOSE,
-                               1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_CONNECTION_CLOSE);
       DEVICE_IOT_CONFIG_ADDR_INT_ADD_ONE(peer_.PeerAddress(), IOT_CONF_KEY_A2DP_CONN_FAIL_COUNT);
       if (peer_.SelfInitiatedConnection()) {
         btif_queue_advance();
@@ -2373,8 +2189,7 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
                                    peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
       DEVICE_IOT_CONFIG_ADDR_INT_ADD_ONE(peer_.PeerAddress(), IOT_CONF_KEY_A2DP_CONN_FAIL_COUNT);
-      log_counter_metrics_btif(
-              android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_DISCONNECTED, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_CONNECTION_DISCONNECTED);
       if (peer_.SelfInitiatedConnection()) {
         btif_queue_advance();
       }
@@ -2392,8 +2207,7 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event, void* p_data
       CHECK_RC_EVENT(event, reinterpret_cast<tBTA_AV*>(p_data));
 
     default:
-      log_counter_metrics_btif(
-              android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_UNKNOWN_EVENT, 1);
+      bluetooth::metrics::Counter(bluetooth::metrics::CounterKey::A2DP_CONNECTION_UNKNOWN_EVENT);
       log::warn("Peer {} : Unhandled event={}", peer_.PeerAddress(), BtifAvEvent::EventName(event));
       return false;
   }
@@ -2487,12 +2301,12 @@ bool BtifAvStateMachine::StateOpened::ProcessEvent(uint32_t event, void* p_data)
         }
 
         // Invoke the started handler only when initiator.
-        if (!com::android::bluetooth::flags::a2dp_ignore_started_when_responder() ||
-            peer_.CheckFlags(BtifAvPeer::kFlagPendingStart)) {
-          if (btif_a2dp_on_started(peer_.PeerAddress(), &p_av->start, A2dpType::kSource)) {
-            // Only clear pending flag after acknowledgement
-            peer_.ClearFlags(BtifAvPeer::kFlagPendingStart);
-          }
+        log::info("Peer should suspend: {}", should_suspend);
+
+        if (!should_suspend &&
+            btif_a2dp_on_started(peer_.PeerAddress(), &p_av->start, A2dpType::kSource)) {
+          // Only clear pending flag after acknowledgement
+          peer_.ClearFlags(BtifAvPeer::kFlagPendingStart);
         }
       }
 
@@ -2511,8 +2325,7 @@ bool BtifAvStateMachine::StateOpened::ProcessEvent(uint32_t event, void* p_data)
         btif_av_source_dispatch_sm_event(peer_.PeerAddress(), BTIF_AV_SUSPEND_STREAM_REQ_EVT);
       }
 
-      if (com::android::bluetooth::flags::av_stream_reconfigure_fix() &&
-          peer_.CheckFlags(BtifAvPeer::kFlagPendingReconfigure)) {
+      if (peer_.CheckFlags(BtifAvPeer::kFlagPendingReconfigure)) {
         log::info(
                 "Peer {} : Stream started but reconfiguration pending. "
                 "Reconfiguring stream",
@@ -2573,8 +2386,7 @@ bool BtifAvStateMachine::StateOpened::ProcessEvent(uint32_t event, void* p_data)
         if (peer_.CheckFlags(BtifAvPeer::kFlagPendingStart)) {
           log::error("Peer {} : cannot proceed to do AvStart", peer_.PeerAddress());
           peer_.ClearFlags(BtifAvPeer::kFlagPendingStart);
-          bluetooth::audio::a2dp::ack_stream_started(
-                  bluetooth::audio::a2dp::BluetoothAudioStatus::FAILURE);
+          bluetooth::audio::a2dp::ack_stream_started(bluetooth::audio::a2dp::Status::FAILURE);
         }
         if (peer_.IsSink()) {
           btif_av_source_disconnect(peer_.PeerAddress());
@@ -2589,6 +2401,12 @@ bool BtifAvStateMachine::StateOpened::ProcessEvent(uint32_t event, void* p_data)
                   peer_.PeerAddress());
         std::promise<void> peer_ready_promise;
         std::future<void> peer_ready_future = peer_ready_promise.get_future();
+
+        // The stream may not be restarted without an explicit request from the
+        // Bluetooth Audio HAL. Any start request that was pending before the
+        // reconfiguration is invalidated when the session is ended.
+        peer_.ClearFlags(BtifAvPeer::kFlagPendingStart);
+
         btif_a2dp_source_start_session(peer_.PeerAddress(), std::move(peer_ready_promise));
       }
       if (peer_.CheckFlags(BtifAvPeer::kFlagPendingStart)) {
@@ -2753,6 +2571,12 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(uint32_t event, void* p_data
       // Wait in closing state until fully closed
       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateClosing);
       break;
+
+    case BTIF_AV_CONNECT_REQ_EVT: {
+      log::warn("Peer {} : Ignore {} for same device", peer_.PeerAddress(),
+                BtifAvEvent::EventName(event));
+      btif_queue_advance();
+    } break;
 
     case BTA_AV_SUSPEND_EVT: {
       log::info("Peer {} : event={} status={} initiator={} flags={}", peer_.PeerAddress(),
@@ -2984,7 +2808,7 @@ static void btif_av_source_initiate_av_open_timer_timeout(void* data) {
   BtifAvPeer* peer = reinterpret_cast<BtifAvPeer*>(data);
   bool device_connected = false;
 
-  if (com::android::bluetooth::flags::avrcp_connect_a2dp_with_delay() && is_new_avrcp_enabled()) {
+  if (is_new_avrcp_enabled()) {
     // check if device is connected
     if (bluetooth::avrcp::AvrcpService::Get() != nullptr) {
       device_connected =
@@ -3051,6 +2875,9 @@ static void btif_report_connection_state(const RawAddress& peer_address,
     if (peer->IsSink()) {
       do_in_jni_thread(base::BindOnce(btif_av_source.Callbacks()->connection_state_cb, peer_address,
                                       state, btav_error_t{}));
+      if (error_code != BTA_AV_SUCCESS) {
+        bluetooth::metrics::LogA2dpBtifAvStateChangeEvent(peer_address, error_code);
+      }
     } else if (peer->IsSource()) {
       do_in_jni_thread(base::BindOnce(btif_av_sink.Callbacks()->connection_state_cb, peer_address,
                                       state, btav_error_t{}));
@@ -3062,6 +2889,9 @@ static void btif_report_connection_state(const RawAddress& peer_address,
     do_in_jni_thread(base::BindOnce(btif_av_source.Callbacks()->connection_state_cb, peer_address,
                                     state,
                                     btav_error_t{.status = status, .error_code = error_code}));
+    if (error_code != BTA_AV_SUCCESS) {
+      bluetooth::metrics::LogA2dpBtifAvStateChangeEvent(peer_address, error_code);
+    }
   } else if (btif_av_sink.Enabled()) {
     do_in_jni_thread(base::BindOnce(btif_av_sink.Callbacks()->connection_state_cb, peer_address,
                                     state,
@@ -3117,7 +2947,19 @@ static void btif_report_audio_state(const RawAddress& peer_address, btav_audio_s
                                                   ? AudioCodingModeEnum::AUDIO_CODING_MODE_HARDWARE
                                                   : AudioCodingModeEnum::AUDIO_CODING_MODE_SOFTWARE;
 
-  log_a2dp_playback_event(peer_address, playback_state, audio_coding_mode);
+  bluetooth::metrics::LogMetricA2dpPlaybackEvent(peer_address, playback_state, audio_coding_mode);
+}
+
+/**
+ * Report the audio delay of the A2DP connection.
+ * @param peer_address the peer address
+ * @param delay the audio delay measured in 1/10ms
+ */
+static void btif_report_audio_delay(const RawAddress& peer_address, int delay) {
+  if (btif_av_source.Enabled()) {
+    do_in_jni_thread(base::BindOnce(btif_av_source.Callbacks()->audio_delay_reported_cb,
+                                    peer_address, delay));
+  }
 }
 
 void btif_av_report_source_codec_state(
@@ -3195,9 +3037,6 @@ static BtifAvPeer* btif_av_handle_both_peer(uint8_t peer_sep, const RawAddress& 
           log::verbose("peer_sep({}), create a new sink peer", peer_sep);
           peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
         } else {
-          if (!com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-            btif_av_source.SetInvalidPeerCheck(true);
-          }
           if (btif_av_source.GetPeersCount() != 0) {
             log::verbose(
                     "peer_sep invalid, and already has sink peer, so try create a "
@@ -3419,7 +3258,7 @@ static void btif_av_handle_bta_av_event(uint8_t peer_sep, const BtifAvEvent& bti
         }
         break;
       } else {
-        FALLTHROUGH_INTENDED;
+        [[fallthrough]];
       }
     }
     case BTA_AV_OFFLOAD_START_RSP_EVT: {
@@ -3470,7 +3309,7 @@ static void btif_av_handle_bta_av_event(uint8_t peer_sep, const BtifAvEvent& bti
 
 bool btif_av_both_enable(void) { return btif_av_sink.Enabled() && btif_av_source.Enabled(); }
 
-bool is_a2dp_source_property_enabled(void) {
+static bool is_a2dp_source_property_enabled(void) {
 #ifdef __ANDROID__
   return android::sysprop::BluetoothProperties::isProfileA2dpSourceEnabled().value_or(false);
 #else
@@ -3478,7 +3317,7 @@ bool is_a2dp_source_property_enabled(void) {
 #endif
 }
 
-bool is_a2dp_sink_property_enabled(void) {
+static bool is_a2dp_sink_property_enabled(void) {
 #ifdef __ANDROID__
   return android::sysprop::BluetoothProperties::isProfileA2dpSinkEnabled().value_or(false);
 #else
@@ -3486,10 +3325,7 @@ bool is_a2dp_sink_property_enabled(void) {
 #endif
 }
 bool btif_av_src_sink_coexist_enabled(void) {
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink()) {
-    return is_a2dp_sink_property_enabled() && is_a2dp_source_property_enabled();
-  }
-  return android::sysprop::bluetooth::A2dp::src_sink_coexist().value_or(false);
+  return is_a2dp_sink_property_enabled() && is_a2dp_source_property_enabled();
 }
 
 static void bta_av_source_callback(tBTA_AV_EVT event, tBTA_AV* p_data) {
@@ -3594,6 +3430,7 @@ bt_status_t btif_av_source_init(btav_source_callbacks_t* callbacks, int max_conn
 // Initializes the AV interface for sink mode
 bt_status_t btif_av_sink_init(btav_sink_callbacks_t* callbacks, int max_connected_audio_devices) {
   log::info("");
+
   std::promise<bt_status_t> init_complete_promise;
   std::future<bt_status_t> init_complete_promise_future = init_complete_promise.get_future();
   const auto status = do_in_main_thread(
@@ -3621,25 +3458,24 @@ void btif_av_sink_set_audio_track_gain(float gain) {
 }
 
 // Establishes the AV signalling channel with the remote headset
-static bt_status_t connect_int(RawAddress* peer_address, uint16_t uuid) {
-  log::info("peer={} uuid=0x{:x}", *peer_address, uuid);
+static bt_status_t connect_int(RawAddress peer_address, uint16_t uuid) {
+  log::info("peer={} uuid=0x{:x}", peer_address, uuid);
 
   if (btif_av_both_enable()) {
-    const RawAddress tmp = *peer_address;
     if (uuid == UUID_SERVCLASS_AUDIO_SOURCE) {
-      btif_av_source_dispatch_sm_event(tmp, BTIF_AV_CONNECT_REQ_EVT);
+      btif_av_source_dispatch_sm_event(peer_address, BTIF_AV_CONNECT_REQ_EVT);
     } else if (uuid == UUID_SERVCLASS_AUDIO_SINK) {
-      btif_av_sink_dispatch_sm_event(tmp, BTIF_AV_CONNECT_REQ_EVT);
+      btif_av_sink_dispatch_sm_event(peer_address, BTIF_AV_CONNECT_REQ_EVT);
     }
     return BT_STATUS_SUCCESS;
   }
 
-  auto connection_task = [](RawAddress* peer_address, uint16_t uuid) {
+  auto connection_task = [](RawAddress peer_address, uint16_t uuid) {
     BtifAvPeer* peer = nullptr;
     if (uuid == UUID_SERVCLASS_AUDIO_SOURCE) {
-      peer = btif_av_source.FindOrCreatePeer(*peer_address, kBtaHandleUnknown);
+      peer = btif_av_source.FindOrCreatePeer(peer_address, kBtaHandleUnknown);
     } else if (uuid == UUID_SERVCLASS_AUDIO_SINK) {
-      peer = btif_av_sink.FindOrCreatePeer(*peer_address, kBtaHandleUnknown);
+      peer = btif_av_sink.FindOrCreatePeer(peer_address, kBtaHandleUnknown);
     }
     if (peer == nullptr) {
       btif_queue_advance();
@@ -3703,8 +3539,7 @@ bt_status_t btif_av_source_connect(const RawAddress& peer_address) {
     return BT_STATUS_NOT_READY;
   }
 
-  RawAddress peer_address_copy(peer_address);
-  return btif_queue_connect(UUID_SERVCLASS_AUDIO_SOURCE, &peer_address_copy, connect_int);
+  return btif_queue_connect(UUID_SERVCLASS_AUDIO_SOURCE, peer_address, connect_int);
 }
 
 bt_status_t btif_av_sink_connect(const RawAddress& peer_address) {
@@ -3715,8 +3550,7 @@ bt_status_t btif_av_sink_connect(const RawAddress& peer_address) {
     return BT_STATUS_NOT_READY;
   }
 
-  RawAddress peer_address_copy(peer_address);
-  return btif_queue_connect(UUID_SERVCLASS_AUDIO_SINK, &peer_address_copy, connect_int);
+  return btif_queue_connect(UUID_SERVCLASS_AUDIO_SINK, peer_address, connect_int);
 }
 
 bt_status_t btif_av_source_disconnect(const RawAddress& peer_address) {
@@ -3820,7 +3654,6 @@ bt_status_t btif_av_source_set_codec_config_preference(
   std::future<void> peer_ready_future = peer_ready_promise.get_future();
   bt_status_t status = BT_STATUS_FAIL;
 
-  if (com::android::bluetooth::flags::av_stream_reconfigure_fix()) {
     status = btif_av_source.SetPeerReconfigureStreamData(peer_address, codec_preferences,
                                                          std::move(peer_ready_promise));
     if (status != BT_STATUS_SUCCESS) {
@@ -3832,15 +3665,10 @@ bt_status_t btif_av_source_set_codec_config_preference(
     status = do_in_main_thread(base::BindOnce(&btif_av_handle_event,
                                               AVDT_TSEP_SNK,  // peer_sep
                                               peer_address, kBtaHandleUnknown, btif_av_event));
-  } else {
-    status = do_in_main_thread(base::BindOnce(&BtifAvSource::UpdateCodecConfig,
-                                              base::Unretained(&btif_av_source), peer_address,
-                                              codec_preferences, std::move(peer_ready_promise)));
-  }
 
-  if (status != BT_STATUS_SUCCESS) {
-    log::error("do_in_main_thread failed, status: {}", status);
-    return status;
+    if (status != BT_STATUS_SUCCESS) {
+      log::error("do_in_main_thread failed, status: {}", status);
+      return status;
   }
 
   if (peer_ready_future.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
@@ -3868,7 +3696,7 @@ bool btif_av_is_sink_enabled(void) { return btif_av_sink.Enabled(); }
 
 bool btif_av_is_source_enabled(void) { return btif_av_source.Enabled(); }
 
-void btif_av_stream_start(const A2dpType local_a2dp_type) {
+void btif_av_stream_start(const A2dpType /*local_a2dp_type*/) {
   log::info("");
 
   btif_av_source_dispatch_sm_event(btif_av_source_active_peer(), BTIF_AV_START_STREAM_REQ_EVT);
@@ -4129,7 +3957,7 @@ void btif_av_acl_disconnected(const RawAddress& peer_address, const A2dpType loc
   log::info("peer={}", peer_address);
 
   // Inform the application that ACL is disconnected and move to idle state
-  if (com::android::bluetooth::flags::a2dp_concurrent_source_sink() || btif_av_both_enable()) {
+  if (btif_av_both_enable()) {
     BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
     if (peer != nullptr) {
       if (peer->IsSource()) {
@@ -4172,7 +4000,7 @@ static void btif_debug_av_peer_dump(int fd, const BtifAvPeer& peer) {
       break;
   }
 
-  dprintf(fd, "  Peer: %s\n", ADDRESS_TO_LOGGABLE_CSTR(peer.PeerAddress()));
+  dprintf(fd, "  Peer: %s\n", peer.PeerAddress().ToRedactedStringForLogging().c_str());
   dprintf(fd, "    Connected: %s\n", peer.IsConnected() ? "true" : "false");
   dprintf(fd, "    Streaming: %s\n", peer.IsStreaming() ? "true" : "false");
   dprintf(fd, "    SEP: %d(%s)\n", peer.PeerSep(), (peer.IsSource()) ? "Source" : "Sink");
@@ -4198,7 +4026,8 @@ static void btif_debug_av_source_dump(int fd) {
   if (!enabled) {
     return;
   }
-  dprintf(fd, "  Active peer: %s\n", ADDRESS_TO_LOGGABLE_CSTR(btif_av_source.ActivePeer()));
+  dprintf(fd, "  Active peer: %s\n",
+          btif_av_source.ActivePeer().ToRedactedStringForLogging().c_str());
   dprintf(fd, "  Peers:\n");
   btif_av_source.DumpPeersInfo(fd);
 }
@@ -4210,7 +4039,8 @@ static void btif_debug_av_sink_dump(int fd) {
   if (!enabled) {
     return;
   }
-  dprintf(fd, "  Active peer: %s\n", ADDRESS_TO_LOGGABLE_CSTR(btif_av_sink.ActivePeer()));
+  dprintf(fd, "  Active peer: %s\n",
+          btif_av_sink.ActivePeer().ToRedactedStringForLogging().c_str());
   dprintf(fd, "  Peers:\n");
   btif_av_sink.DumpPeersInfo(fd);
 }
@@ -4226,6 +4056,9 @@ void btif_av_set_audio_delay(const RawAddress& peer_address, uint16_t delay,
 
   BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
   if (peer != nullptr && peer->IsSink()) {
+    if (com_android_bluetooth_flags_a2dp_delay_report_in_dumpsys()) {
+      btif_report_audio_delay(peer_address, delay);
+    }
     peer->SetDelayReport(delay);
     if (peer->IsActivePeer()) {
       bluetooth::audio::a2dp::set_remote_delay(peer->GetDelayReport());
@@ -4272,10 +4105,6 @@ void btif_av_set_low_latency(bool is_low_latency) {
                                    AVDT_TSEP_SNK,  // peer_sep
                                    btif_av_source_active_peer(), kBtaHandleUnknown, btif_av_event));
 }
-
-static void btif_av_sink_delete_active_peer(void) { btif_av_sink.DeleteActivePeer(); }
-
-static void btif_av_source_delete_active_peer(void) { btif_av_source.DeleteActivePeer(); }
 
 bool btif_av_is_connected_addr(const RawAddress& peer_address, const A2dpType local_a2dp_type) {
   BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
@@ -4339,4 +4168,35 @@ void btif_av_connect_sink_delayed(uint8_t handle, const RawAddress& peer_address
   if (btif_av_source.Enabled()) {
     btif_av_source_dispatch_sm_event(peer_address, BTIF_AV_AVRCP_OPEN_EVT);
   }
+}
+
+std::string btav_a2dp_codec_info_t::ToString() const {
+  std::string result_string;
+  auto out = std::back_inserter(result_string);
+
+  std::format_to(out,
+                 "btav_a2dp_codec_info_t: {{\n"
+                 "  name: {}\n"
+                 "  codec_id: {}\n"
+                 "  codec_capabilities: {{ {} }}\n"
+                 "  lossless: {}\n",
+                 name, bluetooth::a2dp::CodecIdToString(codec_id), codec_capabilities.ToString(),
+                 lossless);
+
+  std::format_to(out, "  media_codec_capabilites: [\n    ");
+
+  for (size_t i = 0; i < AVDT_CODEC_SIZE; ++i) {
+    std::format_to(out, "0x{:02x}", static_cast<unsigned int>(media_codec_capabilites[i]));
+    if (i < AVDT_CODEC_SIZE - 1) {
+      std::format_to(out, ", ");
+      if ((i + 1) % 8 == 0) {
+        std::format_to(out, "\n    ");
+      }
+    }
+  }
+
+  std::format_to(out, "\n  ]");
+  std::format_to(out, "\n}}");
+
+  return result_string;
 }

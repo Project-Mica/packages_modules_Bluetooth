@@ -19,28 +19,40 @@
 
 #include <bind_helpers.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <com_android_bluetooth_flags.h>
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "bta/le_audio/broadcaster/broadcaster_types.h"
 #include "bta/le_audio/codec_manager.h"
 #include "bta/le_audio/le_audio_types.h"
+#include "btm_api_types.h"
+#include "btm_iso_api_types.h"
 #include "common/strings.h"
+#include "hardware/ble_advertiser.h"
+#include "hardware/bt_le_audio.h"
 #include "hci/le_advertising_manager.h"
-#include "os/log.h"
-#include "osi/include/properties.h"
+#include "hcidefs.h"
+#include "main/shim/le_advertising_manager.h"
 #include "stack/include/btm_iso_api.h"
 
 using bluetooth::common::ToString;
 using bluetooth::hci::IsoManager;
 using bluetooth::hci::iso_manager::big_create_cmpl_evt;
 using bluetooth::hci::iso_manager::big_terminate_cmpl_evt;
-
-using bluetooth::le_audio::CodecManager;
-using bluetooth::le_audio::types::CodecLocation;
 
 using namespace bluetooth::le_audio::broadcaster;
 using namespace bluetooth;
@@ -58,7 +70,7 @@ const int kAdvertisingChannelAll =
 class BroadcastStateMachineImpl : public BroadcastStateMachine {
 public:
   BroadcastStateMachineImpl(BroadcastStateMachineConfig msg)
-      : active_config_(std::nullopt), sm_config_(std::move(msg)), suspending_(false) {}
+      : active_config_(std::nullopt), sm_config_(std::move(msg)) {}
 
   ~BroadcastStateMachineImpl() {
     if (GetState() == State::STREAMING) {
@@ -233,7 +245,6 @@ public:
 private:
   std::optional<BigConfig> active_config_;
   BroadcastStateMachineConfig sm_config_;
-  bool suspending_;
 
   /* Message handlers for each possible state */
   typedef std::function<void(const void*)> msg_handler_t;
@@ -247,7 +258,14 @@ private:
           /* in CONFIGURING state */
           [](const void*) { /* Do nothing */ },
           /* in CONFIGURED state */
-          [this](const void*) { CreateBig(); },
+          [this](const void*) {
+            SetState(State::ENABLING);
+            CreateBig();
+          },
+          /* in ENABLING state */
+          [](const void*) { /* Do nothing */ },
+          /* in DISABLING state */
+          [this](const void*) { SetState(State::ENABLING); },
           /* in STOPPING state */
           [](const void*) { /* Do nothing */ },
           /* in STREAMING state */
@@ -264,16 +282,20 @@ private:
             callbacks_->OnStateMachineEvent(GetBroadcastId(), GetState());
             DisableAnnouncement();
           },
+          /* in ENABLING state */
+          [this](const void*) {
+            SetState(State::STOPPING);
+            callbacks_->OnStateMachineEvent(GetBroadcastId(), GetState());
+          },
+          /* in DISABLING state */
+          [](const void*) { /* Do nothing */ },
           /* in STOPPING state */
           [](const void*) { /* Do nothing */ },
           /* in STREAMING state */
           [this](const void*) {
-            if ((active_config_ != std::nullopt) && !suspending_) {
-              suspending_ = false;
-              SetState(State::STOPPING);
-              callbacks_->OnStateMachineEvent(GetBroadcastId(), GetState());
-              TriggerIsoDatapathTeardown(active_config_->connection_handles[0]);
-            }
+            SetState(State::STOPPING);
+            callbacks_->OnStateMachineEvent(GetBroadcastId(), GetState());
+            TriggerIsoDatapathTeardown(active_config_->connection_handles[0]);
           }};
 
   const std::array<msg_handler_t, BroadcastStateMachine::STATE_COUNT> suspend_msg_handlers{
@@ -283,14 +305,22 @@ private:
           [](const void*) { /* Do nothing */ },
           /* in CONFIGURED state */
           [](const void*) { /* Already suspended */ },
+          /* in ENABLING state */
+          [this](const void*) {
+            SetState(State::DISABLING);
+
+            if (active_config_ != std::nullopt) {
+              TerminateBig();
+            }
+          },
+          /* in DISABLING state */
+          [](const void*) { /* Do nothing */ },
           /* in STOPPING state */
           [](const void*) { /* Do nothing */ },
           /* in STREAMING state */
           [this](const void*) {
-            if ((active_config_ != std::nullopt) && !suspending_) {
-              suspending_ = true;
-              TriggerIsoDatapathTeardown(active_config_->connection_handles[0]);
-            }
+            SetState(State::DISABLING);
+            TriggerIsoDatapathTeardown(active_config_->connection_handles[0]);
           }};
 
   const std::array<msg_handler_t, BroadcastStateMachine::STATE_COUNT> resume_msg_handlers{
@@ -299,7 +329,14 @@ private:
           /* in CONFIGURING state */
           [](const void*) { /* Do nothing */ },
           /* in CONFIGURED state */
-          [this](const void*) { CreateBig(); },
+          [this](const void*) {
+            SetState(State::ENABLING);
+            CreateBig();
+          },
+          /* in ENABLING state */
+          [](const void*) { /* Do nothing */ },
+          /* in DISABLING state */
+          [](const void*) { /* Do nothing */ },
           /* in STOPPING state */
           [](const void*) { /* Do nothing */ },
           /* in STREAMING state */
@@ -399,9 +436,9 @@ private:
   }
 
   void TerminateBig() {
-    log::info("suspending={}", suspending_);
-    /* Terminate with reason: Connection Terminated By Local Host */
-    IsoManager::GetInstance()->TerminateBig(GetAdvertisingSid(), 0x16);
+    log::info("disabling={}", GetState() == BroadcastStateMachine::State::DISABLING);
+    /* Terminate with reason: Remote User Terminated Connection */
+    IsoManager::GetInstance()->TerminateBig(GetAdvertisingSid(), 0x13);
   }
 
   void OnSetupIsoDataPath(uint8_t status, uint16_t conn_hdl) override {
@@ -410,7 +447,7 @@ private:
 
     if (status != 0) {
       log::error("Failure creating data path. Tearing down the BIG now.");
-      suspending_ = true;
+      SetState(State::DISABLING);
       TerminateBig();
       return;
     }
@@ -424,6 +461,13 @@ private:
     handle_it = std::next(handle_it);
 
     if (handle_it == active_config_->connection_handles.end()) {
+      if (GetState() == BroadcastStateMachine::State::STOPPING) {
+        // All ISO setup completed, but we're in stopping state, we need to tear down all ISO
+        log::warn("ISO setup in stopping state. Tearing down ISO data path.");
+        // Remain in STOPPING, BIG will be terminated in OnRemoveIsoDataPath
+        TriggerIsoDatapathTeardown(active_config_->connection_handles[0]);
+        return;
+      }
       /* It was the last BIS to set up - change state to streaming */
       SetState(State::STREAMING);
       callbacks_->OnStateMachineEvent(GetBroadcastId(), GetState(), nullptr);
@@ -464,6 +508,17 @@ private:
     }
   }
 
+  static void PrepareDataPath(hci_data_direction_t data_path_dir,
+                              uint8_t data_path_id,
+                              const std::vector<uint8_t>& data_path_config) {
+    if (!com_android_bluetooth_flags_leaudio_broadcast_config_data_path_before_set_iso_data_path()) {
+      log::debug("leaudio_broadcast_config_data_path_before_set_iso_data_path is not enabled");
+      return;
+    }
+    bluetooth::le_audio::CodecManager::GetInstance()->ConfigureDataPath(
+            data_path_dir, data_path_id, data_path_config);
+  }
+
   void TriggerIsoDatapathSetup(uint16_t conn_handle) {
     log::info("conn_hdl={}", conn_handle);
     log::assert_that(active_config_ != std::nullopt,
@@ -490,6 +545,11 @@ private:
             .controller_delay = iso_datapath_config.controllerDelayUs,
             .codec_conf = iso_datapath_config.configuration,
     };
+
+    PrepareDataPath(static_cast<hci_data_direction_t>(param.data_path_dir),
+                    param.data_path_id,
+                    sm_config_.config.data_path.dataPathConfig);
+
     IsoManager::GetInstance()->SetupIsoDataPath(conn_handle, std::move(param));
   }
 
@@ -530,8 +590,15 @@ private:
                   .iso_interval = evt->iso_interval,
                   .connection_handles = evt->conn_handles,
           };
-          callbacks_->OnBigCreated(evt->conn_handles);
-          TriggerIsoDatapathSetup(evt->conn_handles[0]);
+
+          if (GetState() == BroadcastStateMachine::State::DISABLING ||
+              GetState() == BroadcastStateMachine::State::STOPPING) {
+            log::info("Terminating BIG in state={}, big_id={}", ToString(GetState()), evt->big_id);
+            TerminateBig();
+          } else {
+            callbacks_->OnBigCreated(evt->conn_handles);
+            TriggerIsoDatapathSetup(evt->conn_handles[0]);
+          }
         } else {
           log::error("State={} Event={}. Unable to create big, big_id={}, status={}",
                      ToString(GetState()), event, evt->big_id, evt->status);
@@ -540,7 +607,8 @@ private:
       case HCI_BLE_TERM_BIG_CPL_EVT: {
         auto* evt = static_cast<big_terminate_cmpl_evt*>(data);
 
-        log::info("BIG terminate BIG cmpl, reason={} big_id={}", evt->reason, evt->big_id);
+        log::info("BIG terminate BIG cmpl in state={}, reason={} big_id={}", ToString(GetState()),
+                  evt->reason, evt->big_id);
 
         if (evt->big_id != GetAdvertisingSid()) {
           log::error("State={} Event={}, unknown adv.sid={}", ToString(GetState()), event,
@@ -549,14 +617,17 @@ private:
         }
 
         active_config_ = std::nullopt;
+        bool disabling = GetState() == BroadcastStateMachine::State::DISABLING;
 
-        /* Go back to configured if BIG is inactive (we are still announcing) */
-        SetState(State::CONFIGURED);
+        /* Go back to configured if BIG is inactive (we are still announcing) and state is not
+         * stopping*/
+        if (GetState() != BroadcastStateMachine::State::STOPPING) {
+          SetState(State::CONFIGURED);
+        }
 
         /* Check if we got this HCI event due to STOP or SUSPEND message. */
-        if (suspending_) {
+        if (disabling) {
           callbacks_->OnStateMachineEvent(GetBroadcastId(), GetState(), evt);
-          suspending_ = false;
         } else {
           DisableAnnouncement();
         }
@@ -604,7 +675,7 @@ std::ostream& operator<<(std::ostream& os, const BroadcastStateMachine::Message&
 
 std::ostream& operator<<(std::ostream& os, const BroadcastStateMachine::State& state) {
   static const char* char_value_[BroadcastStateMachine::STATE_COUNT] = {
-          "STOPPED", "CONFIGURING", "CONFIGURED", "STOPPING", "STREAMING"};
+          "STOPPED", "CONFIGURING", "CONFIGURED", "ENABLING", "DISABLING", "STOPPING", "STREAMING"};
   os << char_value_[static_cast<uint8_t>(state)];
   return os;
 }

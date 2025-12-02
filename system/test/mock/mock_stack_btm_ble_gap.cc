@@ -19,18 +19,21 @@
  *   Functions generated:47
  */
 
+#include <base/functional/callback.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/ble_address_with_type.h>
+
 #include <cstdint>
 #include <vector>
 
 #include "stack/btm/btm_ble_int.h"
 #include "stack/btm/btm_ble_int_types.h"
 #include "stack/include/bt_dev_class.h"
-#include "stack/include/btm_api_types.h"
+#include "stack/include/btm_ble_api.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/hci_error_code.h"
+#include "stack/include/rnr_interface.h"
 #include "test/common/mock_functions.h"
-#include "types/ble_address_with_type.h"
-#include "types/raw_address.h"
 
 using StartSyncCb = base::Callback<void(
         uint8_t /*status*/, uint16_t /*sync_handle*/, uint8_t /*advertising_sid*/,
@@ -41,10 +44,6 @@ using SyncReportCb =
 using SyncLostCb = base::Callback<void(uint16_t /*sync_handle*/)>;
 using SyncTransferCb = base::Callback<void(uint8_t /*status*/, RawAddress)>;
 
-bool ble_vnd_is_included() {
-  inc_func_call_count(__func__);
-  return false;
-}
 bool BTM_BleConfigPrivacy(bool /* privacy_mode */) {
   inc_func_call_count(__func__);
   return false;
@@ -53,19 +52,11 @@ bool BTM_BleLocalPrivacyEnabled(void) {
   inc_func_call_count(__func__);
   return false;
 }
+tBTM_STATUS btm_ble_read_remote_cod(const RawAddress& /* remote_bda */) {
+  inc_func_call_count(__func__);
+  return tBTM_STATUS::BTM_SUCCESS;
+}
 bool btm_ble_cancel_remote_name(const RawAddress& /* remote_bda */) {
-  inc_func_call_count(__func__);
-  return false;
-}
-bool btm_ble_clear_topology_mask(tBTM_BLE_STATE_MASK /* request_state_mask */) {
-  inc_func_call_count(__func__);
-  return false;
-}
-bool btm_ble_set_topology_mask(tBTM_BLE_STATE_MASK /* request_state_mask */) {
-  inc_func_call_count(__func__);
-  return false;
-}
-bool btm_ble_topology_check(tBTM_BLE_STATE_MASK /* request_state_mask */) {
   inc_func_call_count(__func__);
   return false;
 }
@@ -75,15 +66,8 @@ void BTM_BleOpportunisticObserve(bool /* enable */, tBTM_INQ_RESULTS_CB* /* p_re
 void BTM_BleTargetAnnouncementObserve(bool /* enable */, tBTM_INQ_RESULTS_CB* /* p_results_cb */) {
   inc_func_call_count(__func__);
 }
-tBTM_STATUS btm_ble_read_remote_name(const RawAddress& /* remote_bda */, tBTM_CMPL_CB* /* p_cb */) {
-  inc_func_call_count(__func__);
-  return tBTM_STATUS::BTM_SUCCESS;
-}
-tBTM_STATUS btm_ble_set_connectability(uint16_t /* combined_mode */) {
-  inc_func_call_count(__func__);
-  return tBTM_STATUS::BTM_SUCCESS;
-}
-tBTM_STATUS btm_ble_set_discoverability(uint16_t /* combined_mode */) {
+tBTM_STATUS btm_ble_read_remote_name(const RawAddress& /* remote_bda */,
+                                     tBTM_NAME_CMPL_CB* /* p_cb */) {
   inc_func_call_count(__func__);
   return tBTM_STATUS::BTM_SUCCESS;
 }
@@ -96,10 +80,6 @@ void BTM_BleGetDynamicAudioBuffer(
   inc_func_call_count(__func__);
 }
 void BTM_BleGetVendorCapabilities(tBTM_BLE_VSC_CB* /* p_cmn_vsc_cb */) {
-  inc_func_call_count(__func__);
-}
-void BTM_BleSetScanParams(uint32_t /* scan_interval */, uint32_t /* scan_window */,
-                          tBLE_SCAN_MODE /* scan_mode */, base::Callback<void(uint8_t)> /* cb */) {
   inc_func_call_count(__func__);
 }
 void btm_ble_decrement_link_topology_mask(uint8_t /* link_role */) {
@@ -134,27 +114,11 @@ void btm_ble_process_adv_pkt_cont_for_inquiry(
 void btm_ble_read_remote_features_complete(uint8_t* /* p */, uint8_t /* length */) {
   inc_func_call_count(__func__);
 }
-void btm_ble_read_remote_name_cmpl(bool /* status */, const RawAddress& /* bda */,
-                                   uint16_t /* length */, char* /* p_name */) {
-  inc_func_call_count(__func__);
-}
-void btm_ble_set_adv_flag(uint16_t /* connect_mode */, uint16_t /* disc_mode */) {
-  inc_func_call_count(__func__);
-}
 void btm_ble_stop_inquiry(void) { inc_func_call_count(__func__); }
-void btm_ble_update_dmt_flag_bits(uint8_t* /* adv_flag_value */, const uint16_t /* connect_mode */,
-                                  const uint16_t /* disc_mode */) {
-  inc_func_call_count(__func__);
-}
-void btm_ble_update_mode_operation(uint8_t /* link_role */, const RawAddress* /* bd_addr */,
-                                   tHCI_STATUS /* status */) {
-  inc_func_call_count(__func__);
-}
-void btm_ble_write_adv_enable_complete(uint8_t* /* p */, uint16_t /* evt_len */) {
-  inc_func_call_count(__func__);
-}
-void btm_send_hci_set_scan_params(uint8_t /* scan_type */, uint16_t /* scan_int */,
-                                  uint16_t /* scan_win */, tBLE_ADDR_TYPE /* addr_type_own */,
+void btm_send_hci_set_scan_params(uint8_t /* scan_type */, uint16_t /* scan_int_1m */,
+                                  uint16_t /* scan_win_1m */, uint16_t /* scan_int_coded */,
+                                  uint16_t /* scan_win_coded */, uint8_t /* scan_phy */,
+                                  tBLE_ADDR_TYPE /* addr_type_own */,
                                   uint8_t /* scan_filter_policy */) {
   inc_func_call_count(__func__);
 }

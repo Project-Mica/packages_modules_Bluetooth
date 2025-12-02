@@ -88,7 +88,7 @@ public:
           }
           // Fall through to the cases below to consume two more continuation
           // bytes.
-          FALLTHROUGH_INTENDED;
+          [[fallthrough]];
         case 0x0e:
           // Bit pattern 1110, so there are two additional bytes.
           utf8 = reinterpret_cast<const uint8_t*>(bytes++);
@@ -96,7 +96,7 @@ public:
             return false;
           }
           // Fall through to consume one more continuation byte.
-          FALLTHROUGH_INTENDED;
+          [[fallthrough]];
         case 0x0c:
         case 0x0d:
           // Bit pattern 110x, so there is one additional byte.
@@ -123,6 +123,8 @@ private:
 };
 
 const bt_interface_t* getBluetoothInterface();
+
+int register_com_android_bluetooth_scan(JNIEnv* env);
 
 int register_com_android_bluetooth_hfp(JNIEnv* env);
 
@@ -160,7 +162,11 @@ int register_com_android_bluetooth_vc(JNIEnv* env);
 
 int register_com_android_bluetooth_csip_set_coordinator(JNIEnv* env);
 
+int register_com_android_bluetooth_vaps_server(JNIEnv* env);
+
 int register_com_android_bluetooth_btservice_BluetoothQualityReport(JNIEnv* env);
+
+int register_com_android_bluetooth_btservice_BluetoothHciVendorSpecific(JNIEnv* env);
 
 struct JNIJavaMethod {
   const char* name;

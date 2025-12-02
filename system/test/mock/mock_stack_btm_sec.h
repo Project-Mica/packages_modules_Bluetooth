@@ -27,15 +27,16 @@
 #include <string>
 
 // Original included files, if any
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/bt_transport.h>
+#include <bluetooth/types/hci_role.h>
+
 #include "stack/btm/security_device_record.h"
 #include "stack/include/bt_dev_class.h"
 #include "stack/include/bt_device_type.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/hci_error_code.h"
 #include "stack/include/security_client_callbacks.h"
-#include "types/bt_transport.h"
-#include "types/hci_role.h"
-#include "types/raw_address.h"
 
 // Original usings
 
@@ -111,10 +112,10 @@ struct BTM_IsLinkKeyAuthed {
 };
 extern struct BTM_IsLinkKeyAuthed BTM_IsLinkKeyAuthed;
 
-// Name: BTM_IsLinkKeyKnown
+// Name: BTM_IsBonded
 // Params: const RawAddress& bd_addr, tBT_TRANSPORT transport
 // Return: bool
-struct BTM_IsLinkKeyKnown {
+struct BTM_IsBonded {
   static bool return_value;
   std::function<bool(const RawAddress& bd_addr, tBT_TRANSPORT transport)> body{
           [](const RawAddress& /* bd_addr */, tBT_TRANSPORT /* transport */) {
@@ -124,7 +125,7 @@ struct BTM_IsLinkKeyKnown {
     return body(bd_addr, transport);
   }
 };
-extern struct BTM_IsLinkKeyKnown BTM_IsLinkKeyKnown;
+extern struct BTM_IsBonded BTM_IsBonded;
 
 // Name: BTM_PINCodeReply
 // Params: const RawAddress& bd_addr, tBTM_STATUS res, uint8_t pin_len, uint8_t*
@@ -185,17 +186,6 @@ struct BTM_RemoteOobDataReply {
 };
 extern struct BTM_RemoteOobDataReply BTM_RemoteOobDataReply;
 
-// Name: BTM_SecAddRmtNameNotifyCallback
-// Params: tBTM_RMT_NAME_CALLBACK* p_callback
-// Return: bool
-struct BTM_SecAddRmtNameNotifyCallback {
-  static bool return_value;
-  std::function<bool(tBTM_RMT_NAME_CALLBACK* p_callback)> body{
-          [](tBTM_RMT_NAME_CALLBACK* /* p_callback */) { return return_value; }};
-  bool operator()(tBTM_RMT_NAME_CALLBACK* p_callback) { return body(p_callback); }
-};
-extern struct BTM_SecAddRmtNameNotifyCallback BTM_SecAddRmtNameNotifyCallback;
-
 // Name: BTM_SecBond
 // Params: const RawAddress& bd_addr, tBLE_ADDR_TYPE addr_type, tBT_TRANSPORT
 // transport, tBT_DEVICE_TYPE device_type, uint8_t pin_len, uint8_t* p_pin
@@ -246,17 +236,6 @@ struct BTM_SecClrServiceByPsm {
 };
 extern struct BTM_SecClrServiceByPsm BTM_SecClrServiceByPsm;
 
-// Name: BTM_SecDeleteRmtNameNotifyCallback
-// Params: tBTM_RMT_NAME_CALLBACK* p_callback
-// Return: bool
-struct BTM_SecDeleteRmtNameNotifyCallback {
-  static bool return_value;
-  std::function<bool(tBTM_RMT_NAME_CALLBACK* p_callback)> body{
-          [](tBTM_RMT_NAME_CALLBACK* /* p_callback */) { return return_value; }};
-  bool operator()(tBTM_RMT_NAME_CALLBACK* p_callback) { return body(p_callback); }
-};
-extern struct BTM_SecDeleteRmtNameNotifyCallback BTM_SecDeleteRmtNameNotifyCallback;
-
 // Name: BTM_SecGetDeviceLinkKeyType
 // Params: const RawAddress& bd_addr
 // Return: tBTM_LINK_KEY_TYPE
@@ -268,16 +247,16 @@ struct BTM_SecGetDeviceLinkKeyType {
 };
 extern struct BTM_SecGetDeviceLinkKeyType BTM_SecGetDeviceLinkKeyType;
 
-// Name: BTM_SecIsSecurityPending
+// Name: BTM_SecIsLeSecurityPending
 // Params: const RawAddress& bd_addr
 // Return: bool
-struct BTM_SecIsSecurityPending {
+struct BTM_SecIsLeSecurityPending {
   static bool return_value;
   std::function<bool(const RawAddress& bd_addr)> body{
           [](const RawAddress& /* bd_addr */) { return return_value; }};
   bool operator()(const RawAddress& bd_addr) { return body(bd_addr); }
 };
-extern struct BTM_SecIsSecurityPending BTM_SecIsSecurityPending;
+extern struct BTM_SecIsLeSecurityPending BTM_SecIsLeSecurityPending;
 
 // Name: BTM_SecRegister
 // Params: const tBTM_APPL_INFO* p_cb_info
@@ -353,15 +332,6 @@ struct BTM_update_version_info {
 };
 extern struct BTM_update_version_info BTM_update_version_info;
 
-// Name: NotifyBondingCanceled
-// Params: tBTM_STATUS btm_status
-// Return: void
-struct NotifyBondingCanceled {
-  std::function<void(tBTM_STATUS btm_status)> body{[](tBTM_STATUS /* btm_status */) {}};
-  void operator()(tBTM_STATUS btm_status) { body(btm_status); }
-};
-extern struct NotifyBondingCanceled NotifyBondingCanceled;
-
 // Name: btm_create_conn_cancel_complete
 // Params: uint8_t status, RawAddress bd_addr
 // Return: void
@@ -376,10 +346,10 @@ extern struct btm_create_conn_cancel_complete btm_create_conn_cancel_complete;
 // Params: const RawAddress& bda
 // Return: DEV_CLASS
 struct btm_get_dev_class {
-  static const DEV_CLASS return_value;
-  std::function<const DEV_CLASS(const RawAddress& bda)> body{
+  static DEV_CLASS return_value;
+  std::function<DEV_CLASS(const RawAddress& bda)> body{
           [](const RawAddress& /* bda */) { return return_value; }};
-  const DEV_CLASS operator()(const RawAddress& bda) { return body(bda); }
+  DEV_CLASS operator()(const RawAddress& bda) { return body(bda); }
 };
 extern struct btm_get_dev_class btm_get_dev_class;
 
@@ -469,15 +439,6 @@ struct btm_sec_bond_by_transport {
   }
 };
 extern struct btm_sec_bond_by_transport btm_sec_bond_by_transport;
-
-// Name: btm_sec_check_pending_reqs
-// Params: void
-// Return: void
-struct btm_sec_check_pending_reqs {
-  std::function<void(void)> body{[](void) {}};
-  void operator()(void) { body(); }
-};
-extern struct btm_sec_check_pending_reqs btm_sec_check_pending_reqs;
 
 // Name: btm_sec_clear_ble_keys
 // Params: tBTM_SEC_DEV_REC* p_dev_rec
@@ -575,39 +536,32 @@ struct btm_sec_disconnected {
 extern struct btm_sec_disconnected btm_sec_disconnected;
 
 // Name: btm_sec_encrypt_change
-// Params: uint16_t handle, tHCI_STATUS status, uint8_t encr_enable
-// Return: void
+// Params: uint16_t handle, tHCI_STATUS status, uint8_t encr_enable, uint8_t key_size, bool
+// from_key_refresh Return: void
 struct btm_sec_encrypt_change {
-  std::function<void(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable)> body{
-          [](uint16_t /* handle */, tHCI_STATUS /* status */, uint8_t /* encr_enable */) {}};
-  void operator()(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable) {
-    body(handle, status, encr_enable);
+  std::function<void(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable, uint8_t key_size,
+                     bool from_key_refresh)>
+          body{[](uint16_t /* handle */, tHCI_STATUS /* status */, uint8_t /* encr_enable */,
+                  uint8_t /* key_size */, bool /* from_key_refresh */) {}};
+  void operator()(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable, uint8_t key_size,
+                  bool from_key_refresh) {
+    body(handle, status, encr_enable, key_size, from_key_refresh);
   }
 };
 extern struct btm_sec_encrypt_change btm_sec_encrypt_change;
 
 // Name: btm_sec_encryption_change_evt
-// Params: uint16_t handle, tHCI_STATUS status, uint8_t encr_enable
+// Params: uint16_t handle, tHCI_STATUS status, uint8_t encr_enable, uint8_t key_size
 // Return: void
 struct btm_sec_encryption_change_evt {
-  std::function<void(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable)> body{
-          [](uint16_t /* handle */, tHCI_STATUS /* status */, uint8_t /* encr_enable */) {}};
-  void operator()(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable) {
-    body(handle, status, encr_enable);
+  std::function<void(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable, uint8_t key_size)>
+          body{[](uint16_t /* handle */, tHCI_STATUS /* status */, uint8_t /* encr_enable */,
+                  uint8_t /* key_size */) {}};
+  void operator()(uint16_t handle, tHCI_STATUS status, uint8_t encr_enable, uint8_t key_size) {
+    body(handle, status, encr_enable, key_size);
   }
 };
 extern struct btm_sec_encryption_change_evt btm_sec_encryption_change_evt;
-
-// Name: btm_sec_is_a_bonded_dev
-// Params: const RawAddress& bda
-// Return: bool
-struct btm_sec_is_a_bonded_dev {
-  static bool return_value;
-  std::function<bool(const RawAddress& bda)> body{
-          [](const RawAddress& /* bda */) { return return_value; }};
-  bool operator()(const RawAddress& bda) { return body(bda); }
-};
-extern struct btm_sec_is_a_bonded_dev btm_sec_is_a_bonded_dev;
 
 // Name: btm_sec_l2cap_access_req
 // Params: const RawAddress& bd_addr, uint16_t psm, bool is_originator,
@@ -676,11 +630,11 @@ struct btm_sec_link_key_request {
 };
 extern struct btm_sec_link_key_request btm_sec_link_key_request;
 
-// Name: btm_sec_mx_access_request
+// Name: btm_sec_service_access_request
 // Params: const RawAddress& bd_addr, bool is_originator, uint16_t
 // security_required, tBTM_SEC_CALLBACK* p_callback, void* p_ref_data Return:
 // tBTM_STATUS
-struct btm_sec_mx_access_request {
+struct btm_sec_service_access_request {
   static tBTM_STATUS return_value;
   std::function<tBTM_STATUS(const RawAddress& bd_addr, bool is_originator,
                             uint16_t security_required, tBTM_SEC_CALLBACK* p_callback,
@@ -693,7 +647,7 @@ struct btm_sec_mx_access_request {
     return body(bd_addr, is_originator, security_required, p_callback, p_ref_data);
   }
 };
-extern struct btm_sec_mx_access_request btm_sec_mx_access_request;
+extern struct btm_sec_service_access_request btm_sec_service_access_request;
 
 // Name: btm_sec_pin_code_request
 // Params: const uint8_t* p_event
@@ -745,15 +699,17 @@ extern struct btm_sec_role_changed btm_sec_role_changed;
 // hci_role_switch_supported, bool br_edr_supported, bool le_supported Return:
 // void
 struct btm_sec_set_peer_sec_caps {
-  std::function<void(uint16_t hci_handle, bool ssp_supported, bool sc_supported,
-                     bool hci_role_switch_supported, bool br_edr_supported, bool le_supported)>
-          body{[](uint16_t /* hci_handle */, bool /* ssp_supported */, bool /* sc_supported */,
-                  bool /* hci_role_switch_supported */, bool /* br_edr_supported */,
-                  bool /* le_supported */) {}};
-  void operator()(uint16_t hci_handle, bool ssp_supported, bool sc_supported,
-                  bool hci_role_switch_supported, bool br_edr_supported, bool le_supported) {
-    body(hci_handle, ssp_supported, sc_supported, hci_role_switch_supported, br_edr_supported,
-         le_supported);
+  std::function<void(uint16_t hci_handle, bool ssp_supported, bool host_sc_supported,
+                     bool controller_sc_supported, bool hci_role_switch_supported,
+                     bool br_edr_supported, bool le_supported)>
+          body{[](uint16_t /* hci_handle */, bool /* ssp_supported */, bool /* host_sc_supported */,
+                  bool /* controller_sc_supported */, bool /* hci_role_switch_supported */,
+                  bool /* br_edr_supported */, bool /* le_supported */) {}};
+  void operator()(uint16_t hci_handle, bool ssp_supported, bool host_sc_supported,
+                  bool controller_sc_supported, bool hci_role_switch_supported,
+                  bool br_edr_supported, bool le_supported) {
+    body(hci_handle, ssp_supported, host_sc_supported, controller_sc_supported,
+         hci_role_switch_supported, br_edr_supported, le_supported);
   }
 };
 extern struct btm_sec_set_peer_sec_caps btm_sec_set_peer_sec_caps;

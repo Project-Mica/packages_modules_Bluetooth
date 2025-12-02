@@ -18,10 +18,22 @@
 #include <base/functional/bind.h>
 #include <bluetooth/log.h>
 #include <com_android_bluetooth_flags.h>
-#include <lc3.h>
+#include <stdio.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "bt_octets.h"
 #include "bta/include/bta_le_audio_broadcaster_api.h"
 #include "bta/le_audio/broadcaster/state_machine.h"
 #include "bta/le_audio/codec_interface.h"
@@ -30,15 +42,28 @@
 #include "bta/le_audio/le_audio_utils.h"
 #include "bta/le_audio/metrics_collector.h"
 #include "bta_le_audio_api.h"
+#include "btm_iso_api_types.h"
 #include "common/strings.h"
-#include "hci/controller_interface.h"
+#include "hardware/ble_advertiser.h"
+#include "hardware/bt_le_audio.h"
+#include "hci/controller.h"
+#include "hcidefs.h"
+#include "hcimsgs.h"
 #include "internal_include/stack_config.h"
+#include "le_audio/audio_hal_client/audio_hal_client.h"
+#include "le_audio/broadcaster/broadcaster_types.h"
 #include "main/shim/entry.h"
 #include "osi/include/alarm.h"
 #include "osi/include/properties.h"
 #include "stack/include/bt_types.h"
 #include "stack/include/btm_api_types.h"
 #include "stack/include/btm_iso_api.h"
+
+#ifdef TARGET_FLOSS
+#include <audio_hal_interface/audio_linux.h>
+#else
+#include <hardware/audio.h>
+#endif  // TARGET_FLOSS
 
 using bluetooth::common::ToString;
 using bluetooth::hci::IsoManager;
@@ -51,19 +76,16 @@ using bluetooth::le_audio::BroadcastId;
 using bluetooth::le_audio::CodecManager;
 using bluetooth::le_audio::ContentControlIdKeeper;
 using bluetooth::le_audio::DsaMode;
-using bluetooth::le_audio::LeAudioCodecConfiguration;
 using bluetooth::le_audio::LeAudioSourceAudioHalClient;
 using bluetooth::le_audio::PublicBroadcastAnnouncementData;
 using bluetooth::le_audio::broadcaster::BigConfig;
 using bluetooth::le_audio::broadcaster::BroadcastConfiguration;
-using bluetooth::le_audio::broadcaster::BroadcastQosConfig;
 using bluetooth::le_audio::broadcaster::BroadcastStateMachine;
 using bluetooth::le_audio::broadcaster::BroadcastStateMachineConfig;
 using bluetooth::le_audio::broadcaster::BroadcastSubgroupCodecConfig;
 using bluetooth::le_audio::broadcaster::IBroadcastStateMachineCallbacks;
 using bluetooth::le_audio::types::AudioContexts;
 using bluetooth::le_audio::types::CodecLocation;
-using bluetooth::le_audio::types::kLeAudioCodingFormatLC3;
 using bluetooth::le_audio::types::LeAudioContextType;
 using bluetooth::le_audio::types::LeAudioLtvMap;
 using bluetooth::le_audio::utils::GetAudioContextsFromSourceMetadata;
@@ -84,7 +106,7 @@ std::mutex instance_mutex;
  * for test purposes.
  */
 class LeAudioBroadcasterImpl : public LeAudioBroadcaster, public BigCallbacks {
-  enum class AudioState { SUSPENDED, ACTIVE };
+  enum class AudioState { STOPPED, SUSPENDED, ACTIVE };
 
 public:
   LeAudioBroadcasterImpl(bluetooth::le_audio::LeAudioBroadcasterCallbacks* callbacks_)
@@ -435,14 +457,12 @@ public:
         return;
       }
 
-      if (com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-        // Append the Audio Active State
-        bool audio_active_state =
-                (audio_state_ == AudioState::ACTIVE) &&
-                (broadcasts_[broadcast_id]->GetState() == BroadcastStateMachine::State::STREAMING);
-        public_ltv.Add(bluetooth::le_audio::types::kLeAudioMetadataTypeAudioActiveState,
-                       audio_active_state);
-      }
+      // Append the Audio Active State
+      bool audio_active_state =
+              (audio_state_ == AudioState::ACTIVE) &&
+              (broadcasts_[broadcast_id]->GetState() == BroadcastStateMachine::State::STREAMING);
+      public_ltv.Add(bluetooth::le_audio::types::kLeAudioMetadataTypeAudioActiveState,
+                     audio_active_state);
 
       PublicBroadcastAnnouncementData pb_announcement = preparePublicAnnouncement(
               broadcasts_[broadcast_id]->GetPublicBroadcastAnnouncement().features, public_ltv);
@@ -517,10 +537,9 @@ public:
         return;
       }
 
-      if (com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-        // Append the Audio Active State
-        public_ltv.Add(bluetooth::le_audio::types::kLeAudioMetadataTypeAudioActiveState, false);
-      }
+      // Append the Audio Active State
+      public_ltv.Add(bluetooth::le_audio::types::kLeAudioMetadataTypeAudioActiveState, false);
+
       // Prepare public features byte
       // bit 0 Encryption broadcast stream encrypted or not
       // bit 1 Standard quality audio configuration present or not
@@ -646,6 +665,17 @@ public:
       msg.public_announcement = preparePublicAnnouncement(public_features, public_ltv);
     }
 
+    /* Prepare Broadcast audio session */
+    const auto& broadcast_config = msg.config;
+    auto is_started = instance->le_audio_source_hal_client_->Start(
+            broadcast_config.GetAudioHalClientConfig(), &audio_receiver_);
+    callbacks_->OnBroadcastAudioSessionCreated(is_started);
+    if (!is_started) {
+      log::error("Broadcast audio session can't be started");
+      callbacks_->OnBroadcastCreated(broadcast_id, false);
+      return;
+    }
+
     // If there is ongoing ISO traffic, it might be a unicast stream
     if (is_iso_running_) {
       log::info("Iso is still active. Queueing broadcast creation for later.");
@@ -676,13 +706,8 @@ public:
     log::info("broadcast_id={}", broadcast_id);
 
     if (broadcasts_.count(broadcast_id) != 0) {
-      if (!com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-        log::info("Stopping AudioHalClient");
-        if (le_audio_source_hal_client_) {
-          le_audio_source_hal_client_->Stop();
-        }
-      }
-      audio_state_ = AudioState::SUSPENDED;
+      /* Block AF requests to resume/suspend stream */
+      audio_state_ = AudioState::STOPPED;
       broadcasts_[broadcast_id]->SetMuted(true);
       broadcasts_[broadcast_id]->ProcessMessage(BroadcastStateMachine::Message::SUSPEND, nullptr);
     } else {
@@ -705,39 +730,8 @@ public:
   void StartAudioBroadcast(uint32_t broadcast_id) override {
     log::info("Starting broadcast_id={}", broadcast_id);
 
-    if (queued_start_broadcast_request_) {
-      log::error("Not processed yet start broadcast request");
-      return;
-    }
-
-    if (is_iso_running_) {
-      queued_start_broadcast_request_ = broadcast_id;
-      return;
-    }
-
-    if (IsAnyoneStreaming()) {
-      log::error("Stop the other broadcast first!");
-      return;
-    }
-
-    if (broadcasts_.count(broadcast_id) != 0) {
-      if (!le_audio_source_hal_client_) {
-        le_audio_source_hal_client_ = LeAudioSourceAudioHalClient::AcquireBroadcast();
-        if (!le_audio_source_hal_client_) {
-          log::error("Could not acquire le audio");
-          return;
-        }
-
-        auto result = CodecManager::GetInstance()->UpdateActiveBroadcastAudioHalClient(
-                le_audio_source_hal_client_.get(), true);
-        log::assert_that(result, "Could not update session in codec manager");
-      }
-
-      broadcasts_[broadcast_id]->ProcessMessage(BroadcastStateMachine::Message::START, nullptr);
-      bluetooth::le_audio::MetricsCollector::Get()->OnBroadcastStateChanged(true);
-    } else {
-      log::error("No such broadcast_id={}", broadcast_id);
-    }
+    /* Enable possibility for AF to drive stream */
+    audio_state_ = AudioState::SUSPENDED;
   }
 
   void StopAudioBroadcast(uint32_t broadcast_id) override {
@@ -760,6 +754,10 @@ public:
   void DestroyAudioBroadcast(uint32_t broadcast_id) override {
     log::info("Destroying broadcast_id={}", broadcast_id);
     broadcasts_.erase(broadcast_id);
+
+    if (le_audio_source_hal_client_) {
+      le_audio_source_hal_client_->Stop();
+    }
 
     if (broadcasts_.empty() && le_audio_source_hal_client_) {
       auto result = CodecManager::GetInstance()->UpdateActiveBroadcastAudioHalClient(
@@ -872,7 +870,6 @@ public:
         log::assert_that(broadcasts_.count(broadcast_id) != 0,
                          "assert failed: broadcasts_.count(broadcast_id) != 0");
         broadcasts_[broadcast_id]->HandleHciEvent(HCI_BLE_CREATE_BIG_CPL_EVT, evt);
-
       } break;
       case bluetooth::hci::iso_manager::kIsoEventBigOnTerminateCmpl: {
         auto* evt = static_cast<big_terminate_cmpl_evt*>(data);
@@ -880,12 +877,6 @@ public:
         log::assert_that(broadcasts_.count(broadcast_id) != 0,
                          "assert failed: broadcasts_.count(broadcast_id) != 0");
         broadcasts_[broadcast_id]->HandleHciEvent(HCI_BLE_TERM_BIG_CPL_EVT, evt);
-        if (!com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-          auto result = CodecManager::GetInstance()->UpdateActiveBroadcastAudioHalClient(
-                  le_audio_source_hal_client_.get(), false);
-          log::assert_that(result, "Could not update session in codec manager");
-          le_audio_source_hal_client_.reset();
-        }
       } break;
       default:
         log::error("Invalid event={}", event);
@@ -896,13 +887,17 @@ public:
     is_iso_running_ = is_active;
     log::info("is_iso_running: {}", is_iso_running_);
     if (!is_iso_running_) {
-      if (queued_start_broadcast_request_) {
-        auto broadcast_id = *queued_start_broadcast_request_;
-        queued_start_broadcast_request_ = std::nullopt;
+      // If audio resumes before ISO release, trigger broadcast start
+      if (audio_state_ == AudioState::ACTIVE) {
+        cancelBroadcastTimers();
+        UpdateAudioActiveStateInPublicAnnouncement();
 
-        log::info("Start queued broadcast.");
-        StartAudioBroadcast(broadcast_id);
+        for (auto& broadcast_pair : broadcasts_) {
+          auto& broadcast = broadcast_pair.second;
+          broadcast->ProcessMessage(BroadcastStateMachine::Message::START, nullptr);
+        }
       }
+
       if (queued_create_broadcast_request_) {
         auto broadcast_msg = std::move(*queued_create_broadcast_request_);
         queued_create_broadcast_request_ = std::nullopt;
@@ -951,26 +946,24 @@ private:
   }
 
   void setBroadcastTimers() {
-    if (audio_state_ == AudioState::SUSPENDED) {
-      log::info(" Started");
-      alarm_set_on_mloop(
-              big_terminate_timer_, kBigTerminateTimeoutMs,
-              [](void*) {
-                if (instance) {
-                  instance->SuspendAudioBroadcasts();
-                }
-              },
-              nullptr);
+    log::info(" Started");
+    alarm_set_on_mloop(
+            big_terminate_timer_, kBigTerminateTimeoutMs,
+            [](void*) {
+              if (instance) {
+                instance->SuspendAudioBroadcasts();
+              }
+            },
+            nullptr);
 
-      alarm_set_on_mloop(
-              broadcast_stop_timer_, kBroadcastStopTimeoutMs,
-              [](void*) {
-                if (instance) {
-                  instance->StopAudioBroadcasts();
-                }
-              },
-              nullptr);
-    }
+    alarm_set_on_mloop(
+            broadcast_stop_timer_, kBroadcastStopTimeoutMs,
+            [](void*) {
+              if (instance) {
+                instance->StopAudioBroadcasts();
+              }
+            },
+            nullptr);
   }
 
   void cancelBroadcastTimers() {
@@ -1024,7 +1017,7 @@ private:
     }
 
     void OnStateMachineEvent(uint32_t broadcast_id, BroadcastStateMachine::State state,
-                             const void* data) override {
+                             const void* /*data*/) override {
       log::info("broadcast_id={} state={}", broadcast_id, ToString(state));
 
       switch (state) {
@@ -1033,9 +1026,11 @@ private:
         case BroadcastStateMachine::State::CONFIGURING:
           break;
         case BroadcastStateMachine::State::CONFIGURED:
-          if (com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-            instance->UpdateAudioActiveStateInPublicAnnouncement();
-          }
+          instance->UpdateAudioActiveStateInPublicAnnouncement();
+          break;
+        case BroadcastStateMachine::State::ENABLING:
+          break;
+        case BroadcastStateMachine::State::DISABLING:
           break;
         case BroadcastStateMachine::State::STOPPING:
           break;
@@ -1051,20 +1046,7 @@ private:
               audio_receiver_.CheckAndReconfigureEncoders(broadcast_config);
 
               broadcast->SetMuted(false);
-              auto is_started = instance->le_audio_source_hal_client_->Start(
-                      broadcast_config.GetAudioHalClientConfig(), &audio_receiver_);
-              if (!com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-                if (!is_started) {
-                  /* Audio Source setup failed - stop the broadcast */
-                  instance->StopAudioBroadcast(broadcast_id);
-                  return;
-                }
-              } else {
-                instance->UpdateAudioActiveStateInPublicAnnouncement();
-              }
-            }
-            if (com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-              instance->setBroadcastTimers();
+              instance->UpdateAudioActiveStateInPublicAnnouncement();
             }
           }
           break;
@@ -1074,7 +1056,8 @@ private:
               broadcast_id, static_cast<bluetooth::le_audio::BroadcastState>(state));
     }
 
-    void OnOwnAddressResponse(uint32_t broadcast_id, uint8_t addr_type, RawAddress addr) override {
+    void OnOwnAddressResponse(uint32_t /*broadcast_id*/, uint8_t /*addr_type*/,
+                              RawAddress /*addr*/) override {
       /* Not used currently */
     }
 
@@ -1083,6 +1066,8 @@ private:
               conn_handle,
               std::bind(&LeAudioSourceAudioHalClient::UpdateBroadcastAudioConfigToHal,
                         instance->le_audio_source_hal_client_.get(), std::placeholders::_1));
+
+      instance->le_audio_source_hal_client_->ConfirmStreamingRequest();
     }
 
     void OnAnnouncementUpdated(uint32_t broadcast_id) {
@@ -1123,38 +1108,33 @@ private:
     }
 
     void OnAdvertisingDataSet(uint8_t advertiser_id, uint8_t status) {
-      if (com::android::bluetooth::flags::leaudio_broadcast_update_metadata_callback()) {
-        if (!instance) {
-          return;
-        }
+      if (!instance) {
+        return;
+      }
 
-        auto const& iter =
-                std::find_if(instance->broadcasts_.cbegin(), instance->broadcasts_.cend(),
-                             [advertiser_id](auto const& sm) {
-                               return sm.second->GetAdvertisingSid() == advertiser_id;
-                             });
-        if (iter != instance->broadcasts_.cend()) {
-          iter->second->OnUpdateAnnouncement(status);
-        } else {
-          log::warn("Ignored OnAdvertisingDataSet callback advertiser_id:{}", advertiser_id);
-        }
+      auto const& iter = std::find_if(instance->broadcasts_.cbegin(), instance->broadcasts_.cend(),
+                                      [advertiser_id](auto const& sm) {
+                                        return sm.second->GetAdvertisingSid() == advertiser_id;
+                                      });
+      if (iter != instance->broadcasts_.cend()) {
+        iter->second->OnUpdateAnnouncement(status);
       } else {
-        log::warn("Not being used, ignored OnAdvertisingDataSet callback advertiser_id:{}",
-                  advertiser_id);
+        log::warn("Ignored OnAdvertisingDataSet callback advertiser_id:{}", advertiser_id);
       }
     }
 
-    void OnScanResponseDataSet(uint8_t advertiser_id, uint8_t status) {
+    void OnScanResponseDataSet(uint8_t advertiser_id, uint8_t /*status*/) {
       log::warn("Not being used, ignored OnScanResponseDataSet callback advertiser_id:{}",
                 advertiser_id);
     }
 
-    void OnAdvertisingParametersUpdated(uint8_t advertiser_id, int8_t tx_power, uint8_t status) {
+    void OnAdvertisingParametersUpdated(uint8_t advertiser_id, int8_t /*tx_power*/,
+                                        uint8_t /*status*/) {
       log::warn("Not being used, ignored OnAdvertisingParametersUpdated callback advertiser_id:{}",
                 advertiser_id);
     }
 
-    void OnPeriodicAdvertisingParametersUpdated(uint8_t advertiser_id, uint8_t status) {
+    void OnPeriodicAdvertisingParametersUpdated(uint8_t advertiser_id, uint8_t /*status*/) {
       log::warn(
               "Not being used, ignored OnPeriodicAdvertisingParametersUpdated "
               "callback advertiser_id:{}",
@@ -1162,34 +1142,27 @@ private:
     }
 
     void OnPeriodicAdvertisingDataSet(uint8_t advertiser_id, uint8_t status) {
-      if (com::android::bluetooth::flags::leaudio_broadcast_update_metadata_callback()) {
-        if (!instance) {
-          return;
-        }
+      if (!instance) {
+        return;
+      }
 
-        auto const& iter =
-                std::find_if(instance->broadcasts_.cbegin(), instance->broadcasts_.cend(),
-                             [advertiser_id](auto const& sm) {
-                               return sm.second->GetAdvertisingSid() == advertiser_id;
-                             });
-        if (iter != instance->broadcasts_.cend()) {
-          iter->second->OnUpdateAnnouncement(status);
-        } else {
-          log::warn("Ignored OnPeriodicAdvertisingDataSet callback advertiser_id:{}",
-                    advertiser_id);
-        }
+      auto const& iter = std::find_if(instance->broadcasts_.cbegin(), instance->broadcasts_.cend(),
+                                      [advertiser_id](auto const& sm) {
+                                        return sm.second->GetAdvertisingSid() == advertiser_id;
+                                      });
+      if (iter != instance->broadcasts_.cend()) {
+        iter->second->OnUpdateAnnouncement(status);
       } else {
-        log::warn("Not being used, ignored OnPeriodicAdvertisingDataSet callback advertiser_id:{}",
-                  advertiser_id);
+        log::warn("Ignored OnPeriodicAdvertisingDataSet callback advertiser_id:{}", advertiser_id);
       }
     }
 
-    void OnPeriodicAdvertisingEnabled(uint8_t advertiser_id, bool enable, uint8_t status) {
+    void OnPeriodicAdvertisingEnabled(uint8_t advertiser_id, bool /*enable*/, uint8_t /*status*/) {
       log::warn("Not being used, ignored OnPeriodicAdvertisingEnabled callback advertiser_id:{}",
                 advertiser_id);
     }
 
-    void OnOwnAddressRead(uint8_t advertiser_id, uint8_t address_type, RawAddress address) {
+    void OnOwnAddressRead(uint8_t advertiser_id, uint8_t /*address_type*/, RawAddress /*address*/) {
       log::warn("Not being used, ignored OnOwnAddressRead callback advertiser_id:{}",
                 advertiser_id);
     }
@@ -1261,6 +1234,11 @@ private:
 
       log::verbose("Received {} bytes.", data.size());
 
+      if (instance->audio_state_ == AudioState::STOPPED) {
+        log::warn("audio stopped, skip audio data ready callback");
+        return;
+      }
+
       if (!broadcast_config_.has_value() || (broadcast_config_->subgroups.size() == 0)) {
         log::error("Codec was not configured properly");
         return;
@@ -1303,11 +1281,14 @@ private:
         return;
       }
 
-      instance->audio_state_ = AudioState::SUSPENDED;
-      if (com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-        instance->UpdateAudioActiveStateInPublicAnnouncement();
-        instance->setBroadcastTimers();
+      if (instance->audio_state_ == AudioState::STOPPED) {
+        log::warn("audio stopped, skip suspend request");
+        return;
       }
+
+      instance->audio_state_ = AudioState::SUSPENDED;
+      instance->UpdateAudioActiveStateInPublicAnnouncement();
+      instance->setBroadcastTimers();
     }
 
     virtual void OnAudioResume(void) override {
@@ -1316,30 +1297,48 @@ private:
         return;
       }
 
+      if (instance->audio_state_ == AudioState::STOPPED) {
+        log::warn("audio stopped, skip resume request");
+        instance->le_audio_source_hal_client_->CancelStreamingRequest();
+        return;
+      }
+
       instance->audio_state_ = AudioState::ACTIVE;
-      if (com::android::bluetooth::flags::leaudio_big_depends_on_audio_state()) {
-        instance->cancelBroadcastTimers();
-        instance->UpdateAudioActiveStateInPublicAnnouncement();
+      if (instance->broadcasts_.empty()) {
+        log::warn("No broadcasts are ready to resume (pending: {} broadcasts)",
+                  instance->pending_broadcasts_.size());
+        instance->le_audio_source_hal_client_->CancelStreamingRequest();
+        return;
+      }
 
-        for (auto& broadcast_pair : instance->broadcasts_) {
-          auto& broadcast = broadcast_pair.second;
-          broadcast->ProcessMessage(BroadcastStateMachine::Message::START, nullptr);
-        }
+      /* If there is ongoing ISO traffic, it might be not torn down unicast stream. Resume of
+       * broadcast stream would be triggered from IsoTrafficEventCb context, once ISO would be
+       * released.
+       */
+      if (!IsAnyoneStreaming() && instance->is_iso_running_) {
+        log::debug("iso is busy, skip resume request");
+        return;
+      }
 
+      instance->cancelBroadcastTimers();
+      instance->UpdateAudioActiveStateInPublicAnnouncement();
+
+      /* In case of double call of resume when broadcasts are already in streaming states */
+      if (IsAnyoneStreaming()) {
+        log::debug("broadcasts are already streaming");
         instance->le_audio_source_hal_client_->ConfirmStreamingRequest();
-      } else {
-        if (!IsAnyoneStreaming()) {
-          instance->le_audio_source_hal_client_->CancelStreamingRequest();
-          return;
-        }
+        return;
+      }
 
-        instance->le_audio_source_hal_client_->ConfirmStreamingRequest();
+      for (auto& broadcast_pair : instance->broadcasts_) {
+        auto& broadcast = broadcast_pair.second;
+        broadcast->ProcessMessage(BroadcastStateMachine::Message::START, nullptr);
       }
     }
 
     virtual void OnAudioMetadataUpdate(
             const std::vector<struct playback_track_metadata_v7> source_metadata,
-            DsaMode dsa_mode) override {
+            DsaMode /*dsa_mode*/) override {
       log::info("");
       if (!instance) {
         return;
@@ -1403,8 +1402,7 @@ void LeAudioBroadcaster::Initialize(bluetooth::le_audio::LeAudioBroadcasterCallb
     return;
   }
 
-  if (!bluetooth::shim::GetController()->SupportsBleIsochronousBroadcaster() &&
-      !osi_property_get_bool("persist.bluetooth.fake_iso_support", false)) {
+  if (!bluetooth::shim::GetController()->SupportsBleIsochronousBroadcaster()) {
     log::warn("Isochronous Broadcast not supported by the controller!");
     return;
   }

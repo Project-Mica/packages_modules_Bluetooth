@@ -1,5 +1,5 @@
 /*
- * Copyright 2020 The Android Open Source Project
+ * Copyright (C) 2020 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@
 
 #include <fuzzer/FuzzedDataProvider.h>
 
+#include <map>
 #include <vector>
 
 #include "fuzz/helpers.h"
@@ -26,7 +27,6 @@
 #include "hci/hci_layer.h"
 #include "os/fuzz/dev_null_queue.h"
 #include "os/fuzz/fuzz_inject_queue.h"
-#include "os/log.h"
 
 namespace bluetooth {
 namespace hci {
@@ -43,10 +43,18 @@ public:
   void EnqueueCommand(
           std::unique_ptr<T> /* command */,
           common::ContextualOnceCallback<void(hci::CommandStatusView)> /* on_status */) override {}
+
+  void EnqueueCommand(
+          std::unique_ptr<T> /* command */,
+          common::ContextualOnceCallback<
+                  void(hci::CommandStatusOrCompleteView)> /* on_status_or_complete */) override {}
 };
 
 class FuzzHciLayer : public HciLayer {
 public:
+  FuzzHciLayer(os::Handler* handler);
+  ~FuzzHciLayer();
+
   void TurnOnAutoReply(FuzzedDataProvider* fdp) { auto_reply_fdp = fdp; }
 
   void TurnOffAutoReply() { auto_reply_fdp = nullptr; }
@@ -132,8 +140,12 @@ public:
   hci::LeAdvertisingInterface* GetLeAdvertisingInterface(
           common::ContextualCallback<void(hci::LeMetaEventView)> event_handler) override;
 
+  void ReleaseLeAdvertisingInterface() override {}
+
   hci::LeScanningInterface* GetLeScanningInterface(
           common::ContextualCallback<void(hci::LeMetaEventView)> event_handler) override;
+
+  void ReleaseLeScanningInterface() override {}
 
   hci::LeIsoInterface* GetLeIsoInterface(
           common::ContextualCallback<void(LeMetaEventView)> event_handler) override;
@@ -141,17 +153,14 @@ public:
   hci::DistanceMeasurementInterface* GetDistanceMeasurementInterface(
           common::ContextualCallback<void(hci::LeMetaEventView)> event_handler) override;
 
+  void ReleaseDistanceMeasurementInterface() override {}
+
   void injectArbitrary(FuzzedDataProvider& fdp);
 
-  std::string ToString() const override { return "FuzzHciLayer"; }
-
-  static const ModuleFactory Factory;
+  void SetLeAclDataConsumer(LeAclDataConsumer*) override {}
+  void SetClassicAclDataConsumer(ClassicAclDataConsumer*) override {}
 
 protected:
-  void ListDependencies(ModuleList* /* list */) const override {}
-  void Start() override;
-  void Stop() override;
-
 private:
   void injectAclData(std::vector<uint8_t> data);
 

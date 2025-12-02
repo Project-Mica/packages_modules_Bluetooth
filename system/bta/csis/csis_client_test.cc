@@ -17,6 +17,7 @@
 
 #include <base/functional/bind.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/bt_transport.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -33,13 +34,14 @@
 #include "csis_types.h"
 #include "gatt/database_builder.h"
 #include "hardware/bt_gatt_types.h"
+#include "stack/gatt/gatt_int.h"
 #include "stack/include/bt_uuid16.h"
 #include "test/common/mock_functions.h"
 
-bool gatt_cl_read_sirk_req(const RawAddress& peer_bda,
+bool gatt_cl_read_sirk_req(const RawAddress& /*peer_bda*/,
                            base::OnceCallback<void(tGATT_STATUS status, const RawAddress&,
                                                    uint8_t sirk_type, Octet16& sirk)>
-                                   cb) {
+                           /*cb*/) {
   return true;
 }
 
@@ -72,6 +74,7 @@ using testing::SetArgPointee;
 using testing::WithArg;
 
 // Disables most likely false-positives from base::SplitString()
+extern "C" const char* __asan_default_options();
 extern "C" const char* __asan_default_options() { return "detect_container_overflow=0"; }
 
 RawAddress GetTestAddress(int index) {
@@ -367,7 +370,7 @@ protected:
     SetMockCsisLockCallback(&csis_lock_cb);
     callbacks.reset(new MockCsisCallbacks());
 
-    ON_CALL(btm_interface, IsLinkKeyKnown(_, _)).WillByDefault(DoAll(Return(true)));
+    ON_CALL(btm_interface, IsDeviceBonded(_, _)).WillByDefault(DoAll(Return(true)));
 
     ON_CALL(btm_interface, BTM_IsEncrypted(_, _)).WillByDefault(DoAll(Return(true)));
 
@@ -416,7 +419,7 @@ protected:
     // default action for WriteDescriptor function call
     ON_CALL(gatt_queue, WriteDescriptor(_, _, _, _, _, _))
             .WillByDefault(Invoke([](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                     tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb,
+                                     tGATT_WRITE_TYPE /*write_type*/, GATT_WRITE_OP_CB cb,
                                      void* cb_data) -> void {
               if (cb) {
                 cb(conn_id, GATT_SUCCESS, handle, value.size(), value.data(), cb_data);
@@ -434,8 +437,8 @@ protected:
 
   void TestAppRegister(void) {
     BtaAppRegisterCallback app_register_callback;
-    EXPECT_CALL(gatt_interface, AppRegister(_, _, _))
-            .WillOnce(DoAll(SaveArg<0>(&gatt_callback), SaveArg<1>(&app_register_callback)));
+    EXPECT_CALL(gatt_interface, AppRegister(_, _, _, _))
+            .WillOnce(DoAll(SaveArg<1>(&gatt_callback), SaveArg<2>(&app_register_callback)));
     CsisClient::Initialize(callbacks.get(), Bind(&btif_storage_load_bonded_csis_devices));
     ASSERT_TRUE(gatt_callback);
     ASSERT_TRUE(app_register_callback);
@@ -450,12 +453,12 @@ protected:
     gatt_callback = nullptr;
   }
 
-  void TestConnect(const RawAddress& address, bool encrypted = true) {
+  void TestConnect(const RawAddress& address, bool encrypted = true, bool opportunistic = false) {
     // by default indicate link as encrypted
     ON_CALL(btm_interface, GetSecurityFlagsByTransport(address, NotNull(), _))
             .WillByDefault(DoAll(SetArgPointee<1>(BTM_SEC_FLAG_ENCRYPTED), Return(encrypted)));
 
-    EXPECT_CALL(gatt_interface, Open(gatt_if, address, BTM_BLE_DIRECT_CONNECTION, _));
+    EXPECT_CALL(gatt_interface, Open(gatt_if, address, BTM_BLE_DIRECT_CONNECTION, opportunistic));
     CsisClient::Get()->Connect(address);
     Mock::VerifyAndClearExpectations(&gatt_interface);
     Mock::VerifyAndClearExpectations(&btm_interface);
@@ -478,8 +481,8 @@ protected:
     EXPECT_CALL(*callbacks, OnDeviceAvailable(address, _, _, _, _)).Times(AtLeast(1));
 
     EXPECT_CALL(gatt_interface, Open(gatt_if, address, BTM_BLE_DIRECT_CONNECTION, true))
-            .WillOnce(Invoke([this, conn_id](tGATT_IF client_if, const RawAddress& remote_bda,
-                                             bool is_direct, bool opportunistic) {
+            .WillOnce(Invoke([this, conn_id](tGATT_IF /*client_if*/, const RawAddress& remote_bda,
+                                             bool /*is_direct*/, bool /*opportunistic*/) {
               InjectConnectedEvent(remote_bda, conn_id);
               GetSearchCompleteEvent(conn_id);
             }));
@@ -557,7 +560,7 @@ protected:
 
     auto WriteDescriptorCbGenerator = [](tGATT_STATUS status, uint16_t ccc_handle) {
       return [status, ccc_handle](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                  tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb,
+                                  tGATT_WRITE_TYPE /*write_type*/, GATT_WRITE_OP_CB cb,
                                   void* cb_data) -> void {
         if (cb) {
           if (ccc_handle) {
@@ -627,7 +630,7 @@ protected:
   const RawAddress test_address2 = GetTestAddress(1);
 };
 
-TEST_F(CsisClientTest, test_get_uninitialized) { ASSERT_DEATH(CsisClient::Get(), ""); }
+TEST_F(CsisClientTest, test_get_uninitialized) { ASSERT_EQ(CsisClient::Get(), nullptr); }
 
 TEST_F(CsisClientTest, test_initialize) {
   CsisClient::Initialize(callbacks.get(), base::DoNothing());
@@ -668,6 +671,22 @@ TEST_F(CsisClientTest, test_connect) {
 TEST_F(CsisClientTest, test_verify_opportunistic_connect_active_after_connect_timeout) {
   TestAppRegister();
 
+  EXPECT_CALL(*callbacks, OnConnectionState(test_address, ConnectionState::DISCONNECTED)).Times(1);
+  TestConnect(test_address, true, false);
+
+  EXPECT_CALL(gatt_interface, CancelOpen(gatt_if, test_address, _)).Times(0);
+  EXPECT_CALL(gatt_interface, Open(gatt_if, test_address, BTM_BLE_DIRECT_CONNECTION, true))
+          .Times(1);
+
+  InjectConnectedEvent(test_address, 0, GATT_ERROR);
+  Mock::VerifyAndClearExpectations(&gatt_interface);
+  Mock::VerifyAndClearExpectations(callbacks.get());
+  TestAppUnregister();
+}
+
+TEST_F(CsisClientTest, test_verify_opportunistic_connect_active_for_known_devices) {
+  TestAppRegister();
+
   std::vector<uint8_t> no_set_info;
 
   DeviceGroups::AddFromStorage(test_address, no_set_info);
@@ -676,15 +695,7 @@ TEST_F(CsisClientTest, test_verify_opportunistic_connect_active_after_connect_ti
   Mock::VerifyAndClearExpectations(&gatt_interface);
   Mock::VerifyAndClearExpectations(callbacks.get());
 
-  EXPECT_CALL(*callbacks, OnConnectionState(test_address, ConnectionState::DISCONNECTED)).Times(1);
-  TestConnect(test_address);
-
-  EXPECT_CALL(gatt_interface, CancelOpen(gatt_if, test_address, _)).Times(0);
-  EXPECT_CALL(gatt_interface, Open(gatt_if, test_address, BTM_BLE_DIRECT_CONNECTION, true))
-          .Times(1);
-
-  InjectConnectedEvent(test_address, 0, GATT_ERROR);
-  Mock::VerifyAndClearExpectations(&gatt_interface);
+  TestConnect(test_address, true, true /* opportunistic */);
   Mock::VerifyAndClearExpectations(callbacks.get());
   TestAppUnregister();
 }
@@ -722,7 +733,7 @@ TEST_F(CsisClientTest, test_connect_after_remove) {
   CsisClient::Get()->RemoveDevice(test_address);
 
   EXPECT_CALL(*callbacks, OnConnectionState(test_address, ConnectionState::DISCONNECTED));
-  ON_CALL(btm_interface, IsLinkKeyKnown(_, _)).WillByDefault(Return(false));
+  ON_CALL(btm_interface, IsDeviceBonded(_, _)).WillByDefault(Return(false));
   CsisClient::Get()->Connect(test_address);
   Mock::VerifyAndClearExpectations(callbacks.get());
 
@@ -820,7 +831,8 @@ TEST_F(CsisClientCallbackTest, test_on_group_lock_changed_group_not_found) {
   CsisClient::Get()->LockGroup(
           2, true,
           base::BindOnce(
-                  [](bool* callback_called, int group_id, bool locked, CsisGroupLockStatus status) {
+                  [](bool* callback_called, int group_id, bool /*locked*/,
+                     CsisGroupLockStatus status) {
                     if ((group_id == 2) && (status == CsisGroupLockStatus::FAILED_INVALID_GROUP)) {
                       *callback_called = true;
                     }
@@ -837,8 +849,7 @@ TEST_F(CsisClientTest, test_get_group_id) {
   EXPECT_CALL(*callbacks, OnDeviceAvailable(test_address, _, _, _, _));
   InjectConnectedEvent(test_address, 1);
   GetSearchCompleteEvent(1);
-  int group_id = CsisClient::Get()->GetGroupId(test_address);
-  ASSERT_TRUE(group_id == 1);
+  ASSERT_EQ(1, CsisClient::Get()->GetGroupId(test_address));
   TestAppUnregister();
 }
 
@@ -981,6 +992,12 @@ TEST_F(CsisClientTest, test_set_discovery_state_ongoing) {
   ASSERT_EQ(g_1->GetDiscoveryState(), CsisDiscoveryState::CSIS_DISCOVERY_ONGOING);
 }
 
+TEST_F(CsisClientTest, test_set_discovery_state_blocked) {
+  auto g_1 = std::make_shared<CsisGroup>(666, bluetooth::Uuid::kEmpty);
+  g_1->SetDiscoveryState(CsisDiscoveryState::CSIS_DISCOVERY_BLOCKED);
+  ASSERT_EQ(g_1->GetDiscoveryState(), CsisDiscoveryState::CSIS_DISCOVERY_BLOCKED);
+}
+
 TEST_F(CsisClientTest, test_set_various_discovery_states) {
   auto g_1 = std::make_shared<CsisGroup>(666, bluetooth::Uuid::kEmpty);
   g_1->SetDiscoveryState(CsisDiscoveryState::CSIS_DISCOVERY_COMPLETED);
@@ -989,6 +1006,8 @@ TEST_F(CsisClientTest, test_set_various_discovery_states) {
   ASSERT_EQ(g_1->GetDiscoveryState(), CsisDiscoveryState::CSIS_DISCOVERY_IDLE);
   g_1->SetDiscoveryState(CsisDiscoveryState::CSIS_DISCOVERY_ONGOING);
   ASSERT_EQ(g_1->GetDiscoveryState(), CsisDiscoveryState::CSIS_DISCOVERY_ONGOING);
+  g_1->SetDiscoveryState(CsisDiscoveryState::CSIS_DISCOVERY_BLOCKED);
+  ASSERT_EQ(g_1->GetDiscoveryState(), CsisDiscoveryState::CSIS_DISCOVERY_BLOCKED);
 }
 
 TEST_F(CsisClientTest, test_get_first_last_device) {
@@ -1088,6 +1107,7 @@ TEST_F(CsisClientTest, test_not_open_duplicate_active_scan_while_bonding_set_mem
   result.inq_res.eir_len = 8;
   result.inq_res.bd_addr = test_address2;
 
+  ON_CALL(btm_interface, IsDeviceBonded(test_address2, BT_TRANSPORT_LE)).WillByDefault(Return(false));
   // CSIS client should process set member event to JNI
   EXPECT_CALL(*callbacks, OnSetMemberAvailable(test_address2, 1));
 
@@ -1101,6 +1121,94 @@ TEST_F(CsisClientTest, test_not_open_duplicate_active_scan_while_bonding_set_mem
   // At this momoment we should not open second active scan because the set
   // member is already cached and waiting for bonding
   GetSearchCompleteEvent(conn_id);
+
+  Mock::VerifyAndClearExpectations(&dm_interface);
+}
+
+TEST_F(CsisClientTest, test_not_report_set_member_after_remove_first_device) {
+  uint16_t conn_id = 0x0001;
+  EXPECT_CALL(dm_interface, BTA_DmBleCsisObserve(true, _)).Times(1);
+  SetSampleDatabaseCsis(conn_id, 1, 1);
+  TestAppRegister();
+
+  // Here we handle background scan request
+  Mock::VerifyAndClearExpectations(&dm_interface);
+
+  TestConnect(test_address);
+  InjectConnectedEvent(test_address, 1);
+
+  auto ReadCharacteristicCbGenerator = []() {
+    return [](uint16_t conn_id, uint16_t handle, GATT_READ_OP_CB cb, void* cb_data) -> void {
+      std::vector<uint8_t> value;
+      switch (handle) {
+        case 0x0003:
+          // device name
+          value.resize(20);
+          break;
+        case 0x0021:
+          // plain sirk
+          value.resize(17);
+          value.assign(17, 1);
+          break;
+        case 0x0024:
+          // size
+          value.resize(1);
+          value.assign(1, 2);
+          break;
+        case 0x0027:
+          // lock
+          value.resize(2);
+          break;
+        case 0x0030:
+          // rank
+          value.resize(1);
+          value.assign(1, 1);
+          break;
+        default:
+          FAIL();
+          return;
+      }
+      if (cb) {
+        cb(conn_id, GATT_SUCCESS, handle, value.size(), value.data(), cb_data);
+      }
+    };
+  };
+
+  // We should read 4 times for sirk, rank, size, and lock characteristics
+  EXPECT_CALL(gatt_queue, ReadCharacteristic(conn_id, _, _, _))
+          .Times(4)
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()))
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()))
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()))
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()));
+
+  // Here is actual active scan request for the first device
+  tBTA_DM_SEARCH_CBACK* p_results_cb = nullptr;
+  EXPECT_CALL(dm_interface, BTA_DmBleCsisObserve(true, _))
+          .Times(1)
+          .WillOnce(DoAll(SaveArg<1>(&p_results_cb)));
+
+  GetSearchCompleteEvent(conn_id);
+
+  Mock::VerifyAndClearExpectations(&dm_interface);
+
+  // Remove first device
+  CsisClient::Get()->RemoveDevice(test_address);
+
+  // Simulate we find the set member
+  tBTA_DM_SEARCH result;
+  result.inq_res.include_rsi = true;
+  std::vector<uint8_t> rsi = {0x07, 0x2e, 0x00, 0xed, 0x1a, 0x00, 0x00, 0x00};
+  result.inq_res.p_eir = rsi.data();
+  result.inq_res.eir_len = 8;
+  result.inq_res.bd_addr = test_address2;
+
+  ON_CALL(btm_interface, IsDeviceBonded(test_address2, BT_TRANSPORT_LE))
+          .WillByDefault(Return(false));
+  // CSIS client should NOT process set member event to JNI
+  EXPECT_CALL(*callbacks, OnSetMemberAvailable(test_address2, 1)).Times(0);
+
+  p_results_cb(BTA_DM_INQ_RES_EVT, &result);
 
   Mock::VerifyAndClearExpectations(&dm_interface);
 }
@@ -1197,7 +1305,7 @@ TEST_F(CsisMultiClientTest, test_lock_multiple_instances) {
   EXPECT_CALL(*csis_lock_callback_mock, CsisGroupLockCb(1, true, CsisGroupLockStatus::SUCCESS));
   ON_CALL(gatt_queue, WriteCharacteristic(_, _, _, _, _, _))
           .WillByDefault(Invoke([](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                   tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb,
+                                   tGATT_WRITE_TYPE /*write_type*/, GATT_WRITE_OP_CB cb,
                                    void* cb_data) -> void {
             if (cb) {
               cb(conn_id, GATT_SUCCESS, handle, value.size(), value.data(), cb_data);
@@ -1223,7 +1331,7 @@ TEST_F(CsisMultiClientTest, test_unlock_multiple_instances) {
 
   ON_CALL(gatt_queue, WriteCharacteristic(_, _, _, _, _, _))
           .WillByDefault(Invoke([](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                   tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb,
+                                   tGATT_WRITE_TYPE /*write_type*/, GATT_WRITE_OP_CB cb,
                                    void* cb_data) -> void {
             if (cb) {
               cb(conn_id, GATT_SUCCESS, handle, value.size(), value.data(), cb_data);
@@ -1255,7 +1363,7 @@ TEST_F(CsisMultiClientTest, test_disconnect_locked_multiple_instances) {
   EXPECT_CALL(*csis_lock_callback_mock, CsisGroupLockCb(1, true, CsisGroupLockStatus::SUCCESS));
   ON_CALL(gatt_queue, WriteCharacteristic(_, _, _, _, _, _))
           .WillByDefault(Invoke([](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                   tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb,
+                                   tGATT_WRITE_TYPE /*write_type*/, GATT_WRITE_OP_CB cb,
                                    void* cb_data) -> void {
             if (cb) {
               cb(conn_id, GATT_SUCCESS, handle, value.size(), value.data(), cb_data);
@@ -1397,19 +1505,19 @@ TEST_F(CsisClientTest, test_database_out_of_sync) {
 
   // Simulated database changed on the remote side.
   ON_CALL(gatt_queue, WriteCharacteristic(_, _, _, _, _, _))
-          .WillByDefault(
-                  Invoke([this](uint16_t conn_id, uint16_t handle, std::vector<uint8_t> value,
-                                tGATT_WRITE_TYPE write_type, GATT_WRITE_OP_CB cb, void* cb_data) {
-                    auto* svc = gatt::FindService(services_map[conn_id], handle);
-                    if (svc == nullptr) {
-                      return;
-                    }
+          .WillByDefault(Invoke([this](uint16_t conn_id, uint16_t handle,
+                                       std::vector<uint8_t> value, tGATT_WRITE_TYPE /*write_type*/,
+                                       GATT_WRITE_OP_CB cb, void* cb_data) {
+            auto* svc = gatt::FindService(services_map[conn_id], handle);
+            if (svc == nullptr) {
+              return;
+            }
 
-                    tGATT_STATUS status = GATT_DATABASE_OUT_OF_SYNC;
-                    if (cb) {
-                      cb(conn_id, status, handle, value.size(), value.data(), cb_data);
-                    }
-                  }));
+            tGATT_STATUS status = GATT_DATABASE_OUT_OF_SYNC;
+            if (cb) {
+              cb(conn_id, status, handle, value.size(), value.data(), cb_data);
+            }
+          }));
 
   ON_CALL(gatt_interface, ServiceSearchRequest(_, _)).WillByDefault(Return());
   EXPECT_CALL(gatt_interface, ServiceSearchRequest(_, _));
@@ -1417,6 +1525,111 @@ TEST_F(CsisClientTest, test_database_out_of_sync) {
           1, true, base::BindOnce([](int group_id, bool locked, CsisGroupLockStatus status) {
             csis_lock_callback_mock->CsisGroupLockCb(group_id, locked, status);
           }));
+  TestAppUnregister();
+}
+
+TEST_F(CsisClientTest, test_bonding_failed) {
+  uint16_t conn_id = 0x0001;
+
+  tBTA_DM_SEC_CBACK* p_ble_auth_cmpl_cb = nullptr;
+  EXPECT_CALL(dm_interface, BTA_DmBleAuthCmplCbRegister(_))
+          .WillOnce(DoAll(SaveArg<0>(&p_ble_auth_cmpl_cb)));
+
+  SetSampleDatabaseCsis(conn_id, 1, 1);
+  TestAppRegister();
+
+  Mock::VerifyAndClearExpectations(&dm_interface);
+
+  tBTA_DM_SEARCH_CBACK* p_results_cb = nullptr;
+  ON_CALL(dm_interface, BTA_DmBleCsisObserve(true, _))
+          .WillByDefault(DoAll(SaveArg<1>(&p_results_cb)));
+
+  TestConnect(test_address);
+  InjectConnectedEvent(test_address, 1);
+
+  auto ReadCharacteristicCbGenerator = []() {
+    return [](uint16_t conn_id, uint16_t handle, GATT_READ_OP_CB cb, void* cb_data) -> void {
+      std::vector<uint8_t> value;
+      switch (handle) {
+        case 0x0003:
+          // device name
+          value.resize(20);
+          break;
+        case 0x0021:
+          // plain sirk
+          value.resize(17);
+          value.assign(17, 1);
+          break;
+        case 0x0024:
+          // size
+          value.resize(1);
+          value.assign(1, 2);
+          break;
+        case 0x0027:
+          // lock
+          value.resize(1);
+          break;
+        case 0x0030:
+          // rank
+          value.resize(1);
+          value.assign(1, 1);
+          break;
+        default:
+          FAIL();
+          return;
+      }
+      if (cb) {
+        cb(conn_id, GATT_SUCCESS, handle, value.size(), value.data(), cb_data);
+      }
+    };
+  };
+
+  // We should read 4 times for sirk, rank, size, and lock characteristics
+  EXPECT_CALL(gatt_queue, ReadCharacteristic(conn_id, _, _, _))
+          .Times(4)
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()))
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()))
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()))
+          .WillOnce(Invoke(ReadCharacteristicCbGenerator()));
+
+  GetSearchCompleteEvent(conn_id);
+
+  tBTA_DM_SEARCH result;
+  result.inq_res.include_rsi = true;
+  std::vector<uint8_t> rsi = {0x07, 0x2e, 0x00, 0xed, 0x1a, 0x00, 0x00, 0x00};
+  result.inq_res.p_eir = rsi.data();
+  result.inq_res.eir_len = 8;
+  result.inq_res.bd_addr = test_address2;
+
+  ON_CALL(btm_interface, IsDeviceBonded(test_address2, _)).WillByDefault(DoAll(Return(false)));
+
+  // CSIS client should process Set Member Available event to JNI
+  EXPECT_CALL(*callbacks, OnSetMemberAvailable(test_address2, 1));
+
+  // Simulate set member found report
+  ASSERT_NE(p_results_cb, nullptr);
+  p_results_cb(BTA_DM_INQ_RES_EVT, &result);
+
+  Mock::VerifyAndClearExpectations(callbacks.get());
+
+  tBTA_DM_SEC data = {
+          .auth_cmpl.success = false,
+          .auth_cmpl.bd_addr = test_address2,
+  };
+  ASSERT_NE(p_ble_auth_cmpl_cb, nullptr);
+  p_ble_auth_cmpl_cb(BTA_DM_BLE_AUTH_CMPL_EVT, &data);
+
+  // Assume the user restarts the scan, so the CSIS is notified again once the device is discovered
+
+  // CSIS client should process Set Member Available event to JNI
+  EXPECT_CALL(*callbacks, OnSetMemberAvailable(test_address2, 1));
+
+  // Simulate set member found duplicated report
+  ASSERT_NE(p_results_cb, nullptr);
+  p_results_cb(BTA_DM_INQ_RES_EVT, &result);
+
+  Mock::VerifyAndClearExpectations(callbacks.get());
+
   TestAppUnregister();
 }
 

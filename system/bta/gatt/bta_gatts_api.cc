@@ -25,6 +25,9 @@
 #include <base/functional/bind.h>
 #include <base/location.h>
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/bt_transport.h>
+#include <bluetooth/types/uuid.h>
 
 #include <cstdint>
 #include <memory>
@@ -35,9 +38,6 @@
 #include "osi/include/allocator.h"
 #include "stack/include/bt_hdr.h"
 #include "stack/include/main_thread.h"
-#include "types/bluetooth/uuid.h"
-#include "types/bt_transport.h"
-#include "types/raw_address.h"
 
 using namespace bluetooth;
 
@@ -120,8 +120,8 @@ void BTA_GATTS_AppDeregister(tGATT_IF server_if) {
   bta_sys_sendmsg(p_buf);
 }
 
-void bta_gatts_add_service_impl(tGATT_IF server_if, std::vector<btgatt_db_element_t> service,
-                                BTA_GATTS_AddServiceCb cb) {
+static void bta_gatts_add_service_impl(tGATT_IF server_if, std::vector<btgatt_db_element_t> service,
+                                       BTA_GATTS_AddServiceCb cb) {
   uint8_t rcb_idx = bta_gatts_find_app_rcb_idx_by_app_if(&bta_gatts_cb, server_if);
 
   log::info("rcb_idx={}", rcb_idx);
@@ -353,7 +353,7 @@ void BTA_GATTS_CancelOpen(tGATT_IF server_if, const RawAddress& remote_bda, bool
  *
  * Description      Close a connection  a remote device.
  *
- * Parameters       conn_id: connectino ID to be closed.
+ * Parameters       conn_id: connection ID to be closed.
  *
  * Returns          void
  *

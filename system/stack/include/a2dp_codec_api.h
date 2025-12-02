@@ -21,6 +21,7 @@
 #ifndef A2DP_CODEC_API_H
 #define A2DP_CODEC_API_H
 
+#include <bluetooth/types/address.h>
 #include <hardware/bt_av.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -35,7 +36,6 @@
 #include "a2dp_api.h"
 #include "avdt_api.h"
 #include "stack/include/bt_hdr.h"
-#include "types/raw_address.h"
 
 class tBT_A2DP_OFFLOAD;
 
@@ -77,7 +77,7 @@ public:
   //      set to 0, if octet 0 is not 0xFF.
   //  - Bits 24-39: Vendor-defined codec ID,
   //      set to 0, if octet 0 is not 0xFF.
-  tA2DP_CODEC_ID codecId() const { return codec_id_; }
+  bluetooth::a2dp::CodecId codecId() const { return codec_id_; }
 
   // Gets the codec name.
   const std::string& name() const { return name_; }
@@ -102,14 +102,6 @@ public:
   // Gets the current codec configuration.
   // Returns a copy of the current codec configuration.
   btav_a2dp_codec_config_t getCodecConfig();
-
-  // Gets the current codec capability.
-  // The capability is computed by intersecting the local codec's capability
-  // and the peer's codec capability. However, if there is an explicit user
-  // configuration for some of the parameters, the result codec configuration
-  // and capability is restricted to the user's configuration choice.
-  // Returns a copy of the current codec capability.
-  btav_a2dp_codec_config_t getCodecCapability();
 
   // Gets the codec local capability.
   // Returns a copy of the codec local capability.
@@ -144,6 +136,9 @@ public:
   // Checks whether |codec_config| is empty and contains no configuration.
   // Returns true if |codec_config| is empty, otherwise false.
   static bool isCodecConfigEmpty(const btav_a2dp_codec_config_t& codec_config);
+
+  // Checks whether the A2DP Codec Configuration is supported by Codec Extensibility.
+  virtual bool isHardwareProviderCodec() const { return false; }
 
 protected:
   // Sets the current priority of the codec to |codec_priority|.
@@ -200,7 +195,7 @@ protected:
   // The default codec priority is |codec_priority|. If the value is
   // |BTAV_A2DP_CODEC_PRIORITY_DEFAULT|, the codec priority is computed
   // internally.
-  A2dpCodecConfig(btav_a2dp_codec_index_t codec_index, tA2DP_CODEC_ID codec_id,
+  A2dpCodecConfig(btav_a2dp_codec_index_t codec_index, bluetooth::a2dp::CodecId codec_id,
                   const std::string& name, btav_a2dp_codec_priority_t codec_priority);
 
   // Initializes the codec entry.
@@ -243,13 +238,12 @@ protected:
 
   std::recursive_mutex codec_mutex_;
   const btav_a2dp_codec_index_t codec_index_;  // The unique codec index
-  const tA2DP_CODEC_ID codec_id_;              // The standardized codec id
+  const bluetooth::a2dp::CodecId codec_id_;    // The standardized codec id
   const std::string name_;                     // The codec name
   btav_a2dp_codec_priority_t codec_priority_;  // Codec priority: must be unique
   btav_a2dp_codec_priority_t default_codec_priority_;
 
   btav_a2dp_codec_config_t codec_config_;
-  btav_a2dp_codec_config_t codec_capability_;
   btav_a2dp_codec_config_t codec_local_capability_;
   btav_a2dp_codec_config_t codec_selectable_capability_;
 
@@ -282,10 +276,6 @@ public:
   // |p_codec_info| information.
   // Returns the Source codec if found, otherwise nullptr.
   A2dpCodecConfig* findSourceCodecConfig(const uint8_t* p_codec_info);
-
-  // Finds the Source codec that corresponds to the A2DP codec index.
-  // Returns the Source codec if found, otherwise nullptr.
-  A2dpCodecConfig* findSourceCodecConfig(btav_a2dp_codec_index_t codec_index);
 
   // Finds the Sink codec that corresponds to the A2DP over-the-air
   // |p_codec_info| information.

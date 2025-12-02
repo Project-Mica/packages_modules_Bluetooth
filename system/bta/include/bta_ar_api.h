@@ -26,11 +26,12 @@
 #ifndef BTA_AR_API_H
 #define BTA_AR_API_H
 
+#include <bluetooth/types/address.h>
+
 #include <cstdint>
 
 #include "bta/sys/bta_sys.h"
 #include "stack/include/avdt_api.h"
-#include "types/raw_address.h"
 
 /*****************************************************************************
  *  Constants and data types
@@ -71,20 +72,6 @@ void bta_ar_reg_avdt(AvdtpRcb* p_reg, tAVDT_CTRL_CBACK* p_cback);
  *
  ******************************************************************************/
 void bta_ar_dereg_avdt();
-
-/*******************************************************************************
- *
- * Function         bta_ar_avdt_conn
- *
- * Description      This function is called to let ar know that some AVDTP
- *                  profile is connected for this sys_id.
- *                  If the other sys modules started a timer for PENDING_EVT,
- *                  the timer can be stopped now.
- *
- * Returns          void
- *
- ******************************************************************************/
-void bta_ar_avdt_conn(tBTA_SYS_ID sys_id, const RawAddress& bd_addr, uint8_t scb_index);
 
 /*******************************************************************************
  *

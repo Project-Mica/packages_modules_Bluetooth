@@ -25,6 +25,9 @@
 #define LOG_TAG "stack::sdp"
 
 #include <bluetooth/log.h>
+#include <bluetooth/types/address.h>
+#include <bluetooth/types/uuid.h>
+#include <com_android_bluetooth_flags.h>
 
 #include <cstdint>
 
@@ -35,8 +38,6 @@
 #include "stack/include/sdpdefs.h"
 #include "stack/sdp/sdp_discovery_db.h"
 #include "stack/sdp/sdpint.h"
-#include "types/bluetooth/uuid.h"
-#include "types/raw_address.h"
 
 using bluetooth::Uuid;
 using namespace bluetooth;
@@ -176,9 +177,10 @@ static void sdp_snd_service_search_req(tCONN_CB* p_ccb, uint8_t cont_len, uint8_
   /* Set the length of the SDP data in the buffer */
   p_cmd->len = (uint16_t)(p - p_start);
 
-  if (L2CA_DataWrite(p_ccb->connection_id, p_cmd) != tL2CAP_DW_RESULT::SUCCESS) {
+  if (stack::l2cap::get_interface().L2CA_DataWrite(p_ccb->connection_id, p_cmd) !=
+      tL2CAP_DW_RESULT::SUCCESS) {
     log::warn("Unable to write L2CAP data peer:{} cid:{} len:{}", p_ccb->device_address,
-              p_ccb->connection_id, p_cmd->len);
+              p_ccb->connection_id, p - p_start);
   }
 
   /* Start inactivity timer */
@@ -204,38 +206,50 @@ static bool sdp_copy_raw_data(tCONN_CB* p_ccb, bool offset) {
   uint8_t* p_end;
   uint8_t type;
 
-  if (p_ccb->p_db && p_ccb->p_db->raw_data) {
-    cpy_len = p_ccb->p_db->raw_size - p_ccb->p_db->raw_used;
-    list_len = p_ccb->list_len;
-    p = &p_ccb->rsp_list[0];
-    p_end = &p_ccb->rsp_list[0] + list_len;
-
-    if (offset) {
-      cpy_len -= 1;
-      type = *p++;
-      uint8_t* old_p = p;
-      p = sdpu_get_len_from_type(p, p_end, type, &list_len);
-      if (p == NULL || (p + list_len) > p_end) {
-        log::warn("bad length");
-        return false;
-      }
-      if ((int)cpy_len < (p - old_p)) {
-        log::warn("no bytes left for data");
-        return false;
-      }
-      cpy_len -= (p - old_p);
-    }
-    if (list_len < cpy_len) {
-      cpy_len = list_len;
-    }
-    rem_len = SDP_MAX_LIST_BYTE_COUNT - (unsigned int)(p - &p_ccb->rsp_list[0]);
-    if (cpy_len > rem_len) {
-      log::warn("rem_len :{} less than cpy_len:{}", rem_len, cpy_len);
-      cpy_len = rem_len;
-    }
-    memcpy(&p_ccb->p_db->raw_data[p_ccb->p_db->raw_used], p, cpy_len);
-    p_ccb->p_db->raw_used += cpy_len;
+  if (p_ccb->p_db == NULL || p_ccb->p_db->raw_data == NULL) {
+    return true;
   }
+
+  // Check on destination buffer bounds.
+  // Check raw_used against raw_size as a sanity check.
+  if (p_ccb->p_db->raw_used >= p_ccb->p_db->raw_size) {
+    log::error(
+            "MEMCPY ABORT: raw_used is at or beyond raw_size: "
+            "raw_used: {}, raw_size: {}",
+            p_ccb->p_db->raw_used, p_ccb->p_db->raw_size);
+    return false;
+  }
+  cpy_len = p_ccb->p_db->raw_size - p_ccb->p_db->raw_used;
+  list_len = p_ccb->list_len;
+  p = &p_ccb->rsp_list[0];
+  p_end = &p_ccb->rsp_list[0] + list_len;
+
+  if (offset) {
+    cpy_len -= 1;
+    type = *p++;
+    uint8_t* old_p = p;
+    p = sdpu_get_len_from_type(p, p_end, type, &list_len);
+    if (p == NULL || (p + list_len) > p_end) {
+      log::warn("bad length");
+      return false;
+    }
+    if ((int)cpy_len < (p - old_p)) {
+      log::warn("no bytes left for data");
+      return false;
+    }
+    cpy_len -= (p - old_p);
+  }
+  if (list_len < cpy_len) {
+    cpy_len = list_len;
+  }
+  rem_len = SDP_MAX_LIST_BYTE_COUNT - (unsigned int)(p - &p_ccb->rsp_list[0]);
+  if (cpy_len > rem_len) {
+    log::warn("rem_len :{} less than cpy_len:{}", rem_len, cpy_len);
+    cpy_len = rem_len;
+  }
+
+  memcpy(&p_ccb->p_db->raw_data[p_ccb->p_db->raw_used], p, cpy_len);
+  p_ccb->p_db->raw_used += cpy_len;
   return true;
 }
 
@@ -248,7 +262,7 @@ static bool sdp_copy_raw_data(tCONN_CB* p_ccb, bool offset) {
  * Returns          pointer to next byte in data stream
  *
  ******************************************************************************/
-tSDP_DISC_REC* add_record(tSDP_DISCOVERY_DB* p_db, const RawAddress& bd_addr) {
+static tSDP_DISC_REC* add_record(tSDP_DISCOVERY_DB* p_db, const RawAddress& bd_addr) {
   tSDP_DISC_REC* p_rec;
 
   /* See if there is enough space in the database */
@@ -304,6 +318,11 @@ static uint8_t* add_attr(uint8_t* p, uint8_t* p_end, tSDP_DISCOVERY_DB* p_db, tS
   uint8_t is_additional_list = nest_level & SDP_ADDITIONAL_LIST_MASK;
 
   nest_level &= ~(SDP_ADDITIONAL_LIST_MASK);
+
+  if (p + sizeof(uint8_t) > p_end) {
+    log::warn("bad arguments to add_addr");
+    return NULL;
+  }
 
   type = *p++;
   p = sdpu_get_len_from_type(p, p_end, type, &attr_len);
@@ -635,6 +654,16 @@ static void process_service_search_attr_rsp(tCONN_CB* p_ccb, uint8_t* p_reply,
     uint8_t* p;
     uint16_t bytes_left = SDP_DATA_BUF_SIZE;
 
+    /* If we don't have a valid discovery database, we can't do anything. */
+    if (p_ccb->p_db == NULL) {
+      log::warn(
+              "Attempted continuation or first time request with invalid discovery "
+              "database");
+      sdp_disconnect(p_ccb, tSDP_STATUS::SDP_INVALID_CONT_STATE);
+      osi_free(p_msg);
+      return;
+    }
+
     p_msg->offset = L2CAP_MIN_OFFSET;
     p = p_start = (uint8_t*)(p_msg + 1) + L2CAP_MIN_OFFSET;
 
@@ -657,6 +686,7 @@ static void process_service_search_attr_rsp(tCONN_CB* p_ccb, uint8_t* p_reply,
 
     if (base_bytes > bytes_left) {
       sdp_disconnect(p_ccb, tSDP_STATUS::SDP_INVALID_CONT_STATE);
+      osi_free(p_msg);
       return;
     }
 
@@ -693,9 +723,10 @@ static void process_service_search_attr_rsp(tCONN_CB* p_ccb, uint8_t* p_reply,
     /* Set the length of the SDP data in the buffer */
     p_msg->len = p - p_start;
 
-    if (L2CA_DataWrite(p_ccb->connection_id, p_msg) != tL2CAP_DW_RESULT::SUCCESS) {
+    if (stack::l2cap::get_interface().L2CA_DataWrite(p_ccb->connection_id, p_msg) !=
+        tL2CAP_DW_RESULT::SUCCESS) {
       log::warn("Unable to write L2CAP data peer:{} cid:{} len:{}", p_ccb->device_address,
-                p_ccb->connection_id, p_msg->len);
+                p_ccb->connection_id, p - p_start);
     }
 
     /* Start inactivity timer */
@@ -861,9 +892,10 @@ static void process_service_attr_rsp(tCONN_CB* p_ccb, uint8_t* p_reply, uint8_t*
     /* Set the length of the SDP data in the buffer */
     p_msg->len = (uint16_t)(p - p_start);
 
-    if (L2CA_DataWrite(p_ccb->connection_id, p_msg) != tL2CAP_DW_RESULT::SUCCESS) {
+    if (stack::l2cap::get_interface().L2CA_DataWrite(p_ccb->connection_id, p_msg) !=
+        tL2CAP_DW_RESULT::SUCCESS) {
       log::warn("Unable to write L2CAP data peer:{} cid:{} len:{}", p_ccb->device_address,
-                p_ccb->connection_id, p_msg->len);
+                p_ccb->connection_id, p - p_start);
     }
 
     /* Start inactivity timer */

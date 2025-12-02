@@ -19,11 +19,12 @@
  *   Functions generated:14
  */
 
+#include <bluetooth/types/address.h>
+
 #include "stack/avrc/avrc_int.h"
 #include "stack/include/avrc_api.h"
 #include "stack/include/bt_hdr.h"
 #include "test/common/mock_functions.h"
-#include "types/raw_address.h"
 
 bool avrcp_absolute_volume_is_enabled() {
   inc_func_call_count(__func__);
@@ -55,7 +56,7 @@ uint16_t AVRC_Open(uint8_t* /* p_handle */, tAVRC_CONN_CB* /* p_ccb */,
   inc_func_call_count(__func__);
   return 0;
 }
-uint16_t AVRC_OpenBrowse(uint8_t /* handle */, uint8_t /* conn_role */) {
+uint16_t AVRC_OpenBrowse(uint8_t /* handle */, tAVCT_ROLE /* conn_role */) {
   inc_func_call_count(__func__);
   return 0;
 }
@@ -76,8 +77,4 @@ uint16_t AVRC_PassRsp(uint8_t /* handle */, uint8_t /* label */, tAVRC_MSG_PASS*
   return 0;
 }
 void avrc_flush_cmd_q(uint8_t /* handle */) { inc_func_call_count(__func__); }
-void avrc_process_timeout(void* /* data */) { inc_func_call_count(__func__); }
 void avrc_send_next_vendor_cmd(uint8_t /* handle */) { inc_func_call_count(__func__); }
-void avrc_start_cmd_timer(uint8_t /* handle */, uint8_t /* label */, uint8_t /* msg_mask */) {
-  inc_func_call_count(__func__);
-}

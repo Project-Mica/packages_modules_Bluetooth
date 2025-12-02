@@ -27,9 +27,9 @@ public class TbsCall {
     public static final int INDEX_MAX = 0xFF;
 
     private int mState;
-    private String mUri;
-    private int mFlags;
-    private String mFriendlyName;
+    private final String mUri;
+    private final int mFlags;
+    private final String mFriendlyName;
 
     /**
      * Converts state value to human readable state string
@@ -109,6 +109,11 @@ public class TbsCall {
         return mState == that.mState;
     }
 
+    @Override
+    public int hashCode() {
+        return mState;
+    }
+
     public int getState() {
         return mState;
     }
@@ -122,7 +127,10 @@ public class TbsCall {
     }
 
     public String getSafeUri() {
-        return Uri.parse(mUri).toSafeString();
+        if (mUri != null) {
+            return Uri.parse(mUri).toSafeString();
+        }
+        return null;
     }
 
     public int getFlags() {
